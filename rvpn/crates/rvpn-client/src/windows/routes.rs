@@ -911,30 +911,41 @@ const WIN32_ROUTE_VERIFY_OPS: RouteVerifyOps = RouteVerifyOps {
 /// Development override for the route-verification retry budget, for
 /// smoke-testing the timeout path deterministically (e.g. =1 forces an
 /// immediate timeout on the first poll round, while the adapter's lookup
-/// readiness window is still in effect). Never set this in production.
+/// readiness window is still in effect). Debug builds only — compiled out
+/// of release builds.
+#[cfg(debug_assertions)]
 const ROUTE_VERIFY_TIMEOUT_ENV: &str = "RVPN_ROUTE_VERIFY_TIMEOUT_MS";
 
-/// Route-verification retry budget: ROUTE_VERIFY_TIMEOUT, or the
-/// RVPN_ROUTE_VERIFY_TIMEOUT_MS development override when set and parseable.
+/// Route-verification retry budget: ROUTE_VERIFY_TIMEOUT. Debug builds also
+/// honor the RVPN_ROUTE_VERIFY_TIMEOUT_MS development override when set and
+/// parseable; the override is compiled out of release builds, so a shipped
+/// client always uses ROUTE_VERIFY_TIMEOUT.
 fn route_verify_timeout() -> Duration {
-    let Ok(raw) = std::env::var(ROUTE_VERIFY_TIMEOUT_ENV) else {
-        return ROUTE_VERIFY_TIMEOUT;
-    };
-    match raw.parse::<u64>() {
-        Ok(ms) => {
-            warn!(
-                "{ROUTE_VERIFY_TIMEOUT_ENV} is set; route verification retries for \
-                 {ms}ms (development override — never set this in production)"
-            );
-            Duration::from_millis(ms)
-        }
-        Err(_) => {
-            warn!(
-                "{ROUTE_VERIFY_TIMEOUT_ENV} is set but not a valid millisecond count \
-                 ('{raw}'); using the default {}s",
-                ROUTE_VERIFY_TIMEOUT.as_secs()
-            );
-            ROUTE_VERIFY_TIMEOUT
+    #[cfg(not(debug_assertions))]
+    {
+        ROUTE_VERIFY_TIMEOUT
+    }
+    #[cfg(debug_assertions)]
+    {
+        let Ok(raw) = std::env::var(ROUTE_VERIFY_TIMEOUT_ENV) else {
+            return ROUTE_VERIFY_TIMEOUT;
+        };
+        match raw.parse::<u64>() {
+            Ok(ms) => {
+                warn!(
+                    "{ROUTE_VERIFY_TIMEOUT_ENV} is set; route verification retries for \
+                     {ms}ms (development override — never set this in production)"
+                );
+                Duration::from_millis(ms)
+            }
+            Err(_) => {
+                warn!(
+                    "{ROUTE_VERIFY_TIMEOUT_ENV} is set but not a valid millisecond count \
+                     ('{raw}'); using the default {}s",
+                    ROUTE_VERIFY_TIMEOUT.as_secs()
+                );
+                ROUTE_VERIFY_TIMEOUT
+            }
         }
     }
 }
@@ -946,8 +957,8 @@ fn route_verify_timeout() -> Duration {
 /// connected instead of staying up with a silent leak.
 ///
 /// The check is retried on the SAME adapter for up to the retry budget
-/// (ROUTE_VERIFY_TIMEOUT, or the RVPN_ROUTE_VERIFY_TIMEOUT_MS development
-/// override): GetBestRoute2 keeps failing with ERROR_NETWORK_UNREACHABLE for
+/// (ROUTE_VERIFY_TIMEOUT; debug builds may override it via
+/// RVPN_ROUTE_VERIFY_TIMEOUT_MS): GetBestRoute2 keeps failing with ERROR_NETWORK_UNREACHABLE for
 /// the first few seconds after adapter creation (probe-measured ~3s,
 /// matching the DAD engine window even when the address row is already
 /// forced Preferred), so a single-shot check right after creation always
