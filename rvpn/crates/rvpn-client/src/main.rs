@@ -682,6 +682,33 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             }
         }
 
+        // IPv6 fail-closed: the covering ::/1 + 8000::/1 routes blackhole v6
+        // into the tunnel, but the server has no v6 lease, so it is dropped
+        // there (fail-closed, but slow timeouts). WFP block filters make
+        // apps fail fast instead. The block is installed BEFORE route setup
+        // so it is active for the whole setup window: route setup includes
+        // the up-to-10s verify wait for GetBestRoute2 to mature, and v6 must
+        // fail fast during that window too. Declared before _route_guard,
+        // this guard drops AFTER it (reverse declaration order): the routes
+        // roll back first and the block is removed last, so the block spans
+        // the entire route-guard lifetime. On a failed route setup the retry
+        // `continue` drops this guard at the end of the loop iteration, so
+        // the filters are removed on rollback and reinstalled on the next
+        // attempt. Filters are non-persistent: they vanish when this process
+        // exits or crashes. The covering routes are the leak protection; if
+        // the WFP add fails, v6 is still blackholed.
+        #[cfg(windows)]
+        let _v6_block_guard = match crate::windows::wfp::block_ipv6() {
+            Ok(g) => {
+                info!("IPv6 blocked while connected (server has no IPv6 lease)");
+                Some(g)
+            }
+            Err(e) => {
+                warn!("WFP IPv6 block failed ({:#}); v6 still blackholed by covering routes", e);
+                None
+            }
+        };
+
         // Windows: pin the server host route, cover IPv4 (two /1s) and IPv6
         // (::/1 + 8000::/1) via the adapter, and set adapter DNS with a
         // winning interface metric. Every change is persisted to the state
@@ -713,24 +740,6 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     tokio::time::sleep(delay).await;
                     continue;
                 }
-            }
-        };
-
-        // IPv6 fail-closed: the covering ::/1 + 8000::/1 routes blackhole v6
-        // into the tunnel, but the server has no v6 lease, so it is dropped
-        // there (fail-closed, but slow timeouts). WFP block filters make
-        // apps fail fast instead. Filters are non-persistent: they vanish
-        // when this process exits or crashes. The covering routes are the
-        // leak protection; if the WFP add fails, v6 is still blackholed.
-        #[cfg(windows)]
-        let _v6_block_guard = match crate::windows::wfp::block_ipv6() {
-            Ok(g) => {
-                info!("IPv6 blocked while connected (server has no IPv6 lease)");
-                Some(g)
-            }
-            Err(e) => {
-                warn!("WFP IPv6 block failed ({:#}); v6 still blackholed by covering routes", e);
-                None
             }
         };
 

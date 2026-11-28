@@ -16,7 +16,7 @@
 use std::ptr;
 
 use anyhow::{Context, Result, bail};
-use tracing::debug;
+use tracing::{debug, info};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_CONDITION_VALUE0,
@@ -52,7 +52,7 @@ impl Drop for Ipv6BlockGuard {
         unsafe {
             let _ = FwpmEngineClose0(self.0);
         }
-        debug!("WFP engine closed; IPv6 block filters removed");
+        info!("IPv6 block removed: WFP engine closed, dynamic filters gone");
     }
 }
 
