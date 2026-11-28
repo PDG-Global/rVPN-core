@@ -908,22 +908,55 @@ const WIN32_ROUTE_VERIFY_OPS: RouteVerifyOps = RouteVerifyOps {
     sleep: std::thread::sleep,
 };
 
+/// Development override for the route-verification retry budget, for
+/// smoke-testing the timeout path deterministically (e.g. =1 forces an
+/// immediate timeout on the first poll round, while the adapter's lookup
+/// readiness window is still in effect). Never set this in production.
+const ROUTE_VERIFY_TIMEOUT_ENV: &str = "RVPN_ROUTE_VERIFY_TIMEOUT_MS";
+
+/// Route-verification retry budget: ROUTE_VERIFY_TIMEOUT, or the
+/// RVPN_ROUTE_VERIFY_TIMEOUT_MS development override when set and parseable.
+fn route_verify_timeout() -> Duration {
+    let Ok(raw) = std::env::var(ROUTE_VERIFY_TIMEOUT_ENV) else {
+        return ROUTE_VERIFY_TIMEOUT;
+    };
+    match raw.parse::<u64>() {
+        Ok(ms) => {
+            warn!(
+                "{ROUTE_VERIFY_TIMEOUT_ENV} is set; route verification retries for \
+                 {ms}ms (development override — never set this in production)"
+            );
+            Duration::from_millis(ms)
+        }
+        Err(_) => {
+            warn!(
+                "{ROUTE_VERIFY_TIMEOUT_ENV} is set but not a valid millisecond count \
+                 ('{raw}'); using the default {}s",
+                ROUTE_VERIFY_TIMEOUT.as_secs()
+            );
+            ROUTE_VERIFY_TIMEOUT
+        }
+    }
+}
+
 /// Fail-closed leak check run after the covering routes are installed: the
 /// route lookup for one representative address per family must resolve via
 /// the wintun adapter. If Windows would actually use any other interface,
 /// traffic escapes via the physical NIC — tear down and report not
 /// connected instead of staying up with a silent leak.
 ///
-/// The check is retried on the SAME adapter for up to ROUTE_VERIFY_TIMEOUT:
-/// GetBestRoute2 keeps failing with ERROR_NETWORK_UNREACHABLE for the first
-/// few seconds after adapter creation (probe-measured ~3s, matching the DAD
-/// engine window even when the address row is already forced Preferred), so
-/// a single-shot check right after creation always fails — and tearing down
-/// to retry creates a FRESH adapter that restarts that window. The wait
-/// must happen here, on the current adapter. On timeout the check runs once
-/// more with diagnostics; that result is returned.
+/// The check is retried on the SAME adapter for up to the retry budget
+/// (ROUTE_VERIFY_TIMEOUT, or the RVPN_ROUTE_VERIFY_TIMEOUT_MS development
+/// override): GetBestRoute2 keeps failing with ERROR_NETWORK_UNREACHABLE for
+/// the first few seconds after adapter creation (probe-measured ~3s,
+/// matching the DAD engine window even when the address row is already
+/// forced Preferred), so a single-shot check right after creation always
+/// fails — and tearing down to retry creates a FRESH adapter that restarts
+/// that window. The wait must happen here, on the current adapter. On
+/// timeout the check runs once more with diagnostics; that result is
+/// returned.
 fn verify_routes_resolve_via_adapter(luid: NET_LUID_LH) -> Result<()> {
-    verify_retry_with_ops(luid, ROUTE_VERIFY_TIMEOUT, &WIN32_ROUTE_VERIFY_OPS)
+    verify_retry_with_ops(luid, route_verify_timeout(), &WIN32_ROUTE_VERIFY_OPS)
 }
 
 /// Poll the quiet leak check every ROUTE_VERIFY_POLL until it passes or
