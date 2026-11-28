@@ -425,7 +425,13 @@ impl RouteGuard {
         // 6. Leak check (fail closed): the route lookups a host will do must
         //    resolve via this adapter for both families. If they do not,
         //    traffic would escape via the physical interface — tear down
-        //    rather than stay up with a silent leak.
+        //    rather than stay up with a silent leak. The check is retried on
+        //    THIS adapter for up to 10s: GetBestRoute2 keeps failing with
+        //    ERROR_NETWORK_UNREACHABLE for the first few seconds after
+        //    adapter creation (~3s observed, matching the DAD window even
+        //    when the address row is forced Preferred early), and every
+        //    client-level retry creates a FRESH adapter that restarts that
+        //    window — so the wait must happen here, on the current adapter.
         verify_routes_resolve_via_adapter(luid)?;
 
         info!(
@@ -740,6 +746,14 @@ fn set_unicast_address_row(row: &MIB_UNICASTIPADDRESS_ROW) -> Result<()> {
 /// netsh-assigned address row becomes queryable.
 const ADDRESS_WAIT_POLL: Duration = Duration::from_millis(250);
 
+/// Poll cadence and total budget for the post-install route verification.
+/// GetBestRoute2 fails with ERROR_NETWORK_UNREACHABLE for the first few
+/// seconds after adapter creation (probe-measured ~3s, matching the DAD
+/// engine window even when the address row is already forced Preferred);
+/// 10s covers that window with margin.
+const ROUTE_VERIFY_POLL: Duration = Duration::from_millis(250);
+const ROUTE_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Poll access to the unicast row, injectable for tests (sleep is stubbed so
 /// the timeout path does not take real time).
 #[derive(Clone, Copy)]
@@ -877,25 +891,92 @@ fn force_dad_preferred_with_ops(
     Ok(DadForce::Forced)
 }
 
+/// Route-verification operations, injectable for tests: the per-family
+/// GetBestRoute2 lookup, the route-leak diagnostics dump (fired on the
+/// final failed attempt only), and the sleep between retries (stubbed in
+/// tests).
+#[derive(Clone, Copy)]
+struct RouteVerifyOps {
+    best_route: fn(IpAddr) -> Result<NET_LUID_LH>,
+    dump: fn(IpAddr, NET_LUID_LH),
+    sleep: fn(Duration),
+}
+
+const WIN32_ROUTE_VERIFY_OPS: RouteVerifyOps = RouteVerifyOps {
+    best_route: best_route_luid,
+    dump: dump_route_leak,
+    sleep: std::thread::sleep,
+};
+
 /// Fail-closed leak check run after the covering routes are installed: the
 /// route lookup for one representative address per family must resolve via
 /// the wintun adapter. If Windows would actually use any other interface,
 /// traffic escapes via the physical NIC — tear down and report not
 /// connected instead of staying up with a silent leak.
+///
+/// The check is retried on the SAME adapter for up to ROUTE_VERIFY_TIMEOUT:
+/// GetBestRoute2 keeps failing with ERROR_NETWORK_UNREACHABLE for the first
+/// few seconds after adapter creation (probe-measured ~3s, matching the DAD
+/// engine window even when the address row is already forced Preferred), so
+/// a single-shot check right after creation always fails — and tearing down
+/// to retry creates a FRESH adapter that restarts that window. The wait
+/// must happen here, on the current adapter. On timeout the check runs once
+/// more with diagnostics; that result is returned.
 fn verify_routes_resolve_via_adapter(luid: NET_LUID_LH) -> Result<()> {
+    verify_retry_with_ops(luid, ROUTE_VERIFY_TIMEOUT, &WIN32_ROUTE_VERIFY_OPS)
+}
+
+/// Poll the quiet leak check every ROUTE_VERIFY_POLL until it passes or
+/// `timeout` elapses; on timeout run the check once more with diagnostics
+/// (its dumps and error are the final failure report).
+fn verify_retry_with_ops(luid: NET_LUID_LH, timeout: Duration, ops: &RouteVerifyOps) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        if verify_quiet_with_ops(luid, ops).is_ok() {
+            info!(
+                "route lookups resolve via the tunnel adapter after {:?}",
+                start.elapsed()
+            );
+            return Ok(());
+        }
+        if start.elapsed() >= timeout {
+            return verify_with_ops(luid, ops);
+        }
+        (ops.sleep)(ROUTE_VERIFY_POLL);
+    }
+}
+
+/// One leak-check attempt with diagnostics: both families' lookups must
+/// resolve via the adapter; on failure the dump explains why before the
+/// error is returned. Used for the final attempt after a retry timeout.
+fn verify_with_ops(luid: NET_LUID_LH, ops: &RouteVerifyOps) -> Result<()> {
+    verify_attempt(luid, ops, true)
+}
+
+/// One leak-check attempt without diagnostics; used for the polling rounds,
+/// which are expected to fail while the adapter's lookups mature.
+fn verify_quiet_with_ops(luid: NET_LUID_LH, ops: &RouteVerifyOps) -> Result<()> {
+    verify_attempt(luid, ops, false)
+}
+
+fn verify_attempt(luid: NET_LUID_LH, ops: &RouteVerifyOps, dump_on_failure: bool) -> Result<()> {
     for dest in [IpAddr::V4(VERIFY_V4), IpAddr::V6(VERIFY_V6)] {
-        let best = match best_route_luid(dest) {
+        let best = match (ops.best_route)(dest) {
             Ok(best) => best,
             Err(err) => {
                 // A lookup error (e.g. ERROR_NETWORK_UNREACHABLE when
                 // next-hop resolution fails on the no-ARP interface) leaks
                 // just as surely as a wrong LUID: dump before failing.
-                dump_route_leak(dest, luid);
+                if dump_on_failure {
+                    (ops.dump)(dest, luid);
+                }
                 return Err(err).with_context(|| format!("route lookup for {dest} failed"));
             }
         };
         if !luid_matches(best, luid) {
-            dump_route_leak(dest, luid);
+            if dump_on_failure {
+                (ops.dump)(dest, luid);
+            }
             bail!(
                 "route lookup for {dest} does not resolve via the tunnel adapter; \
                  refusing to connect with a leaking route table"
@@ -2102,6 +2183,188 @@ mod tests {
         .err()
         .expect("an address that never appears must time out");
         assert!(format!("{e:#}").contains("did not appear"));
+    }
+
+    // ---- route verify retry -------------------------------------------------
+
+    /// ERROR_NETWORK_UNREACHABLE (1232), shaped like the production error.
+    fn network_unreachable_error() -> anyhow::Error {
+        anyhow::Error::new(windows::core::Error::from(HRESULT::from_win32(1232)))
+            .context("GetBestRoute2 failed (Win32 error 1232)")
+    }
+
+    static VERIFY_A_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static VERIFY_A_SLEEPS: AtomicUsize = AtomicUsize::new(0);
+    static VERIFY_A_DUMPS: AtomicUsize = AtomicUsize::new(0);
+
+    fn stub_verify_a_ok(_dest: IpAddr) -> Result<NET_LUID_LH> {
+        VERIFY_A_CALLS.fetch_add(1, Ordering::SeqCst);
+        Ok(luid_from_value(TEST_ADAPTER_LUID))
+    }
+
+    fn stub_sleep_a(_d: Duration) {
+        VERIFY_A_SLEEPS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn stub_dump_a(_dest: IpAddr, _luid: NET_LUID_LH) {
+        VERIFY_A_DUMPS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Immediate success: one best_route call per family, no sleeps, no dumps.
+    #[test]
+    fn verify_succeeds_immediately_when_lookups_resolve() {
+        VERIFY_A_CALLS.store(0, Ordering::SeqCst);
+        VERIFY_A_SLEEPS.store(0, Ordering::SeqCst);
+        VERIFY_A_DUMPS.store(0, Ordering::SeqCst);
+        let ops = RouteVerifyOps {
+            best_route: stub_verify_a_ok,
+            dump: stub_dump_a,
+            sleep: stub_sleep_a,
+        };
+        verify_retry_with_ops(
+            luid_from_value(TEST_ADAPTER_LUID),
+            Duration::from_secs(5),
+            &ops,
+        )
+        .unwrap();
+        assert_eq!(VERIFY_A_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(VERIFY_A_SLEEPS.load(Ordering::SeqCst), 0);
+        assert_eq!(VERIFY_A_DUMPS.load(Ordering::SeqCst), 0);
+    }
+
+    static VERIFY_B_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static VERIFY_B_SLEEPS: AtomicUsize = AtomicUsize::new(0);
+    static VERIFY_B_DUMPS: AtomicUsize = AtomicUsize::new(0);
+
+    /// 1232-style lookup failures for the first four polls, then success.
+    fn stub_verify_b_flaky(_dest: IpAddr) -> Result<NET_LUID_LH> {
+        let call = VERIFY_B_CALLS.fetch_add(1, Ordering::SeqCst);
+        if call < 4 {
+            Err(network_unreachable_error())
+        } else {
+            Ok(luid_from_value(TEST_ADAPTER_LUID))
+        }
+    }
+
+    fn stub_sleep_b(_d: Duration) {
+        VERIFY_B_SLEEPS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn stub_dump_b(_dest: IpAddr, _luid: NET_LUID_LH) {
+        VERIFY_B_DUMPS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Transient ERROR_NETWORK_UNREACHABLE failures are waited out on the
+    /// same adapter: four failed polls (one call each — v4 fails first and
+    /// the attempt bails), four sleeps, then the passing attempt costs one
+    /// call per family. Diagnostics never fire.
+    #[test]
+    fn verify_waits_out_transient_unreachable_errors() {
+        VERIFY_B_CALLS.store(0, Ordering::SeqCst);
+        VERIFY_B_SLEEPS.store(0, Ordering::SeqCst);
+        VERIFY_B_DUMPS.store(0, Ordering::SeqCst);
+        let ops = RouteVerifyOps {
+            best_route: stub_verify_b_flaky,
+            dump: stub_dump_b,
+            sleep: stub_sleep_b,
+        };
+        verify_retry_with_ops(
+            luid_from_value(TEST_ADAPTER_LUID),
+            Duration::from_secs(5),
+            &ops,
+        )
+        .unwrap();
+        assert_eq!(VERIFY_B_CALLS.load(Ordering::SeqCst), 6);
+        assert_eq!(VERIFY_B_SLEEPS.load(Ordering::SeqCst), 4);
+        assert_eq!(VERIFY_B_DUMPS.load(Ordering::SeqCst), 0);
+    }
+
+    static VERIFY_C_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static VERIFY_C_DUMPS: Mutex<Vec<IpAddr>> = Mutex::new(Vec::new());
+
+    fn stub_verify_c_fail(_dest: IpAddr) -> Result<NET_LUID_LH> {
+        VERIFY_C_CALLS.fetch_add(1, Ordering::SeqCst);
+        Err(network_unreachable_error())
+    }
+
+    fn stub_dump_c(dest: IpAddr, _luid: NET_LUID_LH) {
+        VERIFY_C_DUMPS.lock().unwrap().push(dest);
+    }
+
+    /// Persistent failure: Err after the timeout, and the diagnostics dump
+    /// fires only on the final attempt — once, for the first failing family
+    /// check (v4).
+    #[test]
+    fn verify_times_out_and_dumps_only_on_the_final_attempt() {
+        VERIFY_C_CALLS.store(0, Ordering::SeqCst);
+        VERIFY_C_DUMPS.lock().unwrap().clear();
+        let ops = RouteVerifyOps {
+            best_route: stub_verify_c_fail,
+            dump: stub_dump_c,
+            sleep: stub_wait_sleep_noop,
+        };
+        let e = verify_retry_with_ops(
+            luid_from_value(TEST_ADAPTER_LUID),
+            Duration::from_millis(20),
+            &ops,
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("route lookup"));
+        // The quiet rounds polled repeatedly within the window (the final
+        // diagnostics attempt adds one more call).
+        assert!(VERIFY_C_CALLS.load(Ordering::SeqCst) > 1);
+        assert_eq!(
+            VERIFY_C_DUMPS.lock().unwrap().as_slice(),
+            [IpAddr::V4(VERIFY_V4)]
+        );
+    }
+
+    static VERIFY_D_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static VERIFY_D_SLEEPS: AtomicUsize = AtomicUsize::new(0);
+    static VERIFY_D_DUMPS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Lookups resolve via the physical NIC for the first two polls, then
+    /// via our adapter.
+    fn stub_verify_d_wrong_then_ok(_dest: IpAddr) -> Result<NET_LUID_LH> {
+        let call = VERIFY_D_CALLS.fetch_add(1, Ordering::SeqCst);
+        if call < 2 {
+            Ok(luid_from_value(TEST_PHYSICAL_LUID))
+        } else {
+            Ok(luid_from_value(TEST_ADAPTER_LUID))
+        }
+    }
+
+    fn stub_sleep_d(_d: Duration) {
+        VERIFY_D_SLEEPS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn stub_dump_d(_dest: IpAddr, _luid: NET_LUID_LH) {
+        VERIFY_D_DUMPS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A wrong-LUID result (a leaking lookup) that later resolves via the
+    /// adapter is also waited out; diagnostics never fire.
+    #[test]
+    fn verify_succeeds_after_wrong_luid_resolves() {
+        VERIFY_D_CALLS.store(0, Ordering::SeqCst);
+        VERIFY_D_SLEEPS.store(0, Ordering::SeqCst);
+        VERIFY_D_DUMPS.store(0, Ordering::SeqCst);
+        let ops = RouteVerifyOps {
+            best_route: stub_verify_d_wrong_then_ok,
+            dump: stub_dump_d,
+            sleep: stub_sleep_d,
+        };
+        verify_retry_with_ops(
+            luid_from_value(TEST_ADAPTER_LUID),
+            Duration::from_secs(5),
+            &ops,
+        )
+        .unwrap();
+        // Two failed polls (one call each: v4 mismatches and bails) plus the
+        // passing attempt (one call per family).
+        assert_eq!(VERIFY_D_CALLS.load(Ordering::SeqCst), 4);
+        assert_eq!(VERIFY_D_SLEEPS.load(Ordering::SeqCst), 2);
+        assert_eq!(VERIFY_D_DUMPS.load(Ordering::SeqCst), 0);
     }
 
     // ---- elevated manual diagnostic probe -----------------------------------
