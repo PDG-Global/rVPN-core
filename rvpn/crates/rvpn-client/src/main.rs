@@ -559,6 +559,15 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             break;
         }
 
+        // reconnect_attempts resets only after the FULL setup succeeds (see
+        // below), so a permanently failing setup step keeps accumulating
+        // attempts and must give up here instead of looping forever — each
+        // Windows retry creates a fresh wintun adapter.
+        if reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
+            error!("Max connection attempts ({}) reached, giving up", MAX_RECONNECT_ATTEMPTS);
+            return Err(anyhow::anyhow!("Failed to connect after {} attempts", MAX_RECONNECT_ATTEMPTS));
+        }
+
         // Connect VPN tunnel
         info!(
             "Connecting VPN tunnel to {}:{}{} (attempt {})",
@@ -580,7 +589,6 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         {
             Ok(t) => {
                 info!("VPN tunnel established successfully");
-                reconnect_attempts = 0; // Reset on successful connection
                 t
             }
             Err(e) => {
@@ -805,6 +813,14 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 }
             }
         };
+
+        // The connection is fully set up (handshake, TUN device, and on
+        // Windows the WFP blocks and the routes above): only NOW does the
+        // attempt counter reset. Resetting right after the handshake let a
+        // permanently failing setup step loop forever — each Windows retry
+        // creating a fresh adapter — because the counter restarted at zero
+        // on every iteration.
+        reconnect_attempts = 0;
 
         // Run TUN device until tunnel disconnects OR shutdown signal received
         // Use tokio::select! to wait on both simultaneously
