@@ -28,13 +28,15 @@
 //! environment). A pre-existing directory may have been planted by an
 //! unprivileged user, who would own it — and an owner can always rewrite the
 //! DACL — so it is taken over (ownership to Administrators, restricted DACL
-//! reset) or refused. Before an existing state file is trusted for restore
+//! reset) and its existing contents are deleted, or refused: taking over the
+//! folder alone does not make files planted in it trustworthy. Before an
+//! existing state file is trusted for restore
 //! it is opened once with FILE_FLAG_OPEN_REPARSE_POINT and validated through
 //! that same handle: it must be a plain file (no reparse point) owned by
 //! SYSTEM or Administrators — anything else is refused, loudly.
 
 use std::ffi::c_void;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::windows::io::FromRawHandle as _;
 use std::path::{Path, PathBuf};
@@ -45,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND,
-    ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_READ, HANDLE, WIN32_ERROR,
+    ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, WIN32_ERROR,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceIndexToLuid, CreateIpForwardEntry2, DNS_INTERFACE_SETTINGS,
@@ -82,8 +84,9 @@ use windows::Win32::Security::{
     WinBuiltinAdministratorsSid,
 };
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GetFileInformationByHandle, OPEN_EXISTING,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_MODE, FILE_SHARE_READ,
+    GetFileInformationByHandle, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
@@ -319,6 +322,19 @@ impl Drop for RouteGuard {
 /// start retries them; a fully restored file is deleted. Call this at client
 /// start, before applying any new state.
 pub fn restore_from_state_file(state_path: &Path) {
+    // A leftover temp file from an interrupted previous persist would block
+    // the CREATE_NEW temp write of every future persist. The directory is
+    // secured before this runs (state_path ensured it, and a takeover wiped
+    // its contents), so a leftover can only be our own; remove it.
+    let tmp = state_path.with_extension("json.tmp");
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => warn!("removed leftover state temp file {}", tmp.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!(
+            "could not remove leftover state temp file {}: {e}",
+            tmp.display()
+        ),
+    }
     let contents = match read_trusted_state_file(state_path) {
         Ok(Some(contents)) => contents,
         Ok(None) => return, // no crash state: nothing to restore
@@ -593,13 +609,45 @@ fn finish_restore(state_path: &Path, remaining: AppliedState) {
     }
 }
 
-/// Write the state file atomically: write a temp file in the same directory
-/// and rename it over the target (rename replaces atomically on Windows), so
-/// a crash mid-persist can never leave a truncated state file behind.
+/// Write the state file atomically: create the temp file with CREATE_NEW —
+/// never truncating or opening an existing file, so a temp name pre-made by
+/// an attacker is refused — then rename it over the target (rename replaces
+/// atomically on Windows), so a crash mid-persist can never leave a
+/// truncated state file behind. The temp is opened with
+/// FILE_FLAG_OPEN_REPARSE_POINT, the same flow as the trusted read, so a
+/// planted reparse point at the temp name is opened as itself and never
+/// followed.
 fn persist_to(state_path: &Path, state: &AppliedState) -> Result<()> {
     let json = serde_json::to_string_pretty(state)?;
     let tmp = state_path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).with_context(|| format!("Failed to write {}", tmp.display()))?;
+    let wide = sec::wide_path(&tmp);
+    let handle = match unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            GENERIC_WRITE.0,
+            FILE_SHARE_MODE(0),
+            None,
+            CREATE_NEW,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    } {
+        Ok(handle) => handle,
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "Refusing to write {}: CREATE_NEW never overwrites an existing file",
+                    tmp.display()
+                )
+            });
+        }
+    };
+    // SAFETY: `handle` is a valid, owned file handle returned above; the
+    // File takes ownership and closes it on drop.
+    let mut file = unsafe { std::fs::File::from_raw_handle(handle.0 as _) };
+    file.write_all(json.as_bytes())
+        .with_context(|| format!("Failed to write {}", tmp.display()))?;
+    drop(file);
     std::fs::rename(&tmp, state_path).with_context(|| {
         format!(
             "Failed to rename {} over {}",
@@ -758,6 +806,9 @@ struct StateDirOps {
     take_ownership: fn(&Path) -> Result<()>,
     /// Reset the restricted, inheritance-protected DACL.
     set_restricted_dacl: fn(&Path) -> Result<()>,
+    /// Delete every existing entry in the directory; refuses when any
+    /// entry cannot be deleted.
+    wipe: fn(&Path) -> Result<()>,
 }
 
 const WIN32_STATE_DIR_OPS: StateDirOps = StateDirOps {
@@ -767,15 +818,41 @@ const WIN32_STATE_DIR_OPS: StateDirOps = StateDirOps {
     check_write_acl: sec::check_write_acl,
     take_ownership: set_owner_administrators,
     set_restricted_dacl: set_restricted_dacl,
+    wipe: wipe_state_dir,
 };
+
+/// Delete every existing entry in the state directory. Taking over the
+/// directory's ACL does not make its CONTENTS trustworthy: a user who
+/// planted the folder could have left files in it — their own
+/// route_state.json, a pre-made temp name, or a hard link where the
+/// elevated temp write will land. After the takeover every leftover is
+/// deleted, so only files the elevated client creates itself are ever
+/// used; any entry that cannot be deleted refuses the directory (fail
+/// closed).
+fn wipe_state_dir(dir: &Path) -> Result<()> {
+    let entries =
+        std::fs::read_dir(dir).with_context(|| format!("Failed to enumerate {}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("Failed to enumerate {}", dir.display()))?;
+        let path = entry.path();
+        let result = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        result.with_context(|| format!("Failed to delete leftover {}", path.display()))?;
+    }
+    Ok(())
+}
 
 /// Create the state directory with a SYSTEM + Administrators-only ACL.
 /// If the directory already existed it may have been pre-created by an
 /// unprivileged user, who would then own it — and an owner can always
 /// rewrite the DACL, steering the elevated restore via route_state.json.
 /// Such a directory is taken over (ownership moves to Administrators and
-/// the restricted DACL is reset); when that cannot be done the directory
-/// is refused (fail closed) rather than trusted.
+/// the restricted DACL is reset) and its existing contents are deleted;
+/// when any of that cannot be done the directory is refused (fail closed)
+/// rather than trusted.
 fn ensure_state_dir(dir: &Path) -> Result<()> {
     ensure_state_dir_with_ops(dir, WIN32_STATE_DIR_OPS)
 }
@@ -793,14 +870,19 @@ fn ensure_state_dir_with_ops(dir: &Path, ops: StateDirOps) -> Result<()> {
         // Already owned by SYSTEM/Administrators with a restricted DACL.
         return Ok(());
     }
-    // User-plantable or misconfigured: take it over or refuse. Both calls
-    // fail hard on error, so a directory we could not secure is never used.
+    // User-plantable or misconfigured: take it over or refuse. Every call
+    // fails hard on error, so a directory we could not secure is never used.
     warn!(
-        "state directory {} was not securely owned/configured; taking ownership and resetting its ACL",
+        "state directory {} was not securely owned/configured; taking ownership, resetting its ACL and deleting its contents",
         dir.display()
     );
     (ops.take_ownership)(dir)?;
     (ops.set_restricted_dacl)(dir)?;
+    // Taking over the folder does not make its existing contents
+    // trustworthy (planted state file, pre-made temp name, hard link):
+    // delete every leftover, so only files the elevated client creates
+    // itself are ever used.
+    (ops.wipe)(dir)?;
     Ok(())
 }
 
@@ -2239,12 +2321,23 @@ mod tests {
         Ok(())
     }
 
+    fn stub_dir_wipe(_dir: &Path) -> Result<()> {
+        STATE_DIR_CALLS.lock().unwrap().push("wipe");
+        Ok(())
+    }
+
+    fn stub_dir_wipe_fails(_dir: &Path) -> Result<()> {
+        STATE_DIR_CALLS.lock().unwrap().push("wipe");
+        bail!("injected leftover deletion failure")
+    }
+
     fn state_dir_test_ops(
         create: fn(&Path) -> Result<bool>,
         check_no_reparse: fn(&Path) -> Result<()>,
         owner_is_trusted: fn(&Path, &[Vec<u8>]) -> Result<bool>,
         check_write_acl: fn(&Path, &[Vec<u8>]) -> Result<()>,
         take_ownership: fn(&Path) -> Result<()>,
+        wipe: fn(&Path) -> Result<()>,
     ) -> StateDirOps {
         StateDirOps {
             create,
@@ -2253,6 +2346,7 @@ mod tests {
             check_write_acl,
             take_ownership,
             set_restricted_dacl: stub_dir_set_dacl,
+            wipe,
         }
     }
 
@@ -2262,9 +2356,10 @@ mod tests {
 
     /// A pre-created, user-owned rvpn folder (owner neither SYSTEM nor
     /// Administrators) must be taken over: ownership is claimed for
-    /// Administrators and the restricted DACL reset, ownership first.
-    /// Without the takeover the user owner could rewrite the DACL and steer
-    /// the elevated restore via route_state.json.
+    /// Administrators, the restricted DACL reset, and every existing entry
+    /// deleted — a takeover alone does not make planted contents
+    /// trustworthy (their own route_state.json, a pre-made temp name, or a
+    /// hard link where the elevated temp write will land).
     #[test]
     fn user_owned_state_dir_is_taken_over() {
         let _lock = STATE_DIR_TEST_LOCK.lock().unwrap();
@@ -2275,6 +2370,7 @@ mod tests {
             stub_dir_owner_untrusted,
             stub_dir_acl_ok,
             stub_dir_take_ownership,
+            stub_dir_wipe,
         );
         ensure_state_dir_with_ops(Path::new(r"C:\ProgramData\rvpn"), ops).unwrap();
         let calls = state_dir_calls();
@@ -2284,8 +2380,13 @@ mod tests {
             .iter()
             .position(|c| *c == "set_restricted_dacl")
             .unwrap();
+        let wipe = calls.iter().position(|c| *c == "wipe").unwrap();
         assert!(reparse < take, "reparse check runs before the takeover");
         assert!(take < dacl, "ownership precedes the DACL reset");
+        assert!(
+            dacl < wipe,
+            "leftover entries are deleted after the takeover"
+        );
     }
 
     /// When the takeover itself fails the folder is refused (fail closed),
@@ -2300,13 +2401,34 @@ mod tests {
             stub_dir_owner_untrusted,
             stub_dir_acl_ok,
             stub_dir_take_ownership_fails,
+            stub_dir_wipe,
         );
         assert!(ensure_state_dir_with_ops(Path::new(r"C:\ProgramData\rvpn"), ops).is_err());
         assert!(!state_dir_calls().contains(&"set_restricted_dacl"));
+        assert!(!state_dir_calls().contains(&"wipe"));
+    }
+
+    /// A leftover entry that cannot be deleted refuses the directory (fail
+    /// closed): only files the elevated client creates itself may ever be
+    /// used.
+    #[test]
+    fn failed_wipe_refuses_the_directory() {
+        let _lock = STATE_DIR_TEST_LOCK.lock().unwrap();
+        STATE_DIR_CALLS.lock().unwrap().clear();
+        let ops = state_dir_test_ops(
+            stub_dir_create_existed,
+            stub_dir_no_reparse,
+            stub_dir_owner_untrusted,
+            stub_dir_acl_ok,
+            stub_dir_take_ownership,
+            stub_dir_wipe_fails,
+        );
+        assert!(ensure_state_dir_with_ops(Path::new(r"C:\ProgramData\rvpn"), ops).is_err());
     }
 
     /// A directory already owned by SYSTEM/Administrators with a restricted
-    /// DACL is used as-is, without touching its security descriptor.
+    /// DACL is used as-is — in particular its contents (a leftover
+    /// route_state.json waiting for crash recovery) are NOT wiped.
     #[test]
     fn trusted_state_dir_is_not_taken_over() {
         let _lock = STATE_DIR_TEST_LOCK.lock().unwrap();
@@ -2317,11 +2439,13 @@ mod tests {
             stub_dir_owner_trusted,
             stub_dir_acl_ok,
             stub_dir_take_ownership,
+            stub_dir_wipe,
         );
         ensure_state_dir_with_ops(Path::new(r"C:\ProgramData\rvpn"), ops).unwrap();
         let calls = state_dir_calls();
         assert!(!calls.contains(&"take_ownership"));
         assert!(!calls.contains(&"set_restricted_dacl"));
+        assert!(!calls.contains(&"wipe"));
     }
 
     /// A trusted owner is not enough when the DACL grants a user write: the
@@ -2336,6 +2460,7 @@ mod tests {
             stub_dir_owner_trusted,
             stub_dir_acl_bad,
             stub_dir_take_ownership,
+            stub_dir_wipe,
         );
         ensure_state_dir_with_ops(Path::new(r"C:\ProgramData\rvpn"), ops).unwrap();
         let calls = state_dir_calls();
@@ -2355,6 +2480,7 @@ mod tests {
             stub_dir_owner_untrusted,
             stub_dir_acl_ok,
             stub_dir_take_ownership,
+            stub_dir_wipe,
         );
         assert!(ensure_state_dir_with_ops(Path::new(r"C:\ProgramData\rvpn"), ops).is_err());
         assert!(!state_dir_calls().contains(&"take_ownership"));
@@ -2372,9 +2498,52 @@ mod tests {
             stub_dir_owner_untrusted,
             stub_dir_acl_ok,
             stub_dir_take_ownership,
+            stub_dir_wipe,
         );
         ensure_state_dir_with_ops(Path::new(r"C:\ProgramData\rvpn"), ops).unwrap();
         assert_eq!(state_dir_calls(), vec!["create"]);
+    }
+
+    /// A temp name that already exists must be refused, never truncated or
+    /// opened: CREATE_NEW is the only thing standing between the elevated
+    /// persist and a pre-made file (e.g. a symlink where the attacker
+    /// controls the target). The existing file must be left untouched.
+    #[test]
+    fn persist_refuses_pre_existing_temp_name() {
+        let dir =
+            std::env::temp_dir().join(format!("rvpn-persist-refuse-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("route_state.json");
+        let tmp = state_path.with_extension("json.tmp");
+        std::fs::write(&tmp, "planted").unwrap();
+        assert!(persist_to(&state_path, &AppliedState::default()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&tmp).unwrap(),
+            "planted",
+            "CREATE_NEW must leave the existing file untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The happy path: the temp file is created fresh, written, then renamed
+    /// over the target. Persisting again replaces the target (rename
+    /// replaces atomically on Windows), so repeated persists work.
+    #[test]
+    fn persist_uses_create_new_and_renames_over_target() {
+        let dir =
+            std::env::temp_dir().join(format!("rvpn-persist-rename-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("route_state.json");
+        let tmp = state_path.with_extension("json.tmp");
+        persist_to(&state_path, &AppliedState::default()).unwrap();
+        assert!(state_path.exists());
+        assert!(
+            !tmp.exists(),
+            "the temp file must be renamed over the target, not left behind"
+        );
+        persist_to(&state_path, &AppliedState::default())
+            .expect("a second persist renames over the existing target");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn nrpt_recording_remove(_servers: &[IpAddr]) -> Result<()> {
