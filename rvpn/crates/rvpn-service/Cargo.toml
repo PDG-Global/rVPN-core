@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-description = "Privileged Windows helper service: owns wintun adapter creation and route/DNS changes on behalf of the unelevated rvpn-client"
+description = "Privileged Windows helper service: owns wintun adapter creation and route/DNS changes on behalf of the rvpn-client (target design: the client runs unelevated; today it still runs elevated)"
 
 # Windows-only by design; the crate compiles only under cfg(windows).
 
@@ -29,4 +29,5 @@ windows-sys = { version = "0.48", features = [
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Services",
+    "Win32_System_Threading",
 ] }

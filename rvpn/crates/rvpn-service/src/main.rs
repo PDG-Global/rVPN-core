@@ -1,9 +1,12 @@
 //! rvpn-service — privileged Windows helper service for rVPN.
 //!
 //! Runs as LocalSystem and owns privileged operations (wintun adapter
-//! creation, route/DNS changes). The rvpn-client desktop app never runs as
-//! admin; it drives this service over the ACL'd named pipe
-//! `\\.\pipe\rvpn-service` (see pipe.rs).
+//! creation, route/DNS changes). Target design: the rvpn-client desktop
+//! app runs unelevated and drives this service over the ACL'd named pipe
+//! `\\.\pipe\rvpn-service` (see pipe.rs). That split is NOT in effect yet:
+//! today the client itself runs elevated (TUN mode performs its own
+//! privileged route/DNS work), so the "unelevated client" statement is the
+//! design goal, not the current state.
 
 #[cfg(windows)]
 mod pipe;

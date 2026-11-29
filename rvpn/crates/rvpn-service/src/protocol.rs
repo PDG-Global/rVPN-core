@@ -1,5 +1,6 @@
-//! Length-prefixed JSON control protocol between rvpn-client (running
-//! unelevated as the signed-in user) and this service (LocalSystem).
+//! Length-prefixed JSON control protocol between rvpn-client and this
+//! service (LocalSystem). Target design: the client runs unelevated as the
+//! signed-in user; today it still runs elevated (see main.rs).
 //!
 //! Each message on the pipe is a 4-byte little-endian length followed by
 //! that many bytes of JSON. Serde renders unit variants as plain strings

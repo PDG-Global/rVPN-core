@@ -4,23 +4,33 @@
 //! security descriptor is the access-control boundary of the whole
 //! privileged surface:
 //!
-//!   D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)
+//!   D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)
 //!
 //!   - `SY` (LocalSystem): the service itself, so it can always reach its
 //!     own pipe even if other ACEs change later.
 //!   - `BA` (built-in Administrators): admin troubleshooting / management.
-//!   - `IU` (INTERACTIVE), read/write only (`GRGW`): the signed-in desktop
+//!   - `IU` (INTERACTIVE), explicit mask 0x0012019b: the signed-in desktop
 //!     user's access token contains the INTERACTIVE SID (S-1-5-4), so the
-//!     unelevated client process can connect — while service accounts,
-//!     network logons and other accounts on the machine cannot. No GA:
-//!     interactive users must not be able to create extra pipe instances or
-//!     rewrite the descriptor. This is Thomas's "only the signed-in user
-//!     drives the service" requirement.
+//!     client process can connect — while service accounts, network logons
+//!     and other accounts on the machine cannot. The mask grants
+//!     SYNCHRONIZE, READ_CONTROL, FILE_READ_DATA, FILE_WRITE_DATA,
+//!     FILE_READ_EA, FILE_WRITE_EA, FILE_READ_ATTRIBUTES and
+//!     FILE_WRITE_ATTRIBUTES — and deliberately NOT FILE_APPEND_DATA
+//!     (0x0004), which on a named pipe is FILE_CREATE_PIPE_INSTANCE: with
+//!     generic GRGW a logged-on user could have created their own server
+//!     instance of the service's pipe. This is Thomas's "only the signed-in
+//!     user drives the service" requirement.
 //!
 //! The descriptor is applied at pipe creation, and the pipe is created with
 //! FILE_FLAG_FIRST_PIPE_INSTANCE so a squatting user pipe can never
-//! pre-empt the service's name. A future config-folder ACL (user + SYSTEM)
-//! is a separate mechanism and not handled here.
+//! pre-empt the service's name. The instance count is exactly 1 (not
+//! PIPE_UNLIMITED_INSTANCES): no process can add a second server instance
+//! of this pipe name.
+//!
+//! Every client is authenticated before it is served: after
+//! ConnectNamedPipe succeeds, the process on the other end is identified
+//! via GetNamedPipeClientProcessId and its image path is logged; a client
+//! that cannot be identified is disconnected unserved (fail closed).
 //!
 //! Frame reads are bounded by an inactivity deadline (READ_TIMEOUT), so a
 //! client that connects and then stalls — silent or drip-feeding a partial
@@ -35,7 +45,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tracing::{error, info, warn};
-use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -43,9 +55,11 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::Memory::LocalFree;
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-    PeekNamedPipe,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT, PeekNamedPipe,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_NAME_WIN32, QueryFullProcessImageNameW,
 };
 
 use crate::protocol::{MAX_FRAME_LEN, Reply, Request};
@@ -53,7 +67,7 @@ use crate::protocol::{MAX_FRAME_LEN, Reply, Request};
 pub const PIPE_NAME: &str = r"\\.\pipe\rvpn-service";
 
 /// See the module docs for the access-control rationale.
-const SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+const SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)";
 
 const BUFFER_SIZE: u32 = 4096;
 
@@ -98,7 +112,10 @@ pub(crate) fn create_pipe() -> Result<HANDLE> {
             // pipe.
             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
+            // Exactly one instance: no process can add a second server
+            // instance of this pipe name (PIPE_UNLIMITED_INSTANCES combined
+            // with the old IU mask would have allowed it).
+            1,
             BUFFER_SIZE,
             BUFFER_SIZE,
             0,
@@ -135,9 +152,28 @@ pub(crate) fn serve_loop(handle: HANDLE, service_state: &str) -> Result<()> {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32) {
                 warn!("ConnectNamedPipe failed: {err}");
+                // The pipe instance must be disconnected before retrying,
+                // otherwise the loop spins at full CPU on the broken
+                // instance.
+                unsafe {
+                    DisconnectNamedPipe(handle);
+                }
                 continue;
             }
         }
+        // Authenticate the client BEFORE it is served: a client we cannot
+        // identify never gets to send a request (fail closed).
+        let identity = match authenticate_client(handle) {
+            Ok(identity) => identity,
+            Err(e) => {
+                warn!("pipe client failed authentication: {e:#}");
+                unsafe {
+                    DisconnectNamedPipe(handle);
+                }
+                continue;
+            }
+        };
+        info!(pid = identity.pid, image = %identity.image, "pipe client connected");
         if let Err(e) = serve_client(handle, service_state) {
             warn!("pipe client session ended: {e:#}");
         }
@@ -145,6 +181,51 @@ pub(crate) fn serve_loop(handle: HANDLE, service_state: &str) -> Result<()> {
             DisconnectNamedPipe(handle);
         }
     }
+}
+
+/// Identity of the connected client process, captured before any request
+/// is served.
+struct ClientIdentity {
+    pid: u32,
+    image: String,
+}
+
+/// Authenticate the connected client through the pipe handle: identify the
+/// process on the other end and refuse the session when it cannot be
+/// identified (fail closed). The pipe's ACL is the access boundary; this
+/// identifies and logs WHICH process is driving the service, so a rogue
+/// interactive process shows up in the log instead of being anonymous.
+fn authenticate_client(handle: HANDLE) -> Result<ClientIdentity> {
+    let mut pid = 0u32;
+    if unsafe { GetNamedPipeClientProcessId(handle, &mut pid) } == 0 {
+        bail!(
+            "GetNamedPipeClientProcessId failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    // windows-sys HANDLE is an isize; null means the open failed.
+    if process == 0 {
+        bail!(
+            "cannot open pipe client process {}: {}",
+            pid,
+            std::io::Error::last_os_error()
+        );
+    }
+    let mut name = [0u16; 1024];
+    let mut size = name.len() as u32;
+    let image = if unsafe {
+        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, name.as_mut_ptr(), &mut size)
+    } != 0
+    {
+        String::from_utf16_lossy(&name[..size as usize])
+    } else {
+        "(image name unavailable)".to_string()
+    };
+    unsafe {
+        CloseHandle(process);
+    }
+    Ok(ClientIdentity { pid, image })
 }
 
 fn serve_client(handle: HANDLE, service_state: &str) -> Result<()> {
@@ -308,5 +389,50 @@ mod tests {
         let mut buf = [0u8; 4];
         read_exact_timeout(&mut server, &mut buf, Instant::now() + READ_TIMEOUT).unwrap();
         assert_eq!(u32::from_le_bytes(buf), 42);
+    }
+
+    /// After connecting, the client must be identifiable through the pipe
+    /// handle: GetNamedPipeClientProcessId reports the PID of the process
+    /// holding the other end. Both ends live in this process here, so the
+    /// reported PID must be ours.
+    #[test]
+    fn client_process_id_is_identifiable() {
+        let name = format!(
+            r"\\.\pipe\rvpn-service-auth-test-{}-{}",
+            std::process::id(),
+            PIPE_SEQ.fetch_add(1, Ordering::SeqCst)
+        );
+        let wide = to_wide(&name);
+        let server = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                1,
+                BUFFER_SIZE,
+                BUFFER_SIZE,
+                0,
+                ptr::null(),
+            )
+        };
+        assert_ne!(server, INVALID_HANDLE_VALUE);
+        let client = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&name)
+            .expect("client connect to test pipe");
+        if unsafe { ConnectNamedPipe(server, ptr::null_mut()) } == 0 {
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(ERROR_PIPE_CONNECTED as i32)
+            );
+        }
+        let identity = authenticate_client(server).expect("client is identifiable");
+        assert_eq!(identity.pid, std::process::id());
+        unsafe {
+            DisconnectNamedPipe(server);
+            CloseHandle(server);
+        }
+        drop(client);
     }
 }
