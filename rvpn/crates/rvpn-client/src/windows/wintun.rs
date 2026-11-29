@@ -425,6 +425,10 @@ fn verify_signer(path: &Path, wide: &[u16]) -> Result<()> {
     }
     // The returned length counts the terminating NUL and may exceed the
     // buffer if the name was truncated; clamp to what was actually written.
+    // The common-name match is informational only: a rogue CA could issue a
+    // cert with this CN, so it is not what guards the DLL — the SHA-256 hash
+    // pin in verify_sha256 is. The CN check exists to fail loudly on an
+    // obviously wrong signer, not as a trust boundary.
     let cn = String::from_utf16_lossy(&name[..(len as usize - 1).min(name.len())]);
     if cn != EXPECTED_SIGNER_SUBJECT {
         bail!(

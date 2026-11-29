@@ -7,19 +7,25 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_SUCCESS, GetLastError, HLOCAL, HANDLE, LUID, LocalFree, WIN32_ERROR,
+};
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, GetSecurityInfo,
+    SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid,
-    GetAce, IsValidSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinCreatorGroupSid, WinCreatorOwnerSid,
-    WinLocalSystemSid,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, AdjustTokenPrivileges, CreateWellKnownSid,
+    DACL_SECURITY_INFORMATION, EqualSid, GetAce, IsValidSid, LUID_AND_ATTRIBUTES,
+    LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SE_PRIVILEGE_ENABLED, SE_TAKE_OWNERSHIP_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    TOKEN_QUERY, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinCreatorGroupSid,
+    WinCreatorOwnerSid, WinLocalSystemSid,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{HRESULT, PCWSTR, PWSTR, w};
 
 /// TrustedInstaller (NT SERVICE\TrustedInstaller) owns and services many
@@ -31,8 +37,18 @@ const TRUSTED_INSTALLER_SID: &str =
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
 /// ACCESS_ALLOWED_ACE_TYPE (0x00): the windows crate does not export the
-/// ACE type constants, so the one value we filter on is defined here.
+/// ACE type constants, so the values this code filters on are defined here.
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x00;
+/// ACCESS_ALLOWED_OBJECT_ACE_TYPE (0x05): grants access like
+/// ACCESS_ALLOWED_ACE but carries extra object-type fields this code does
+/// not parse.
+const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 0x05;
+/// ACCESS_ALLOWED_CALLBACK_ACE_TYPE (0x09): grants access gated on an
+/// Authz callback.
+const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 0x09;
+/// ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE (0x0B): object + callback
+/// variant.
+const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE: u8 = 0x0B;
 
 /// Access-mask bits that let a principal modify a directory or the files in
 /// it (add/replace/delete/rename — exactly what a DLL swap needs).
@@ -156,20 +172,46 @@ pub(crate) fn owner_is_trusted(path: &Path, trusted: &[Vec<u8>]) -> Result<bool>
     Ok(sid_in_set(owner, trusted))
 }
 
-/// DACL check for a directory a privileged file is loaded from: no
-/// ACCESS_ALLOWED_ACE may grant write to a principal outside `trusted`.
-/// A missing DACL (grants everything to everyone) and an unreadable or
-/// invalid SID are refused outright.
+/// How check_write_acl treats an ACE type. Only ACCESS_ALLOWED_ACE (0x00)
+/// has a layout this code can inspect; the other allow-type ACEs (object
+/// and callback variants) also grant access but carry extra fields, so
+/// they are refused as untrusted rather than silently skipped. Deny, audit
+/// and other non-granting ACE types are skipped.
+#[derive(Debug, PartialEq)]
+enum AceClass {
+    Inspect,
+    Skip,
+    Refuse,
+}
+
+fn classify_ace_type(ace_type: u8) -> AceClass {
+    match ace_type {
+        ACCESS_ALLOWED_ACE_TYPE => AceClass::Inspect,
+        ACCESS_ALLOWED_OBJECT_ACE_TYPE
+        | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+        | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => AceClass::Refuse,
+        _ => AceClass::Skip,
+    }
+}
+
+/// DACL check for a directory a privileged file is loaded from: the owner
+/// must be trusted (an owner can always rewrite the DACL, so an untrusted
+/// owner defeats the ACE check), no ACCESS_ALLOWED_ACE may grant write to
+/// a principal outside `trusted`, and allow-type ACEs of any other layout
+/// (object/callback variants) are untrusted. A missing DACL (grants
+/// everything to everyone) and an unreadable or invalid SID are refused
+/// outright.
 pub(crate) fn check_write_acl(dir: &Path, trusted: &[Vec<u8>]) -> Result<()> {
     let wide = wide_path(dir);
+    let mut owner = PSID(std::ptr::null_mut());
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
     let err = unsafe {
         GetNamedSecurityInfoW(
             PCWSTR::from_raw(wide.as_ptr()),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner),
             None,
             Some(&mut dacl),
             None,
@@ -179,6 +221,18 @@ pub(crate) fn check_write_acl(dir: &Path, trusted: &[Vec<u8>]) -> Result<()> {
     check(err, "GetNamedSecurityInfoW")?;
     // Frees the security descriptor on every exit path below.
     let _guard = LocalFreeGuard(descriptor.0);
+    // The owner always has implicit WRITE_DAC: an untrusted owner could
+    // rewrite the DACL at will, so ownership must be checked first.
+    if owner.0.is_null() {
+        bail!("{} has no owner SID", dir.display());
+    }
+    if !sid_in_set(owner, trusted) {
+        bail!(
+            "{} is owned by untrusted principal {}",
+            dir.display(),
+            sid_display(owner)
+        );
+    }
     if dacl.is_null() {
         bail!(
             "{} has no DACL (grants full access to everyone)",
@@ -203,8 +257,16 @@ pub(crate) fn check_write_acl(dir: &Path, trusted: &[Vec<u8>]) -> Result<()> {
         unsafe { GetAce(dacl, index, &mut ace) }.context("GetAce failed")?;
         // SAFETY: GetAce returned a pointer to a valid ACE inside `dacl`.
         let header = unsafe { &*(ace as *const ACE_HEADER) };
-        if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
-            continue;
+        match classify_ace_type(header.AceType) {
+            AceClass::Skip => continue,
+            AceClass::Refuse => {
+                bail!(
+                    "{} has an allow-type ACE of uninspected layout (type {})",
+                    dir.display(),
+                    header.AceType
+                );
+            }
+            AceClass::Inspect => {}
         }
         // SAFETY: the header identified an ACCESS_ALLOWED_ACE.
         let ace = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
@@ -229,6 +291,82 @@ pub(crate) fn check_write_acl(dir: &Path, trusted: &[Vec<u8>]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Same owner check as [`owner_is_trusted`], but on an already-open handle:
+/// used where the file must be validated through the same handle it is
+/// later read from (no name-based TOCTOU window).
+pub(crate) fn handle_owner_is_trusted(handle: HANDLE, trusted: &[Vec<u8>]) -> Result<bool> {
+    let mut owner = PSID(std::ptr::null_mut());
+    let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+    let err = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut descriptor),
+        )
+    };
+    check(err, "GetSecurityInfo")?;
+    // Frees the security descriptor on every exit path below.
+    let _guard = LocalFreeGuard(descriptor.0);
+    if owner.0.is_null() {
+        bail!("object has no owner SID");
+    }
+    Ok(sid_in_set(owner, trusted))
+}
+
+/// Enable SE_TAKE_OWNERSHIP_NAME on the current process token: claiming
+/// ownership of an object the caller has no WRITE_OWNER on requires it.
+/// Fails hard when the privilege is missing (the client runs elevated in
+/// TUN mode, so its token always carries it). AdjustTokenPrivileges reports
+/// success even when it only partially adjusted, so GetLastError must
+/// confirm ERROR_SUCCESS.
+pub(crate) fn enable_take_ownership_privilege() -> Result<()> {
+    let mut token = HANDLE(std::ptr::null_mut());
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    }
+    .context("OpenProcessToken failed")?;
+    let _token_guard = CloseHandleGuard(token);
+
+    let mut luid = LUID::default();
+    unsafe { LookupPrivilegeValueW(None, SE_TAKE_OWNERSHIP_NAME, &mut luid) }
+        .context("LookupPrivilegeValueW(SE_TAKE_OWNERSHIP_NAME) failed")?;
+    let privileges = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    // The return value is intentionally ignored: AdjustTokenPrivileges
+    // reports success even when it only partially adjusted, so GetLastError
+    // (ERROR_SUCCESS) is the authoritative check.
+    let _ = unsafe { AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None) };
+    check(
+        unsafe { GetLastError() },
+        "AdjustTokenPrivileges(SE_TAKE_OWNERSHIP_NAME)",
+    )
+}
+
+/// Closes a Win32 handle on every exit path (process tokens and similar).
+pub(crate) struct CloseHandleGuard(pub HANDLE);
+
+impl Drop for CloseHandleGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
 }
 
 /// Render a SID as "S-1-..." for diagnostics; falls back to a placeholder.
@@ -364,6 +502,21 @@ mod tests {
         // FILE_READ_ATTRIBUTES (0x80) and READ_CONTROL (0x20000) neither.
         assert_eq!(WRITE_BITS & 0x0000_0080, 0);
         assert_eq!(WRITE_BITS & 0x0002_0000, 0);
+    }
+
+    /// ACE-type classification: only ACCESS_ALLOWED_ACE (0x00) is inspected;
+    /// every other allow-type (object 0x05, callback 0x09, callback-object
+    /// 0x0B) grants access too but is refused as untrusted, and non-granting
+    /// types (deny 0x01, audit 0x02) are skipped.
+    #[test]
+    fn allow_ace_types_other_than_plain_allowed_are_refused() {
+        assert_eq!(classify_ace_type(0x00), AceClass::Inspect);
+        assert_eq!(classify_ace_type(0x05), AceClass::Refuse);
+        assert_eq!(classify_ace_type(0x09), AceClass::Refuse);
+        assert_eq!(classify_ace_type(0x0B), AceClass::Refuse);
+        // ACCESS_DENIED_ACE (0x01) and SYSTEM_AUDIT_ACE (0x02) grant nothing.
+        assert_eq!(classify_ace_type(0x01), AceClass::Skip);
+        assert_eq!(classify_ace_type(0x02), AceClass::Skip);
     }
 
     /// Volume roots are exempt from the reparse-point check: the prefix-only

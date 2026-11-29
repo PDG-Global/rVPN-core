@@ -25,12 +25,18 @@
 //! The state file lives at `%ProgramData%\rvpn\route_state.json` in a
 //! directory created with a SYSTEM + Administrators-only ACL (ProgramData is
 //! resolved via `SHGetKnownFolderPath`, never the user-controllable
-//! environment). Before an existing state file is trusted for restore it is
-//! validated: it must be a plain file (no reparse point/junction) owned by
+//! environment). A pre-existing directory may have been planted by an
+//! unprivileged user, who would own it — and an owner can always rewrite the
+//! DACL — so it is taken over (ownership to Administrators, restricted DACL
+//! reset) or refused. Before an existing state file is trusted for restore
+//! it is opened once with FILE_FLAG_OPEN_REPARSE_POINT and validated through
+//! that same handle: it must be a plain file (no reparse point) owned by
 //! SYSTEM or Administrators — anything else is refused, loudly.
 
 use std::ffi::c_void;
+use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::windows::io::FromRawHandle as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -39,18 +45,27 @@ use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND,
-    ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS, WIN32_ERROR,
+    ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_READ, HANDLE, WIN32_ERROR,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceIndexToLuid, CreateIpForwardEntry2, DNS_INTERFACE_SETTINGS,
-    DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER, DeleteIpForwardEntry2, FreeMibTable,
+    DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER, DeleteIpForwardEntry2,
     GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
     GAA_FLAG_SKIP_UNICAST, GET_ADAPTERS_ADDRESSES_FLAGS, GetAdaptersAddresses, GetBestRoute2,
-    GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry, GetUnicastIpAddressEntry,
-    IP_ADAPTER_ADDRESSES_LH, IP_ADDRESS_PREFIX, InitializeIpInterfaceEntry, MIB_IF_ROW2,
-    MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
-    SetInterfaceDnsSettings, SetIpInterfaceEntry, SetUnicastIpAddressEntry,
+    GetIfEntry2, GetIpInterfaceEntry, GetUnicastIpAddressEntry, IP_ADAPTER_ADDRESSES_LH,
+    IP_ADDRESS_PREFIX, MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
+    MIB_UNICASTIPADDRESS_ROW, SetInterfaceDnsSettings, SetIpInterfaceEntry,
+    SetUnicastIpAddressEntry,
 };
+// Only the debug-build diagnostics (dump_covering_rows / MibTableGuard)
+// use these.
+#[cfg(debug_assertions)]
+use windows::Win32::NetworkManagement::IpHelper::{
+    FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2,
+};
+// Only the debug-build diagnostic probe (diagnose_set_failure) uses this.
+#[cfg(debug_assertions)]
+use windows::Win32::NetworkManagement::IpHelper::InitializeIpInterfaceEntry;
 use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows::Win32::Networking::WinSock::{
     ADDRESS_FAMILY, AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0,
@@ -58,13 +73,21 @@ use windows::Win32::Networking::WinSock::{
     SOCKADDR_INET,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    SetNamedSecurityInfoW,
 };
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows::Win32::Security::{
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    WinBuiltinAdministratorsSid,
+};
+use windows::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GetFileInformationByHandle, OPEN_EXISTING,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-use windows::core::{GUID, HRESULT, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 
 use super::nrpt;
 use super::sec;
@@ -84,13 +107,18 @@ pub(crate) const V6_COVERING: [&str; 2] = ["::/1", "8000::/1"];
 
 /// Gate for the SetIpInterfaceEntry failure probe: when set, a failed Set
 /// dumps the Get-filled row and probes which row variants this interface
-/// accepts before the error is reported. See diagnose_set_failure.
+/// accepts before the error is reported. See diagnose_set_failure. Debug
+/// builds only — the probe makes real SetIpInterfaceEntry calls, so it is
+/// compiled out of release builds.
+#[cfg(debug_assertions)]
 const IFMETRIC_DEBUG_ENV: &str = "RVPN_IFMETRIC_DEBUG";
 
 /// Gate for the route-leak diagnostics dump: when set, a failed
 /// route-resolution check dumps the winning route, the adapter state, and
 /// the longest-prefix candidates from the forward table. See
 /// diagnose_route_leak. Read-only; never changes the fail-closed behavior.
+/// Debug builds only — compiled out of release builds.
+#[cfg(debug_assertions)]
 const ROUTE_DEBUG_ENV: &str = "RVPN_ROUTE_DEBUG";
 
 /// Representative probe addresses for the post-install leak check
@@ -291,21 +319,22 @@ impl Drop for RouteGuard {
 /// start retries them; a fully restored file is deleted. Call this at client
 /// start, before applying any new state.
 pub fn restore_from_state_file(state_path: &Path) {
-    let contents = match std::fs::read_to_string(state_path) {
-        Ok(c) => c,
-        Err(_) => return, // no crash state: nothing to restore
+    let contents = match read_trusted_state_file(state_path) {
+        Ok(Some(contents)) => contents,
+        Ok(None) => return, // no crash state: nothing to restore
+        Err(e) => {
+            // The file drives elevated restore operations, so it must be
+            // exactly the file we wrote: no reparse point anywhere in the
+            // path, and owned by SYSTEM or the Administrators group.
+            // Anything else could have been planted by malware running as
+            // the user and is refused (loudly) rather than restored.
+            warn!(
+                "refusing to restore from untrusted route state {}: {e:#}",
+                state_path.display()
+            );
+            return;
+        }
     };
-    // The file drives elevated restore operations, so it must be exactly the
-    // file we wrote: no reparse points, and owned by SYSTEM or the
-    // Administrators group. Anything else could have been planted by malware
-    // running as the user and is refused (loudly) rather than restored.
-    if let Err(e) = validate_state_file(state_path) {
-        warn!(
-            "refusing to restore from untrusted route state {}: {e:#}",
-            state_path.display()
-        );
-        return;
-    }
     warn!(
         "found leftover route state at {}; restoring system routing",
         state_path.display()
@@ -323,6 +352,59 @@ pub fn restore_from_state_file(state_path: &Path) {
         state_path,
         rollback_state(&state, &WIN32_OPS, &nrpt::POWERSHELL_OPS),
     );
+}
+
+/// Read the crash-state file through a single validated handle. The file is
+/// opened ONCE with FILE_FLAG_OPEN_REPARSE_POINT — a planted reparse point
+/// is then opened as itself, never followed — validated through that handle
+/// and read from the SAME handle, so there is no TOCTOU window between
+/// validation and use. Ok(None) when no state file exists.
+fn read_trusted_state_file(path: &Path) -> Result<Option<String>> {
+    // Every path component must be a real directory or file: a junction
+    // planted in the parent chain would redirect the open somewhere else.
+    sec::check_no_reparse_points(path)?;
+    let wide = sec::wide_path(path);
+    let handle = match unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    } {
+        Ok(handle) => handle,
+        Err(e) if e.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| format!("Failed to open {}", path.display()));
+        }
+    };
+    // SAFETY: `handle` is a valid, owned file handle returned above; the
+    // File takes ownership and closes it on drop.
+    let mut file = unsafe { std::fs::File::from_raw_handle(handle.0 as _) };
+    validate_open_state_file(handle)?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    Ok(Some(contents))
+}
+
+/// Validate the state file through the open handle it will be read from.
+fn validate_open_state_file(handle: HANDLE) -> Result<()> {
+    // FILE_FLAG_OPEN_REPARSE_POINT opens a reparse point as itself rather
+    // than following it, so one is detectable through the handle.
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(handle, &mut info) }
+        .context("GetFileInformationByHandle failed")?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        bail!("file is a reparse point/junction");
+    }
+    if !sec::handle_owner_is_trusted(handle, &sec::trusted_system_sids()?)? {
+        bail!("file owner is neither SYSTEM nor Administrators");
+    }
+    Ok(())
 }
 
 impl RouteGuard {
@@ -557,24 +639,37 @@ fn program_data() -> Result<PathBuf> {
     Ok(PathBuf::from(resolved))
 }
 
-/// Create the state directory with a SYSTEM + Administrators-only ACL. The
-/// SDDL string builds a protected DACL granting full access to SYSTEM and
-/// the Administrators group only, inherited by everything created below
-/// (including route_state.json); non-admin users get nothing.
-fn ensure_state_dir(dir: &Path) -> Result<()> {
+/// The SDDL of the restricted DACL on the state directory: full access to
+/// SYSTEM and the Administrators group only, protected from inheriting
+/// parent ACEs, inherited by everything created below (including
+/// route_state.json). Non-admin users get nothing.
+const STATE_DIR_SDDL: &str = "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)";
+
+/// Security descriptor from STATE_DIR_SDDL; caller frees it (LocalFreeGuard).
+fn state_dir_descriptor() -> Result<PSECURITY_DESCRIPTOR> {
+    let wide: Vec<u16> = STATE_DIR_SDDL
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            w!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)"),
+            PCWSTR::from_raw(wide.as_ptr()),
             SDDL_REVISION_1,
             &mut descriptor,
             None,
         )
     }
     .context("failed to build security descriptor for the state directory")?;
+    Ok(descriptor)
+}
+
+/// Create the state directory with the restricted DACL. Returns true when
+/// the directory was created, false when it already existed.
+fn create_state_dir(dir: &Path) -> Result<bool> {
+    let descriptor = state_dir_descriptor()?;
     // Frees the descriptor on every exit path below.
     let _guard = sec::LocalFreeGuard(descriptor.0);
-
     let attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor.0,
@@ -582,34 +677,130 @@ fn ensure_state_dir(dir: &Path) -> Result<()> {
     };
     let wide = sec::wide_path(dir);
     match unsafe { CreateDirectoryW(PCWSTR::from_raw(wide.as_ptr()), Some(&attributes)) } {
-        Ok(()) => return Ok(()),
-        Err(e) if e.code() == HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) => {}
-        Err(e) => {
-            return Err(e).with_context(|| format!("Failed to create {}", dir.display()));
-        }
+        Ok(()) => Ok(true),
+        Err(e) if e.code() == HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("Failed to create {}", dir.display())),
     }
-    // The directory already existed: it must at least be a real directory,
-    // not a junction planted to redirect our writes somewhere else.
-    if sec::is_reparse_point(dir)? {
-        bail!(
-            "refusing to use {}: it is a reparse point/junction",
-            dir.display()
-        );
-    }
-    Ok(())
 }
 
-/// A state file is trusted only if it is a plain file (no reparse point:
-/// junctions, symlinks or placeholder files could redirect the elevated
-/// process elsewhere) and is owned by SYSTEM or the Administrators group —
-/// matching the ACL the directory is created with.
-fn validate_state_file(path: &Path) -> Result<()> {
-    if sec::is_reparse_point(path)? {
-        bail!("file is a reparse point/junction");
+/// Claim ownership of the state directory for the Administrators group. An
+/// unprivileged user who pre-created the folder owns it, and an owner can
+/// always rewrite the DACL — so ownership must move to a trusted principal
+/// before the ACL can be trusted. Administrators is chosen over SYSTEM:
+/// claiming ownership only requires SeTakeOwnershipPrivilege (admin tokens
+/// carry it), while setting an arbitrary owner SID would additionally need
+/// SeRestorePrivilege.
+fn set_owner_administrators(dir: &Path) -> Result<()> {
+    sec::enable_take_ownership_privilege()?;
+    let admins = sec::well_known_sid(WinBuiltinAdministratorsSid)?;
+    let wide = sec::wide_path(dir);
+    let err = unsafe {
+        SetNamedSecurityInfoW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(PSID(admins.as_ptr() as *mut c_void)),
+            None,
+            None,
+            None,
+        )
+    };
+    check(err, "SetNamedSecurityInfoW(owner)")
+}
+
+/// Reset the state directory's DACL to the restricted set, protected from
+/// parent inheritance. After [`set_owner_administrators`] the caller owns
+/// the directory and has WRITE_DAC, so this cannot be blocked by the old
+/// DACL; PROTECTED cuts inherited user-writable ACEs off.
+fn set_restricted_dacl(dir: &Path) -> Result<()> {
+    let descriptor = state_dir_descriptor()?;
+    // Frees the descriptor on every exit path below.
+    let _guard = sec::LocalFreeGuard(descriptor.0);
+    let mut present = BOOL(0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut defaulted = BOOL(0);
+    unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) }
+        .context("state directory security descriptor has no DACL")?;
+    if !present.as_bool() || dacl.is_null() {
+        bail!("state directory security descriptor has no DACL");
     }
-    if !sec::owner_is_trusted(path, &sec::trusted_system_sids()?)? {
-        bail!("file owner is neither SYSTEM nor Administrators");
+    let wide = sec::wide_path(dir);
+    let err = unsafe {
+        SetNamedSecurityInfoW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(dacl),
+            None,
+        )
+    };
+    check(err, "SetNamedSecurityInfoW(DACL)")
+}
+
+/// Operations behind a seam so the takeover logic is testable without a
+/// real directory (same style as CoveringRouteOps): production uses the
+/// Win32 implementations; tests substitute stubs that simulate a
+/// user-owned folder.
+#[derive(Clone, Copy)]
+struct StateDirOps {
+    /// Creates the directory with the restricted DACL; returns true when it
+    /// was created, false when it already existed.
+    create: fn(&Path) -> Result<bool>,
+    /// Refuses when any path component is a reparse point.
+    check_no_reparse: fn(&Path) -> Result<()>,
+    /// Owner is SYSTEM or Administrators.
+    owner_is_trusted: fn(&Path, &[Vec<u8>]) -> Result<bool>,
+    /// Owner trusted AND no untrusted write ACE (includes the owner check).
+    check_write_acl: fn(&Path, &[Vec<u8>]) -> Result<()>,
+    /// Claim ownership for Administrators.
+    take_ownership: fn(&Path) -> Result<()>,
+    /// Reset the restricted, inheritance-protected DACL.
+    set_restricted_dacl: fn(&Path) -> Result<()>,
+}
+
+const WIN32_STATE_DIR_OPS: StateDirOps = StateDirOps {
+    create: create_state_dir,
+    check_no_reparse: sec::check_no_reparse_points,
+    owner_is_trusted: sec::owner_is_trusted,
+    check_write_acl: sec::check_write_acl,
+    take_ownership: set_owner_administrators,
+    set_restricted_dacl: set_restricted_dacl,
+};
+
+/// Create the state directory with a SYSTEM + Administrators-only ACL.
+/// If the directory already existed it may have been pre-created by an
+/// unprivileged user, who would then own it — and an owner can always
+/// rewrite the DACL, steering the elevated restore via route_state.json.
+/// Such a directory is taken over (ownership moves to Administrators and
+/// the restricted DACL is reset); when that cannot be done the directory
+/// is refused (fail closed) rather than trusted.
+fn ensure_state_dir(dir: &Path) -> Result<()> {
+    ensure_state_dir_with_ops(dir, WIN32_STATE_DIR_OPS)
+}
+
+fn ensure_state_dir_with_ops(dir: &Path, ops: StateDirOps) -> Result<()> {
+    if (ops.create)(dir)? {
+        return Ok(());
     }
+    // The directory already existed: no path component may be a reparse
+    // point — a junction swap after this check would redirect the elevated
+    // temp write + rename of the state file somewhere else.
+    (ops.check_no_reparse)(dir)?;
+    let trusted = sec::trusted_system_sids()?;
+    if (ops.owner_is_trusted)(dir, &trusted)? && (ops.check_write_acl)(dir, &trusted).is_ok() {
+        // Already owned by SYSTEM/Administrators with a restricted DACL.
+        return Ok(());
+    }
+    // User-plantable or misconfigured: take it over or refuse. Both calls
+    // fail hard on error, so a directory we could not secure is never used.
+    warn!(
+        "state directory {} was not securely owned/configured; taking ownership and resetting its ACL",
+        dir.display()
+    );
+    (ops.take_ownership)(dir)?;
+    (ops.set_restricted_dacl)(dir)?;
     Ok(())
 }
 
@@ -1162,10 +1353,15 @@ pub async fn watchdog(luid: NET_LUID_LH, ops: WatchdogOps) -> Result<()> {
 /// route-leak path, both when the lookup resolves via the wrong interface
 /// and when the lookup itself errors (e.g. ERROR_NETWORK_UNREACHABLE); the
 /// callers still bail and roll back, so the dump only explains the failure.
+/// Debug builds only — compiled out of release builds, where the function
+/// is a no-op and RVPN_ROUTE_DEBUG has no effect.
 fn dump_route_leak(dest: IpAddr, expected_luid: NET_LUID_LH) {
+    #[cfg(debug_assertions)]
     if std::env::var_os(ROUTE_DEBUG_ENV).is_some() {
         diagnose_route_leak(dest, expected_luid);
     }
+    #[cfg(not(debug_assertions))]
+    let _ = (dest, expected_luid);
 }
 
 /// Read-only diagnostics for a route leak: why the lookup for `dest` did
@@ -1173,7 +1369,9 @@ fn dump_route_leak(dest: IpAddr, expected_luid: NET_LUID_LH) {
 /// adapter's interface state and per-family metrics, and every
 /// forward-table row whose prefix contains the destination (the
 /// longest-prefix candidates), which shows whether our /1 rows are present
-/// and how they differ from what wins. Never mutates state.
+/// and how they differ from what wins. Never mutates state. Debug builds
+/// only (gated by dump_route_leak).
+#[cfg(debug_assertions)]
 fn diagnose_route_leak(dest: IpAddr, expected_luid: NET_LUID_LH) {
     let family = match dest {
         IpAddr::V4(_) => AF_INET,
@@ -1252,7 +1450,9 @@ fn diagnose_route_leak(dest: IpAddr, expected_luid: NET_LUID_LH) {
 }
 
 /// All forward-table rows whose destination prefix contains `dest` (the
-/// longest-prefix candidates for it), longest first. Read-only.
+/// longest-prefix candidates for it), longest first. Read-only. Debug
+/// builds only (companion of diagnose_route_leak).
+#[cfg(debug_assertions)]
 fn dump_covering_rows(dest: IpAddr, family: ADDRESS_FAMILY, expected_luid: NET_LUID_LH) {
     let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
     let err = unsafe { GetIpForwardTable2(family, &mut table) };
@@ -1303,15 +1503,20 @@ fn dump_covering_rows(dest: IpAddr, family: ADDRESS_FAMILY, expected_luid: NET_L
 }
 
 /// Frees a MIB table allocated by GetIpForwardTable2 on every exit path.
+/// Debug builds only (companion of dump_covering_rows).
+#[cfg(debug_assertions)]
 struct MibTableGuard(*mut MIB_IPFORWARD_TABLE2);
 
+#[cfg(debug_assertions)]
 impl Drop for MibTableGuard {
     fn drop(&mut self) {
         unsafe { FreeMibTable(self.0 as *const std::ffi::c_void) };
     }
 }
 
-/// Human-readable rendering of a SOCKADDR_INET for diagnostics.
+/// Human-readable rendering of a SOCKADDR_INET for diagnostics. Only the
+/// debug-build diagnostics and the unit tests use it.
+#[cfg(any(debug_assertions, test))]
 fn sockaddr_display(sa: &SOCKADDR_INET) -> String {
     // SAFETY: the family field selects the initialized union member.
     let family = unsafe { sa.si_family };
@@ -1327,7 +1532,9 @@ fn sockaddr_display(sa: &SOCKADDR_INET) -> String {
 }
 
 /// Whether the forward-row prefix contains `dest` (making the row a
-/// longest-prefix candidate for the destination).
+/// longest-prefix candidate for the destination). Only the debug-build
+/// diagnostics and the unit tests use it.
+#[cfg(any(debug_assertions, test))]
 fn prefix_contains(prefix: &IP_ADDRESS_PREFIX, dest: IpAddr) -> bool {
     let len = prefix.PrefixLength as u32;
     // SAFETY: the family field selects the initialized union member; the
@@ -1591,21 +1798,37 @@ fn restore_interface_metric(luid: NET_LUID_LH, record: &InterfaceMetricState) ->
     set_ip_interface(set_row, &row)
 }
 
-/// SetIpInterfaceEntry with failure diagnostics: when RVPN_IFMETRIC_DEBUG
-/// is set, a failure dumps the Get-filled row and probes which row variants
-/// this interface accepts before the error is reported.
+/// SetIpInterfaceEntry with failure diagnostics: in debug builds, when
+/// RVPN_IFMETRIC_DEBUG is set, a failure dumps the Get-filled row and probes
+/// which row variants this interface accepts before the error is reported.
+/// Release builds skip the probe entirely (it makes real SetIpInterfaceEntry
+/// calls) and go straight to the error.
 fn set_ip_interface(mut set_row: MIB_IPINTERFACE_ROW, get_row: &MIB_IPINTERFACE_ROW) -> Result<()> {
     let err = unsafe { SetIpInterfaceEntry(&mut set_row) };
+    diagnose_set_failure_gated(err, get_row);
+    check(err, "SetIpInterfaceEntry")
+}
+
+/// Debug builds: run the probe on failure when RVPN_IFMETRIC_DEBUG is set.
+/// Release builds: no-op — the probe calls the real SetIpInterfaceEntry, so
+/// it is compiled out of release.
+#[cfg(debug_assertions)]
+fn diagnose_set_failure_gated(err: WIN32_ERROR, get_row: &MIB_IPINTERFACE_ROW) {
     if err != ERROR_SUCCESS && std::env::var_os(IFMETRIC_DEBUG_ENV).is_some() {
         diagnose_set_failure(get_row);
     }
-    check(err, "SetIpInterfaceEntry")
 }
+
+#[cfg(not(debug_assertions))]
+fn diagnose_set_failure_gated(_err: WIN32_ERROR, _get_row: &MIB_IPINTERFACE_ROW) {}
 
 /// Diagnostic probe for SetIpInterfaceEntry failures (RVPN_IFMETRIC_DEBUG):
 /// dump every field of the Get-filled row, then probe which row variants
 /// SetIpInterfaceEntry accepts for this interface. Smoke-run evidence: even
 /// the unmodified Get row fails with ERROR_INVALID_PARAMETER on wintun.
+/// Debug builds only — the probes make real SetIpInterfaceEntry calls, so
+/// this is compiled out of release builds.
+#[cfg(debug_assertions)]
 fn diagnose_set_failure(get_row: &MIB_IPINTERFACE_ROW) {
     warn!(
         "ifmetric debug: Get-filled MIB_IPINTERFACE_ROW fields: \
@@ -1677,6 +1900,8 @@ fn diagnose_set_failure(get_row: &MIB_IPINTERFACE_ROW) {
 }
 
 /// Run one probe variant and log whether SetIpInterfaceEntry accepts it.
+/// Debug builds only (companion of diagnose_set_failure).
+#[cfg(debug_assertions)]
 fn probe_set(label: &str, row: &MIB_IPINTERFACE_ROW) {
     let mut row = *row;
     let err = unsafe { SetIpInterfaceEntry(&mut row) };
@@ -1949,6 +2174,208 @@ mod tests {
     /// Serializes the tests that share NRPT_REMOVED (fn-pointer stubs
     /// cannot capture, so the counter is a static).
     static NRPT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    // ---- state directory takeover ------------------------------------------
+
+    /// Call log shared by the state-dir stubs (fn pointers cannot capture,
+    /// so the log is a static; the tests serialize on STATE_DIR_TEST_LOCK).
+    static STATE_DIR_CALLS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    static STATE_DIR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn stub_dir_create_existed(_dir: &Path) -> Result<bool> {
+        STATE_DIR_CALLS.lock().unwrap().push("create");
+        Ok(false)
+    }
+
+    fn stub_dir_create_created(_dir: &Path) -> Result<bool> {
+        STATE_DIR_CALLS.lock().unwrap().push("create");
+        Ok(true)
+    }
+
+    fn stub_dir_no_reparse(_dir: &Path) -> Result<()> {
+        STATE_DIR_CALLS.lock().unwrap().push("check_no_reparse");
+        Ok(())
+    }
+
+    fn stub_dir_reparse_fails(_dir: &Path) -> Result<()> {
+        STATE_DIR_CALLS.lock().unwrap().push("check_no_reparse");
+        bail!("injected junction in the path")
+    }
+
+    fn stub_dir_owner_trusted(_dir: &Path, _trusted: &[Vec<u8>]) -> Result<bool> {
+        STATE_DIR_CALLS.lock().unwrap().push("owner_is_trusted");
+        Ok(true)
+    }
+
+    /// Simulates the pre-created, user-owned folder: its owner is neither
+    /// SYSTEM nor Administrators.
+    fn stub_dir_owner_untrusted(_dir: &Path, _trusted: &[Vec<u8>]) -> Result<bool> {
+        STATE_DIR_CALLS.lock().unwrap().push("owner_is_trusted");
+        Ok(false)
+    }
+
+    fn stub_dir_acl_ok(_dir: &Path, _trusted: &[Vec<u8>]) -> Result<()> {
+        STATE_DIR_CALLS.lock().unwrap().push("check_write_acl");
+        Ok(())
+    }
+
+    fn stub_dir_acl_bad(_dir: &Path, _trusted: &[Vec<u8>]) -> Result<()> {
+        STATE_DIR_CALLS.lock().unwrap().push("check_write_acl");
+        bail!("user-writable ACE present")
+    }
+
+    fn stub_dir_take_ownership(_dir: &Path) -> Result<()> {
+        STATE_DIR_CALLS.lock().unwrap().push("take_ownership");
+        Ok(())
+    }
+
+    fn stub_dir_take_ownership_fails(_dir: &Path) -> Result<()> {
+        STATE_DIR_CALLS.lock().unwrap().push("take_ownership");
+        bail!("injected takeover failure")
+    }
+
+    fn stub_dir_set_dacl(_dir: &Path) -> Result<()> {
+        STATE_DIR_CALLS.lock().unwrap().push("set_restricted_dacl");
+        Ok(())
+    }
+
+    fn state_dir_test_ops(
+        create: fn(&Path) -> Result<bool>,
+        check_no_reparse: fn(&Path) -> Result<()>,
+        owner_is_trusted: fn(&Path, &[Vec<u8>]) -> Result<bool>,
+        check_write_acl: fn(&Path, &[Vec<u8>]) -> Result<()>,
+        take_ownership: fn(&Path) -> Result<()>,
+    ) -> StateDirOps {
+        StateDirOps {
+            create,
+            check_no_reparse,
+            owner_is_trusted,
+            check_write_acl,
+            take_ownership,
+            set_restricted_dacl: stub_dir_set_dacl,
+        }
+    }
+
+    fn state_dir_calls() -> Vec<&'static str> {
+        STATE_DIR_CALLS.lock().unwrap().clone()
+    }
+
+    /// A pre-created, user-owned rvpn folder (owner neither SYSTEM nor
+    /// Administrators) must be taken over: ownership is claimed for
+    /// Administrators and the restricted DACL reset, ownership first.
+    /// Without the takeover the user owner could rewrite the DACL and steer
+    /// the elevated restore via route_state.json.
+    #[test]
+    fn user_owned_state_dir_is_taken_over() {
+        let _lock = STATE_DIR_TEST_LOCK.lock().unwrap();
+        STATE_DIR_CALLS.lock().unwrap().clear();
+        let ops = state_dir_test_ops(
+            stub_dir_create_existed,
+            stub_dir_no_reparse,
+            stub_dir_owner_untrusted,
+            stub_dir_acl_ok,
+            stub_dir_take_ownership,
+        );
+        ensure_state_dir_with_ops(Path::new(r"C:\ProgramData\rvpn"), ops).unwrap();
+        let calls = state_dir_calls();
+        let reparse = calls.iter().position(|c| *c == "check_no_reparse").unwrap();
+        let take = calls.iter().position(|c| *c == "take_ownership").unwrap();
+        let dacl = calls
+            .iter()
+            .position(|c| *c == "set_restricted_dacl")
+            .unwrap();
+        assert!(reparse < take, "reparse check runs before the takeover");
+        assert!(take < dacl, "ownership precedes the DACL reset");
+    }
+
+    /// When the takeover itself fails the folder is refused (fail closed),
+    /// never silently used.
+    #[test]
+    fn failed_takeover_refuses_the_directory() {
+        let _lock = STATE_DIR_TEST_LOCK.lock().unwrap();
+        STATE_DIR_CALLS.lock().unwrap().clear();
+        let ops = state_dir_test_ops(
+            stub_dir_create_existed,
+            stub_dir_no_reparse,
+            stub_dir_owner_untrusted,
+            stub_dir_acl_ok,
+            stub_dir_take_ownership_fails,
+        );
+        assert!(ensure_state_dir_with_ops(Path::new(r"C:\ProgramData\rvpn"), ops).is_err());
+        assert!(!state_dir_calls().contains(&"set_restricted_dacl"));
+    }
+
+    /// A directory already owned by SYSTEM/Administrators with a restricted
+    /// DACL is used as-is, without touching its security descriptor.
+    #[test]
+    fn trusted_state_dir_is_not_taken_over() {
+        let _lock = STATE_DIR_TEST_LOCK.lock().unwrap();
+        STATE_DIR_CALLS.lock().unwrap().clear();
+        let ops = state_dir_test_ops(
+            stub_dir_create_existed,
+            stub_dir_no_reparse,
+            stub_dir_owner_trusted,
+            stub_dir_acl_ok,
+            stub_dir_take_ownership,
+        );
+        ensure_state_dir_with_ops(Path::new(r"C:\ProgramData\rvpn"), ops).unwrap();
+        let calls = state_dir_calls();
+        assert!(!calls.contains(&"take_ownership"));
+        assert!(!calls.contains(&"set_restricted_dacl"));
+    }
+
+    /// A trusted owner is not enough when the DACL grants a user write: the
+    /// takeover repairs it.
+    #[test]
+    fn user_writable_acl_triggers_takeover() {
+        let _lock = STATE_DIR_TEST_LOCK.lock().unwrap();
+        STATE_DIR_CALLS.lock().unwrap().clear();
+        let ops = state_dir_test_ops(
+            stub_dir_create_existed,
+            stub_dir_no_reparse,
+            stub_dir_owner_trusted,
+            stub_dir_acl_bad,
+            stub_dir_take_ownership,
+        );
+        ensure_state_dir_with_ops(Path::new(r"C:\ProgramData\rvpn"), ops).unwrap();
+        let calls = state_dir_calls();
+        assert!(calls.contains(&"take_ownership"));
+        assert!(calls.contains(&"set_restricted_dacl"));
+    }
+
+    /// A junction anywhere in the path refuses the directory BEFORE any
+    /// takeover is attempted.
+    #[test]
+    fn reparse_component_refuses_before_takeover() {
+        let _lock = STATE_DIR_TEST_LOCK.lock().unwrap();
+        STATE_DIR_CALLS.lock().unwrap().clear();
+        let ops = state_dir_test_ops(
+            stub_dir_create_existed,
+            stub_dir_reparse_fails,
+            stub_dir_owner_untrusted,
+            stub_dir_acl_ok,
+            stub_dir_take_ownership,
+        );
+        assert!(ensure_state_dir_with_ops(Path::new(r"C:\ProgramData\rvpn"), ops).is_err());
+        assert!(!state_dir_calls().contains(&"take_ownership"));
+    }
+
+    /// A freshly created directory already has the restricted DACL from
+    /// CreateDirectoryW; nothing else is needed.
+    #[test]
+    fn freshly_created_dir_needs_no_takeover() {
+        let _lock = STATE_DIR_TEST_LOCK.lock().unwrap();
+        STATE_DIR_CALLS.lock().unwrap().clear();
+        let ops = state_dir_test_ops(
+            stub_dir_create_created,
+            stub_dir_no_reparse,
+            stub_dir_owner_untrusted,
+            stub_dir_acl_ok,
+            stub_dir_take_ownership,
+        );
+        ensure_state_dir_with_ops(Path::new(r"C:\ProgramData\rvpn"), ops).unwrap();
+        assert_eq!(state_dir_calls(), vec!["create"]);
+    }
 
     fn nrpt_recording_remove(_servers: &[IpAddr]) -> Result<()> {
         NRPT_REMOVED.fetch_add(1, Ordering::SeqCst);
