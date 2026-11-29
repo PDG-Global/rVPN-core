@@ -1470,19 +1470,58 @@ mod tests {
     ///
     /// Windows-only like the whole module; #[ignore] keeps it out of CI. The
     /// dynamic session removes every probe filter when the engine closes.
+    ///
+    /// Safety (Thomas): the control filter is a BLOCK with no conditions, so
+    /// while installed it blocks every new outbound IPv4 connection on the
+    /// machine. The engine handle is held in a Drop guard (panic-safe
+    /// cleanup) and a 60 s watchdog closes it on a hang, so a stuck probe
+    /// can never leave the PC offline.
     #[test]
     #[ignore = "elevated manual diagnostic: installs real WFP filters"]
     fn wfp_dns_block_probe() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
         use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
             FwpmFilterGetById0, FwpmFreeMemory0,
         };
+
+        /// Closes the engine handle on drop, including during panic unwind,
+        /// so the dynamic session (and every probe filter, including the
+        /// unconditional control block) never outlives the probe.
+        struct ProbeEngineGuard(HANDLE);
+        impl Drop for ProbeEngineGuard {
+            fn drop(&mut self) {
+                println!("probe: guard closing engine; the dynamic session removes the filters");
+                close_engine(self.0);
+            }
+        }
 
         println!("=== rvpn WFP DNS block probe ===");
         let engine = match open_dns_engine() {
             Ok(handle) => handle,
             Err(e) => panic!("probe: engine open failed (run from an elevated shell): {e:#}"),
         };
+        let guard = ProbeEngineGuard(engine);
+        // Hard timeout: if the probe hangs (a blocking FFI call, a wedged
+        // thread), closing the engine handle removes the filters and unblocks
+        // the machine without waiting for the process to be killed. HANDLE
+        // wraps a raw pointer and is not Send, so cross the thread boundary
+        // as a usize and rebuild the HANDLE inside the watchdog thread.
+        let finished = Arc::new(AtomicBool::new(false));
+        {
+            let engine_bits = engine.0 as usize;
+            let finished = Arc::clone(&finished);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(60));
+                if !finished.load(Ordering::SeqCst) {
+                    println!("probe: HARD TIMEOUT after 60 s -- closing engine handle (all filters removed)");
+                    unsafe {
+                        let _ = FwpmEngineClose0(HANDLE(engine_bits as *mut core::ffi::c_void));
+                    }
+                }
+            });
+        }
         let plan = dns_block_filter_plan();
         let mut installed: Vec<(&'static str, u64)> = Vec::new();
         let install_start = Instant::now();
@@ -1563,8 +1602,9 @@ mod tests {
                 }
             }
         }
-        println!("probe: closing engine; the dynamic session removes all {} filters", installed.len());
-        close_engine(engine);
+        println!("probe: done; marking finished so the watchdog stands down");
+        finished.store(true, Ordering::SeqCst);
+        drop(guard);
     }
 
     /// Probe-local add that logs the raw FwpmFilterAdd0 return code and the
