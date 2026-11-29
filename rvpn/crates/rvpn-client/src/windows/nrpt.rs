@@ -25,7 +25,12 @@
 //! other system change — recorded in route_state.json BEFORE the rule is
 //! applied, removed on clean teardown (RouteGuard drop) and on crash
 //! recovery (restore_from_state_file), so a leftover rule can never break
-//! DNS after the VPN is gone.
+//! DNS after the VPN is gone. The rule carries our DisplayName
+//! ([`RULE_DISPLAY_NAME`]) and Comment, and removal only ever touches
+//! rules recognisably ours (our DisplayName, or an unnamed rule with
+//! exactly our nameserver set from older clients) — never a foreign NRPT
+//! rule. A future uninstaller should remove the rule named
+//! [`RULE_DISPLAY_NAME`] the same way.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -43,9 +48,20 @@ use windows::core::PWSTR;
 pub struct NrptOps {
     /// Install the `.` catch-all rule pointing at the given nameservers.
     pub install: fn(&[IpAddr]) -> Result<()>,
-    /// Remove every `.` rule (idempotent: Ok when none exist).
-    pub remove: fn() -> Result<()>,
+    /// Remove OUR `.` rules only (idempotent: Ok when none exist). The
+    /// nameservers are the recorded tunnel DNS, used to also recognize
+    /// unnamed rules installed by older clients.
+    pub remove: fn(&[IpAddr]) -> Result<()>,
 }
+
+/// DisplayName marking the rule as ours: crash recovery and a future
+/// uninstaller can remove exactly this rule and never a foreign one (e.g.
+/// a corporate NRPT rule or another VPN's).
+pub const RULE_DISPLAY_NAME: &str = "rVPN-Tunnel-DNS";
+
+/// Comment carried by the rule for the same identification purpose.
+pub const RULE_COMMENT: &str =
+    "Installed by the rVPN client while connected; removed on disconnect and uninstall";
 
 /// Production operations via the DnsClient PowerShell module.
 pub const POWERSHELL_OPS: NrptOps = NrptOps {
@@ -57,27 +73,47 @@ fn install_via_powershell(servers: &[IpAddr]) -> Result<()> {
     run_powershell(&install_script(servers))
 }
 
-fn remove_via_powershell() -> Result<()> {
-    run_powershell(REMOVE_SCRIPT)
+fn remove_via_powershell(servers: &[IpAddr]) -> Result<()> {
+    run_powershell(&remove_script(servers))
 }
 
-/// Add-DnsClientNrptRule invocation for the `.` catch-all. The nameservers
-/// are parsed IpAddrs from our own config, so they cannot inject into the
-/// command line.
+/// Add-DnsClientNrptRule invocation for the `.` catch-all, marked with our
+/// DisplayName and Comment so removal (and a future uninstaller) can
+/// recognize it as ours. The nameservers are parsed IpAddrs from our own
+/// config, so they cannot inject into the command line.
 fn install_script(servers: &[IpAddr]) -> String {
     let joined = servers
         .iter()
         .map(|s| format!("'{s}'"))
         .collect::<Vec<_>>()
         .join(",");
-    format!("Add-DnsClientNrptRule -Namespace '.' -NameServers @({joined})")
+    format!(
+        "Add-DnsClientNrptRule -Namespace '.' -NameServers @({joined}) \
+         -DisplayName '{RULE_DISPLAY_NAME}' -Comment '{RULE_COMMENT}'"
+    )
 }
 
-/// Remove exactly the rules we could have installed: namespace `.` only.
-/// Get-DnsClientNrptRule has no -Namespace filter on all builds, so filter
-/// in the pipeline.
-const REMOVE_SCRIPT: &str = "Get-DnsClientNrptRule | Where-Object { $_.Namespace -eq '.' } \
-     | Remove-DnsClientNrptRule -Force -Confirm:$false";
+/// Narrow removal: only rules that are recognisably OURS are touched,
+/// never a blanket Remove-DnsClientNrptRule. A rule counts as ours when
+/// (a) it is in the `.` namespace and carries our DisplayName, or (b) it
+/// is an unnamed rule in the `.` namespace whose nameserver set equals
+/// exactly the recorded tunnel DNS — that second clause catches rules
+/// installed by client versions predating the DisplayName marking. Both
+/// sides are sorted before joining, so ordering differences do not matter.
+fn remove_script(servers: &[IpAddr]) -> String {
+    let mut sorted: Vec<String> = servers.iter().map(ToString::to_string).collect();
+    sorted.sort();
+    let expected = sorted.join(",");
+    format!(
+        "$expected = '{expected}'; \
+         Get-DnsClientNrptRule | Where-Object {{ \
+         $_.Namespace -eq '.' -and ( \
+         $_.DisplayName -eq '{RULE_DISPLAY_NAME}' -or \
+         ([string]::IsNullOrEmpty($_.DisplayName) -and \
+         ((@($_.NameServers) | Sort-Object) -join ',') -eq $expected)) }} | \
+         Remove-DnsClientNrptRule -Force -Confirm:$false"
+    )
+}
 
 /// Run a PowerShell command with the DnsClient module and fail on non-zero
 /// exit. See the module doc for why the spawn is hardened this way.
@@ -169,7 +205,9 @@ mod tests {
 
     /// The install script must target exactly the `.` namespace with every
     /// configured nameserver quoted as a literal — the rule the smoke test
-    /// counts with Get-DnsClientNrptPolicy while connected.
+    /// counts with Get-DnsClientNrptPolicy while connected — and must carry
+    /// our DisplayName and Comment so crash recovery and a future
+    /// uninstaller can recognize the rule as ours.
     #[test]
     fn install_script_covers_dot_namespace_and_all_servers() {
         let servers = vec![
@@ -181,15 +219,33 @@ mod tests {
         assert!(script.contains("-Namespace '.'"));
         assert!(script.contains("'1.1.1.1'"));
         assert!(script.contains("'1.0.0.1'"));
+        assert!(script.contains(&format!("-DisplayName '{RULE_DISPLAY_NAME}'")));
+        assert!(script.contains(&format!("-Comment '{RULE_COMMENT}'")));
     }
 
-    /// Removal must be scoped to the `.` namespace so unrelated NRPT rules
-    /// (e.g. corporate split-DNS) survive our teardown.
+    /// Removal must be narrow: only rules carrying our DisplayName (or an
+    /// unnamed rule with exactly our recorded nameserver set, from clients
+    /// predating the DisplayName marking) in the `.` namespace — never a
+    /// blanket removal that could wipe a corporate NRPT rule or another
+    /// VPN's.
     #[test]
-    fn remove_script_is_scoped_to_dot() {
-        assert!(REMOVE_SCRIPT.contains("Get-DnsClientNrptRule"));
-        assert!(REMOVE_SCRIPT.contains("$_.Namespace -eq '.'"));
-        assert!(REMOVE_SCRIPT.contains("Remove-DnsClientNrptRule"));
+    fn remove_script_targets_only_our_rule() {
+        let servers = vec![
+            IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+        ];
+        let script = remove_script(&servers);
+        assert!(script.contains("Get-DnsClientNrptRule"));
+        assert!(script.contains("$_.Namespace -eq '.'"));
+        assert!(script.contains("$_.DisplayName -eq 'rVPN-Tunnel-DNS'"));
+        // Legacy recognition clause: unnamed rule with exactly our
+        // nameservers, both sides sorted before joining (so the unsorted
+        // input above still matches).
+        assert!(script.contains("[string]::IsNullOrEmpty($_.DisplayName)"));
+        assert!(script.contains("$expected = '1.0.0.1,1.1.1.1'"));
+        assert!(script.contains("Remove-DnsClientNrptRule"));
+        // The pipeline must filter BEFORE Remove, never remove unfiltered.
+        assert!(script.contains("Where-Object"));
     }
 
     /// The powershell path is derived from the Windows directory, never

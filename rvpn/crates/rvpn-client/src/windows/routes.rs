@@ -642,10 +642,13 @@ fn rollback_state(
 
     // NRPT rule removal comes before the adapter-DNS clear below: while the
     // rule lives it points all name resolution at the tunnel DNS, so the
-    // rule must be gone before that DNS is handed back to DHCP. (The WFP
-    // DNS block outlives this whole rollback, so nothing leaks in between.)
+    // rule must be gone before that DNS is handed back to DHCP. Removal is
+    // narrow — only rules recognisably ours are touched (see nrpt.rs); the
+    // recorded tunnel DNS doubles as the legacy-install recognition set.
+    // (The WFP DNS block outlives this whole rollback, so nothing leaks in
+    // between.)
     if state.nrpt_dot_rule {
-        if let Err(e) = (nrpt.remove)() {
+        if let Err(e) = (nrpt.remove)(&state.dns_servers) {
             warn!("failed to remove NRPT catch-all rule: {e:#}");
             remaining.nrpt_dot_rule = true;
         }
@@ -1938,7 +1941,7 @@ mod tests {
         Ok(())
     }
 
-    fn nrpt_noop_remove() -> Result<()> {
+    fn nrpt_noop_remove(_servers: &[IpAddr]) -> Result<()> {
         Ok(())
     }
 
@@ -1947,7 +1950,7 @@ mod tests {
     /// cannot capture, so the counter is a static).
     static NRPT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn nrpt_recording_remove() -> Result<()> {
+    fn nrpt_recording_remove(_servers: &[IpAddr]) -> Result<()> {
         NRPT_REMOVED.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -2004,7 +2007,7 @@ mod tests {
     /// all name resolution at the dead tunnel DNS.
     #[test]
     fn rollback_keeps_nrpt_record_when_removal_fails() {
-        fn failing_remove() -> Result<()> {
+        fn failing_remove(_servers: &[IpAddr]) -> Result<()> {
             bail!("injected NRPT removal failure")
         }
         let state = AppliedState {
