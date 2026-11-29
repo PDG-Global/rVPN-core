@@ -787,11 +787,11 @@ fn to_fwpm_conditions(conditions: &[Condition]) -> (Vec<FWPM_FILTER_CONDITION0>,
                 },
             },
             Condition::RemoteAddrV4(ip) => {
-                // FWP_V4_ADDR_AND_MASK takes the address in network byte
-                // order; on a little-endian host that is the byte-swapped
-                // integer.
+                // FWP_V4_ADDR_AND_MASK takes the address in HOST byte
+                // order (per the WFP documentation), which is the plain
+                // big-endian reading of the dotted-quad octets.
                 let mut boxed = Box::new(FWP_V4_ADDR_AND_MASK {
-                    addr: u32::from_le_bytes(ip.octets()),
+                    addr: u32::from_be_bytes(ip.octets()),
                     mask: u32::MAX,
                 });
                 let mut v = FWP_CONDITION_VALUE0 {
@@ -1371,17 +1371,19 @@ mod tests {
         );
     }
 
-    /// Byte-order pin: the WFP FWP_V4_ADDR_AND_MASK takes the address in
-    /// network byte order; on a little-endian host that is the byte-swapped
-    /// integer. A wrong conversion here would silently permit the wrong
-    /// host while the server's connection is blocked.
+    /// Byte-order pin: FWP_V4_ADDR_AND_MASK takes the address in HOST byte
+    /// order — that is its documented contract ("the IPv4 address in host
+    /// order" / "mask in host order") — so the integer is the plain
+    /// big-endian reading of the dotted-quad octets on any host. A wrong
+    /// conversion here would silently permit the wrong host while the
+    /// server's connection is blocked.
     #[test]
-    fn remote_addr_v4_condition_is_network_byte_order() {
+    fn remote_addr_v4_condition_is_host_byte_order() {
         let (converted, keepers) = to_fwpm_conditions(&[Condition::RemoteAddrV4(TEST_SERVER_IP)]);
         assert_eq!(converted.len(), 1);
         assert_eq!(keepers.addr_mask_boxes.len(), 1);
         let addr_mask = &keepers.addr_mask_boxes[0];
-        assert_eq!(addr_mask.addr, u32::from_le_bytes(TEST_SERVER_IP.octets()));
+        assert_eq!(addr_mask.addr, u32::from_be_bytes(TEST_SERVER_IP.octets()));
         assert_eq!(addr_mask.mask, u32::MAX);
     }
 
