@@ -204,7 +204,7 @@ fn add_filter(
     weight: u64,
     conditions: *mut FWPM_FILTER_CONDITION0,
     num_conditions: u32,
-) -> Result<()> {
+) -> Result<u64> {
     let name_w = wide(name);
     let desc_w = wide(description);
     let key = unsafe { CoCreateGuid() }.context("CoCreateGuid failed")?;
@@ -230,7 +230,7 @@ fn add_filter(
     let err = unsafe { FwpmFilterAdd0(engine, &mut filter, None, Some(&mut id)) };
     check(err, "FwpmFilterAdd0")?;
     debug!("WFP filter '{}' installed (id {})", name, id);
-    Ok(())
+    Ok(id)
 }
 
 // ---- DNS block (port 53 / DoT 853, all interfaces except the tunnel) ------
@@ -733,6 +733,7 @@ fn add_filter_from_spec(engine: HANDLE, filter: &FilterSpec) -> Result<()> {
         conditions.as_mut_ptr(),
         conditions.len() as u32,
     )
+    .map(|_| ())
 }
 
 /// Boxes backing pointer-typed condition values, kept alive until
@@ -1440,5 +1441,106 @@ mod tests {
         let result = block_ipv6_with_ops(ipv6_test_ops(stub_ipv6_install_fail));
         assert!(result.is_err());
         assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 1);
+    }
+
+    /// API-level diagnostic for the vanishing-filter symptom seen in the
+    /// smoke evidence run (2026-11-29): the three 'rVPN DNS block' and three
+    /// 'rVPN LAN name-resolution block' filters (BLOCK with non-empty
+    /// conditions) disappear from netsh enumeration within seconds of
+    /// install, while every PERMIT and every unconditional BLOCK installed
+    /// milliseconds apart in the same dynamic session survives. No delete
+    /// path exists in the code and no close event is logged.
+    ///
+    /// This probe installs exactly [`dns_block_filter_plan`] on a real
+    /// dynamic-session engine, captures each id returned by FwpmFilterAdd0,
+    /// then calls FwpmFilterGetById0 for every id at t=0/1/2/3/5/10 seconds.
+    /// That discriminates:
+    ///   - dead at t=0: the add was never durably committed (async BFE
+    ///     rejection) — GetById returns not-found from the start;
+    ///   - alive at t=0 then dying: something deletes the filter seconds
+    ///     later (the timestamp narrows the culprit);
+    ///   - GetById reports present while netsh misses it: the filter exists
+    ///     but is unenumerable, so the smoke's counting is wrong, not the
+    ///     filter.
+    ///
+    /// Diagnostics only: always passes unless engine open or filter add
+    /// itself fails. Run manually from an elevated shell:
+    ///
+    ///   cargo test -p rvpn-client --lib wfp_dns_block_probe -- --ignored --nocapture
+    ///
+    /// Windows-only like the whole module; #[ignore] keeps it out of CI. The
+    /// dynamic session removes every probe filter when the engine closes.
+    #[test]
+    #[ignore = "elevated manual diagnostic: installs real WFP filters"]
+    fn wfp_dns_block_probe() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
+            FwpmFilterGetById0, FwpmFreeMemory0,
+        };
+
+        println!("=== rvpn WFP DNS block probe ===");
+        let engine = match open_dns_engine() {
+            Ok(handle) => handle,
+            Err(e) => panic!("probe: engine open failed (run from an elevated shell): {e:#}"),
+        };
+        let plan = dns_block_filter_plan();
+        let mut installed: Vec<(&'static str, u64)> = Vec::new();
+        let install_start = Instant::now();
+        for spec in &plan {
+            let (mut conditions, _keepers) = to_fwpm_conditions(&spec.conditions);
+            let id = match add_filter(
+                engine,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                spec.name,
+                spec.description,
+                spec.action,
+                spec.weight,
+                conditions.as_mut_ptr(),
+                conditions.len() as u32,
+            ) {
+                Ok(id) => id,
+                Err(e) => panic!("probe: add of '{}' failed: {e:#}", spec.name),
+            };
+            installed.push((spec.name, id));
+            println!("probe: installed '{}' id={}", spec.name, id);
+        }
+        for seconds in [0u64, 1, 2, 3, 5, 10] {
+            let target = install_start + Duration::from_secs(seconds);
+            let now = Instant::now();
+            if target > now {
+                std::thread::sleep(target - now);
+            }
+            let elapsed = install_start.elapsed().as_secs_f64();
+            for (name, id) in &installed {
+                let mut out: *mut FWPM_FILTER0 = std::ptr::null_mut();
+                let err = unsafe { FwpmFilterGetById0(engine, *id, &mut out) };
+                if err == 0 {
+                    // Copy the fields we report, then free the engine-allocated
+                    // filter before it can leak.
+                    let (num_conditions, weight) = unsafe {
+                        let f = &*out;
+                        let w = if f.weight.r#type == FWP_UINT64
+                            && !f.weight.Anonymous.uint64.is_null()
+                        {
+                            *f.weight.Anonymous.uint64
+                        } else {
+                            0
+                        };
+                        (f.numFilterConditions, w)
+                    };
+                    let mut mem: *mut core::ffi::c_void = out.cast();
+                    unsafe { FwpmFreeMemory0(&mut mem) };
+                    println!(
+                        "probe: t+{elapsed:.2}s id={id} '{name}': PRESENT (conditions={num_conditions}, weight={weight})"
+                    );
+                } else {
+                    println!(
+                        "probe: t+{elapsed:.2}s id={id} '{name}': NOT-FOUND err={err:#010x}"
+                    );
+                }
+            }
+        }
+        println!("probe: closing engine; the dynamic session removes all {} filters", installed.len());
+        close_engine(engine);
     }
 }
