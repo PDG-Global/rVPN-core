@@ -15,6 +15,17 @@
 //!
 //! The DNS block below (port 53 / DoT 853 on every interface except the
 //! tunnel) uses the same dynamic-session machinery; see the DNS section.
+//!
+//! Lifetime: the BLOCK filters (the IPv6 block and the DNS / LAN
+//! name-resolution blocks) are installed once per connection session and
+//! held across every reconnect attempt — dropping them between attempts
+//! would open a leak window where traffic escapes over the physical
+//! adapter unprotected — and removed only when the session is torn down
+//! (explicit Disconnect); see [`LeakBlocks`]. The tunnel-LUID DNS PERMIT
+//! is per-adapter instead: each retry creates a fresh wintun adapter with
+//! a new LUID, so it is installed per attempt ([`permit_tunnel_dns`]) and
+//! dropped with the attempt. While no permit exists the blocks keep DNS
+//! off every interface — fail closed across the reconnect.
 
 use std::ptr;
 
@@ -306,13 +317,47 @@ impl Drop for DnsBlockGuard {
 /// NET_LUID value; DNS to port 53/853 through it is permitted while every
 /// other interface is blocked. LAN name resolution (LLMNR/mDNS/NetBIOS)
 /// is blocked on every interface except loopback.
+///
+/// This is the whole plan in one guard. The reconnect-safe split main.rs
+/// uses is [`block_off_tunnel_dns`] (session-lifetime blocks) plus
+/// [`permit_tunnel_dns`] (per-attempt permit for the current adapter's
+/// LUID); see the module docs.
 pub fn block_dns(tunnel_luid: u64) -> Result<DnsBlockGuard> {
     block_dns_with_ops(tunnel_luid, WIN32_DNS_OPS)
 }
 
 fn block_dns_with_ops(tunnel_luid: u64, ops: DnsBlockOps) -> Result<DnsBlockGuard> {
+    install_dns_plan(dns_filter_plan(tunnel_luid), ops)
+}
+
+/// Install the session-lifetime DNS leak blocks: the loopback permit, the
+/// off-tunnel DNS blocks and the LAN name-resolution blocks — everything
+/// that has no per-adapter LUID dependency. Held across reconnects; see
+/// [`LeakBlocks`].
+pub fn block_off_tunnel_dns() -> Result<DnsBlockGuard> {
+    block_off_tunnel_dns_with_ops(WIN32_DNS_OPS)
+}
+
+fn block_off_tunnel_dns_with_ops(ops: DnsBlockOps) -> Result<DnsBlockGuard> {
+    install_dns_plan(dns_block_filter_plan(), ops)
+}
+
+/// Install the per-attempt tunnel permit: DNS to port 53/853 through the
+/// wintun adapter identified by `tunnel_luid` is permitted at a weight
+/// above the session blocks. Each retry creates a fresh adapter with a new
+/// LUID, so this is installed per attempt and dropped with the attempt —
+/// while no permit exists the session blocks keep DNS off every interface
+/// (fail closed).
+pub fn permit_tunnel_dns(tunnel_luid: u64) -> Result<DnsBlockGuard> {
+    permit_tunnel_dns_with_ops(tunnel_luid, WIN32_DNS_PERMIT_OPS)
+}
+
+fn permit_tunnel_dns_with_ops(tunnel_luid: u64, ops: DnsBlockOps) -> Result<DnsBlockGuard> {
+    install_dns_plan(dns_tunnel_permit_plan(tunnel_luid), ops)
+}
+
+fn install_dns_plan(plan: Vec<DnsFilter>, ops: DnsBlockOps) -> Result<DnsBlockGuard> {
     let engine = (ops.open)()?;
-    let plan = dns_filter_plan(tunnel_luid);
     let filter_count = plan.len();
     for filter in &plan {
         if let Err(e) = (ops.add)(engine, filter) {
@@ -329,6 +374,51 @@ fn block_dns_with_ops(tunnel_luid: u64, ops: DnsBlockOps) -> Result<DnsBlockGuar
     })
 }
 
+/// Session-lifetime leak-protection blocks: the IPv6 fail-fast block and
+/// the off-tunnel DNS / LAN name-resolution blocks, held across every
+/// reconnect attempt of a connection session. Installed on the first
+/// attempt that reaches network setup and removed only when the session is
+/// torn down (explicit Disconnect); dropping them between attempts would
+/// open a leak window where traffic escapes over the physical adapter
+/// unprotected. The per-adapter DNS permit is separate
+/// ([`permit_tunnel_dns`]): each retry creates a fresh adapter with a new
+/// LUID, so it is reinstalled per attempt and dropped with the attempt —
+/// DNS fails closed while no tunnel exists.
+pub struct LeakBlocks {
+    _v6: Ipv6BlockGuard,
+    _dns: DnsBlockGuard,
+}
+
+/// Operations behind the two block engines, injectable for tests (same
+/// seam style as [`Ipv6BlockOps`]/[`DnsBlockOps`]).
+#[derive(Clone, Copy)]
+pub struct LeakBlockOps {
+    pub v6: Ipv6BlockOps,
+    pub dns: DnsBlockOps,
+}
+
+/// Production operations: the dynamic-session IPv6 and DNS block engines.
+pub const WIN32_LEAK_OPS: LeakBlockOps = LeakBlockOps {
+    v6: WIN32_IPV6_OPS,
+    dns: WIN32_DNS_OPS,
+};
+
+/// Install the session-lifetime leak-protection blocks. Requires no
+/// special privileges beyond what the client already runs with (WFP filter
+/// add needs admin).
+pub fn install_leak_blocks() -> Result<LeakBlocks> {
+    install_leak_blocks_with_ops(WIN32_LEAK_OPS)
+}
+
+fn install_leak_blocks_with_ops(ops: LeakBlockOps) -> Result<LeakBlocks> {
+    // Install order: v6 first, then the DNS/LAN blocks. On a DNS failure
+    // the v6 guard drops, closing its engine and removing its filters, so
+    // a partial install never stays behind.
+    let v6 = block_ipv6_with_ops(ops.v6)?;
+    let dns = block_off_tunnel_dns_with_ops(ops.dns)?;
+    Ok(LeakBlocks { _v6: v6, _dns: dns })
+}
+
 /// The full DNS filter set: loopback and tunnel permits at PERMIT_WEIGHT,
 /// the blocks one step below at BLOCK_WEIGHT. WFP evaluates filters at a
 /// layer by descending weight and the first match with a terminating action
@@ -336,8 +426,20 @@ fn block_dns_with_ops(tunnel_luid: u64, ops: DnsBlockOps) -> Result<DnsBlockGuar
 /// everything else to port 53/853 is blocked. The LAN name-resolution
 /// blocks carry no LocalInterface condition, so they match on the tunnel
 /// too — there is no on-tunnel resolver for them — and only the loopback
-/// permit outranks them.
+/// permit outranks them. This is the union of [`dns_block_filter_plan`] and
+/// [`dns_tunnel_permit_plan`]; install order between the two parts is
+/// irrelevant because WFP decides by weight, not insertion order.
 fn dns_filter_plan(tunnel_luid: u64) -> Vec<DnsFilter> {
+    let mut plan = dns_block_filter_plan();
+    plan.extend(dns_tunnel_permit_plan(tunnel_luid));
+    plan
+}
+
+/// The session-lifetime part of the plan: the loopback permit and every
+/// block (off-tunnel DNS and LAN name resolution). Nothing here depends on
+/// the per-adapter LUID, so it can be installed once and held across
+/// reconnects.
+fn dns_block_filter_plan() -> Vec<DnsFilter> {
     let mut plan = vec![DnsFilter {
         name: "rVPN DNS loopback permit",
         description: "Allow loopback DNS while off-tunnel DNS is blocked (local resolvers)",
@@ -345,19 +447,6 @@ fn dns_filter_plan(tunnel_luid: u64) -> Vec<DnsFilter> {
         weight: PERMIT_WEIGHT,
         conditions: vec![Condition::Loopback],
     }];
-    for (proto, port) in dns_ports() {
-        plan.push(DnsFilter {
-            name: "rVPN DNS tunnel permit",
-            description: "Allow DNS through the wintun tunnel adapter only",
-            action: FWP_ACTION_PERMIT,
-            weight: PERMIT_WEIGHT,
-            conditions: vec![
-                Condition::LocalInterface(tunnel_luid),
-                Condition::Protocol(proto),
-                Condition::RemotePort(port),
-            ],
-        });
-    }
     for (proto, port) in dns_ports() {
         plan.push(DnsFilter {
             name: "rVPN DNS block",
@@ -379,6 +468,27 @@ fn dns_filter_plan(tunnel_luid: u64) -> Vec<DnsFilter> {
         });
     }
     plan
+}
+
+/// The per-attempt part of the plan: one tunnel-LUID permit per DNS
+/// (protocol, port) pair, scoped to the adapter this attempt created. A
+/// reconnect creates a fresh adapter with a new LUID, so this plan is
+/// installed per attempt, never held across attempts.
+fn dns_tunnel_permit_plan(tunnel_luid: u64) -> Vec<DnsFilter> {
+    dns_ports()
+        .into_iter()
+        .map(|(proto, port)| DnsFilter {
+            name: "rVPN DNS tunnel permit",
+            description: "Allow DNS through the wintun tunnel adapter only",
+            action: FWP_ACTION_PERMIT,
+            weight: PERMIT_WEIGHT,
+            conditions: vec![
+                Condition::LocalInterface(tunnel_luid),
+                Condition::Protocol(proto),
+                Condition::RemotePort(port),
+            ],
+        })
+        .collect()
 }
 
 /// (protocol, remote port) pairs the block covers: plain DNS over UDP and
@@ -409,6 +519,22 @@ fn open_dns_engine() -> Result<HANDLE> {
         "Dynamic session: DNS leak filters die with the client process",
     )
 }
+
+fn open_dns_permit_engine() -> Result<HANDLE> {
+    open_dynamic_session(
+        "rVPN DNS tunnel permit",
+        "Dynamic session: per-adapter DNS permit filters die with the connection attempt",
+    )
+}
+
+/// Production operations for the per-attempt tunnel permit: a dynamic
+/// session on its own engine handle, so closing the attempt's guard removes
+/// the permit filters without touching the session blocks.
+pub const WIN32_DNS_PERMIT_OPS: DnsBlockOps = DnsBlockOps {
+    open: open_dns_permit_engine,
+    add: add_dns_filter,
+    close: close_engine,
+};
 
 fn close_engine(engine: HANDLE) {
     unsafe {
@@ -758,6 +884,133 @@ mod tests {
         let result = block_dns_with_ops(TEST_TUNNEL_LUID, dns_test_ops(stub_fail_on_third));
         assert!(result.is_err());
         assert_eq!(DNS_CLOSED.load(Ordering::SeqCst), 1);
+    }
+
+    // ---- session blocks vs per-attempt permit (reconnect lifetime) ---------
+
+    static SESSION_DNS_CLOSED: AtomicUsize = AtomicUsize::new(0);
+    static PERMIT_DNS_CLOSED: AtomicUsize = AtomicUsize::new(0);
+
+    fn stub_session_close(_engine: HANDLE) {
+        SESSION_DNS_CLOSED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn stub_permit_close(_engine: HANDLE) {
+        PERMIT_DNS_CLOSED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn dns_test_ops_with_close(
+        add: fn(HANDLE, &DnsFilter) -> Result<()>,
+        close: fn(HANDLE),
+    ) -> DnsBlockOps {
+        DnsBlockOps {
+            open: stub_open,
+            add,
+            close,
+        }
+    }
+
+    /// The session block plan must carry no tunnel-LUID condition: it is
+    /// installed once and held across reconnects, and each reconnect creates
+    /// a fresh adapter with a new LUID, so an adapter-scoped filter in it
+    /// would go stale. It still carries the loopback permit and every block.
+    #[test]
+    fn session_block_plan_has_no_tunnel_permit() {
+        let plan = dns_block_filter_plan();
+        assert!(
+            plan.iter().all(|f| !f
+                .conditions
+                .iter()
+                .any(|c| matches!(c, Condition::LocalInterface(_)))),
+            "no session filter may be scoped to an adapter LUID"
+        );
+        assert_eq!(
+            plan.iter()
+                .filter(|f| f.action == FWP_ACTION_PERMIT
+                    && f.conditions.contains(&Condition::Loopback))
+                .count(),
+            1,
+            "exactly the loopback permit survives"
+        );
+        assert_eq!(
+            plan.iter().filter(|f| f.action == FWP_ACTION_BLOCK).count(),
+            dns_ports().len() + lan_name_resolution_ports().len(),
+            "every DNS and LAN-name block is in the session plan"
+        );
+    }
+
+    /// The per-attempt permit plan is exactly one tunnel permit per DNS
+    /// (protocol, port) pair, pinned to the attempt's adapter LUID; the full
+    /// plan is the union of the session blocks and the permit.
+    #[test]
+    fn tunnel_permit_plan_is_scoped_to_the_attempt_luid() {
+        let permits = dns_tunnel_permit_plan(TEST_TUNNEL_LUID);
+        assert_eq!(permits.len(), dns_ports().len());
+        for permit in &permits {
+            assert!(permit.action == FWP_ACTION_PERMIT);
+            assert!(permit
+                .conditions
+                .contains(&Condition::LocalInterface(TEST_TUNNEL_LUID)));
+        }
+        assert_eq!(
+            dns_filter_plan(TEST_TUNNEL_LUID).len(),
+            dns_block_filter_plan().len() + permits.len(),
+            "the full plan is the union of session blocks and the permit"
+        );
+    }
+
+    /// Simulate a full reconnect cycle through the seams: the session blocks
+    /// install exactly once and are never closed between attempts; each
+    /// attempt's tunnel permit installs for that attempt's new LUID and
+    /// closes with the attempt; only the explicit disconnect (dropping the
+    /// session blocks) closes the block engines — exactly once each.
+    #[test]
+    fn session_blocks_persist_across_reconnect_until_disconnect() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        IPV6_INSTALLED.store(0, Ordering::SeqCst);
+        IPV6_CLOSED.store(0, Ordering::SeqCst);
+        SESSION_DNS_CLOSED.store(0, Ordering::SeqCst);
+        PERMIT_DNS_CLOSED.store(0, Ordering::SeqCst);
+        DNS_ADDED.lock().unwrap().clear();
+
+        let leak_ops = LeakBlockOps {
+            v6: ipv6_test_ops(stub_ipv6_install_ok),
+            dns: dns_test_ops_with_close(stub_add, stub_session_close),
+        };
+        let permit_ops = dns_test_ops_with_close(stub_add, stub_permit_close);
+
+        let blocks = install_leak_blocks_with_ops(leak_ops).expect("session blocks install");
+        assert_eq!(
+            IPV6_INSTALLED.load(Ordering::SeqCst),
+            1,
+            "the IPv6 block installs exactly once per session"
+        );
+
+        // Attempt 1: the permit covers this attempt's adapter; when the
+        // attempt ends the permit is dropped with it...
+        let permit1 =
+            permit_tunnel_dns_with_ops(0xaaaa_aaaa, permit_ops).expect("attempt-1 permit installs");
+        drop(permit1);
+        assert_eq!(PERMIT_DNS_CLOSED.load(Ordering::SeqCst), 1);
+        // ...but the session blocks must be untouched across the reconnect.
+        assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 0);
+        assert_eq!(SESSION_DNS_CLOSED.load(Ordering::SeqCst), 0);
+
+        // Attempt 2: a fresh adapter with a new LUID gets its own permit;
+        // the session blocks are still not reinstalled or removed.
+        let permit2 =
+            permit_tunnel_dns_with_ops(0xbbbb_bbbb, permit_ops).expect("attempt-2 permit installs");
+        drop(permit2);
+        assert_eq!(PERMIT_DNS_CLOSED.load(Ordering::SeqCst), 2);
+        assert_eq!(IPV6_INSTALLED.load(Ordering::SeqCst), 1);
+        assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 0);
+        assert_eq!(SESSION_DNS_CLOSED.load(Ordering::SeqCst), 0);
+
+        // Explicit Disconnect tears the session down: each block engine is
+        // closed exactly once.
+        drop(blocks);
+        assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 1);
+        assert_eq!(SESSION_DNS_CLOSED.load(Ordering::SeqCst), 1);
     }
 
     // ---- IPv6 block lifecycle (same seam style as the DNS block) -----------
