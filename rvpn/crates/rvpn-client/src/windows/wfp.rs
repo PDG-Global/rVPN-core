@@ -482,16 +482,25 @@ fn spawn_dns_filter_watch(ids: &[u64]) {
     let ids = ids.to_vec();
     info!("wfp-watch: polling ids {:?} every 500 ms for 120 s", ids);
     std::thread::spawn(move || {
-        let engine = match open_dynamic_session(
-            "rVPN WFP watch (diagnostic)",
-            "Diagnostic session for RVPN_WFP_WATCH_IDS polling; holds no filters",
-        ) {
-            Ok(handle) => handle,
-            Err(e) => {
-                info!("wfp-watch: engine open failed: {e:#}");
-                return;
-            }
+        // Own, NON-dynamic engine handle (Thomas): the instrument must never
+        // share or close the handle that installed the plan, and a dynamic
+        // session would add another session-bound object to the system being
+        // measured. A plain (session-less) open can query any filter by id.
+        let mut engine = HANDLE::default();
+        let err = unsafe {
+            FwpmEngineOpen0(
+                None::<&windows::core::PCWSTR>,
+                RPC_C_AUTHN_WINNT,
+                None,
+                None,
+                &mut engine,
+            )
         };
+        if err != 0 {
+            info!("wfp-watch: engine open failed rc={err:#010x}");
+            return;
+        }
+        info!("wfp-watch: polling on own non-dynamic handle {:?}", engine);
         let start = std::time::Instant::now();
         let mut previous: Vec<Option<bool>> = vec![None; ids.len()];
         for _ in 0..240 {
@@ -521,6 +530,8 @@ fn spawn_dns_filter_watch(ids: &[u64]) {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
         info!("wfp-watch: 120 s elapsed, poll ends");
+        // Own handle only; the installing handle is never touched here.
+        close_engine(engine);
     });
 }
 
