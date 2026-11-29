@@ -7,10 +7,19 @@
 //!
 //! Why: the chain engine is the same verification path Schannel and WinHTTP
 //! use — it builds the chain against the live Windows root store (including
-//! enterprise-managed and auto-updated roots), fetches missing intermediates
-//! via AIA, and applies the OS hostname (CN/SAN) and validity policy. Chain
-//! building and the SSL policy check run back to back on the same chain, so
-//! the hostname is verified against exactly the chain that was trusted.
+//! enterprise-managed and auto-updated roots) and applies the OS hostname
+//! (CN/SAN) and validity policy. Chain building and the SSL policy check run
+//! back to back on the same chain, so the hostname is verified against
+//! exactly the chain that was trusted.
+//!
+//! The intermediates the server presented in the handshake are staged in an
+//! in-memory certificate store (`CERT_STORE_PROV_MEMORY`) and handed to the
+//! chain engine as `hAdditionalStore`, so the chain completes from the
+//! handshake bytes alone. Without them the engine would have to FETCH a
+//! missing intermediate over the network (AIA retrieval) — which the client's
+//! own IPv4 kill switch blocks during a reconnect, so the chain would come
+//! back partial and every reconnect would fail as untrusted. The same failure
+//! hits any machine without internet access to the issuing CA.
 //!
 //! Trust model (defense in depth, fail closed):
 //!
@@ -124,9 +133,12 @@ impl std::error::Error for ChainRefusal {}
 /// chain-engine outcomes without a live certificate store.
 #[derive(Clone, Copy)]
 pub struct ChainEngineOps {
-    /// Build the chain from the leaf certificate DER and evaluate the SSL
-    /// policy against `hostname`; report the raw outcome codes.
-    pub evaluate: fn(cert_der: &[u8], hostname: &str) -> Result<ChainStatus>,
+    /// Build the chain from the leaf certificate DER plus the intermediates
+    /// the server sent in the handshake (`intermediates_der`, leaf already
+    /// excluded) and evaluate the SSL policy against `hostname`; report the
+    /// raw outcome codes.
+    pub evaluate:
+        fn(leaf_der: &[u8], intermediates_der: &[&[u8]], hostname: &str) -> Result<ChainStatus>,
 }
 
 /// The production chain engine backed by the Win32 APIs.
@@ -134,21 +146,34 @@ pub const WIN32_CHAIN_ENGINE_OPS: ChainEngineOps = ChainEngineOps {
     evaluate: evaluate_chain_win32,
 };
 
-/// Verify a server's leaf certificate against the production Windows chain
-/// engine. See the module header for the trust and revocation policy.
-pub fn verify_server_chain(cert_der: &[u8], hostname: &str) -> Result<ChainVerdict> {
-    verify_server_chain_with_ops(cert_der, hostname, WIN32_CHAIN_ENGINE_OPS)
+/// Verify a server's certificate against the production Windows chain
+/// engine. `intermediates_der` carries the chain certificates from the TLS
+/// handshake (leaf excluded) so the chain builds without AIA network
+/// fetches — see the module header. See the module header for the trust
+/// and revocation policy.
+pub fn verify_server_chain(
+    leaf_der: &[u8],
+    intermediates_der: &[&[u8]],
+    hostname: &str,
+) -> Result<ChainVerdict> {
+    verify_server_chain_with_ops(
+        leaf_der,
+        intermediates_der,
+        hostname,
+        WIN32_CHAIN_ENGINE_OPS,
+    )
 }
 
 /// Verify through an explicit ops implementation (test seam). Win32 API
 /// failures surface as plain errors; verification refusals are wrapped
 /// [`ChainRefusal`]s, downcast-able via `anyhow`.
 pub fn verify_server_chain_with_ops(
-    cert_der: &[u8],
+    leaf_der: &[u8],
+    intermediates_der: &[&[u8]],
     hostname: &str,
     ops: ChainEngineOps,
 ) -> Result<ChainVerdict> {
-    let status = (ops.evaluate)(cert_der, hostname)?;
+    let status = (ops.evaluate)(leaf_der, intermediates_der, hostname)?;
     decide(status).map_err(anyhow::Error::new)
 }
 
@@ -219,21 +244,82 @@ fn decide(status: ChainStatus) -> Result<ChainVerdict, ChainRefusal> {
 /// then `CertVerifyCertificateChainPolicy` with the SSL server-auth policy
 /// and the expected hostname. The same chain object feeds both reads, so the
 /// policy is checked against exactly the chain that was built.
-fn evaluate_chain_win32(cert_der: &[u8], hostname: &str) -> Result<ChainStatus> {
+///
+/// The intermediates the server sent in the handshake are staged in an
+/// in-memory store (`CERT_STORE_PROV_MEMORY`) passed as `hAdditionalStore`:
+/// without it the chain engine would have to FETCH a missing intermediate
+/// over the network (AIA), which the client's own IPv4 kill switch blocks
+/// during reconnect — the chain would be partial and every reconnect would
+/// fail as untrusted. The same applies on machines without internet access
+/// to the CA.
+fn evaluate_chain_win32(
+    leaf_der: &[u8],
+    intermediates_der: &[&[u8]],
+    hostname: &str,
+) -> Result<ChainStatus> {
+    evaluate_chain_win32_flags(leaf_der, intermediates_der, hostname, 0)
+}
+
+/// [`evaluate_chain_win32`] with extra chain flags, for the AIA-disabled
+/// regression test (`CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL`).
+fn evaluate_chain_win32_flags(
+    leaf_der: &[u8],
+    intermediates_der: &[&[u8]],
+    hostname: &str,
+    extra_chain_flags: u32,
+) -> Result<ChainStatus> {
     use std::ffi::c_void;
 
     use windows::core::PWSTR;
     use windows::Win32::Security::Cryptography::{
-        CertCreateCertificateContext, CertGetCertificateChain, CertVerifyCertificateChainPolicy,
-        HTTPSPolicyCallbackData, HTTPSPolicyCallbackData_0, AUTHTYPE_SERVER, CERT_CHAIN_CONTEXT,
-        X509_ASN_ENCODING,
+        CertAddCertificateContextToStore, CertCreateCertificateContext, CertGetCertificateChain,
+        CertOpenStore, CertVerifyCertificateChainPolicy, HTTPSPolicyCallbackData,
+        HTTPSPolicyCallbackData_0, AUTHTYPE_SERVER, CERT_CHAIN_CONTEXT, CERT_OPEN_STORE_FLAGS,
+        CERT_STORE_ADD_USE_EXISTING, CERT_STORE_PROV_MEMORY, X509_ASN_ENCODING,
     };
 
-    let cert = unsafe { CertCreateCertificateContext(X509_ASN_ENCODING, cert_der) };
+    let cert = unsafe { CertCreateCertificateContext(X509_ASN_ENCODING, leaf_der) };
     if cert.is_null() {
         anyhow::bail!("CertCreateCertificateContext failed on the peer certificate");
     }
     let cert = CertContextGuard(cert);
+
+    // Stage the handshake intermediates in an in-memory store (see the
+    // fn-level comment above). CertAddCertificateContextToStore copies the
+    // context into the store, so each source context is freed immediately
+    // after the add.
+    let additional_store = if intermediates_der.is_empty() {
+        None
+    } else {
+        let store = unsafe {
+            CertOpenStore(
+                CERT_STORE_PROV_MEMORY,
+                X509_ASN_ENCODING,
+                None,
+                CERT_OPEN_STORE_FLAGS(0),
+                None,
+            )
+        }
+        .context("CertOpenStore(CERT_STORE_PROV_MEMORY) failed")?;
+        let store = CertStoreGuard(store);
+        for (i, der) in intermediates_der.iter().enumerate() {
+            let ctx = unsafe { CertCreateCertificateContext(X509_ASN_ENCODING, der) };
+            if ctx.is_null() {
+                anyhow::bail!("CertCreateCertificateContext failed on handshake intermediate #{i}");
+            }
+            let ctx = CertContextGuard(ctx);
+            unsafe {
+                CertAddCertificateContextToStore(
+                    Some(store.0),
+                    ctx.0,
+                    CERT_STORE_ADD_USE_EXISTING,
+                    None,
+                )
+            }
+            .with_context(|| format!("failed to stage handshake intermediate #{i}"))?;
+        }
+        Some(store)
+    };
 
     let chain_para = CERT_CHAIN_PARA {
         cbSize: std::mem::size_of::<CERT_CHAIN_PARA>() as u32,
@@ -248,9 +334,11 @@ fn evaluate_chain_win32(cert_der: &[u8], hostname: &str) -> Result<ChainStatus> 
             None,
             cert.0,
             None,
-            None,
+            additional_store.as_ref().map(|s| s.0),
             &chain_para,
-            CERT_CHAIN_REVOCATION_CHECK_CHAIN | CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT,
+            CERT_CHAIN_REVOCATION_CHECK_CHAIN
+                | CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT
+                | extra_chain_flags,
             None,
             &mut chain,
         )
@@ -312,6 +400,17 @@ impl Drop for CertContextGuard {
     }
 }
 
+/// Closes the certificate store on every exit path.
+struct CertStoreGuard(windows::Win32::Security::Cryptography::HCERTSTORE);
+
+impl Drop for CertStoreGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Security::Cryptography::CertCloseStore(Some(self.0), 0);
+        }
+    }
+}
+
 /// Frees the chain context on every exit path.
 struct ChainContextGuard(*mut windows::Win32::Security::Cryptography::CERT_CHAIN_CONTEXT);
 
@@ -365,7 +464,11 @@ mod tests {
         static CANNED_STATUS: Cell<Option<ChainStatus>> = const { Cell::new(None) };
     }
 
-    fn canned_evaluate(_cert_der: &[u8], _hostname: &str) -> Result<ChainStatus> {
+    fn canned_evaluate(
+        _leaf_der: &[u8],
+        _intermediates_der: &[&[u8]],
+        _hostname: &str,
+    ) -> Result<ChainStatus> {
         Ok(CANNED_STATUS
             .with(|c| c.get())
             .expect("test must install a canned ChainStatus"))
@@ -385,7 +488,7 @@ mod tests {
 
     fn verdict_of(status: ChainStatus) -> Result<ChainVerdict> {
         with_canned(status, || {
-            verify_server_chain_with_ops(b"leaf-der", "vpn.example.com", CANNED_OPS)
+            verify_server_chain_with_ops(b"leaf-der", &[], "vpn.example.com", CANNED_OPS)
         })
     }
 
@@ -512,6 +615,137 @@ mod tests {
             policy_error: 0x800B_FFFF, // an unrecognized HRESULT
         });
         assert_eq!(refusal, ChainRefusal::Other);
+    }
+
+    /// A chain whose intermediate is ONLY available from the TLS handshake
+    /// still completes when the intermediates are staged in the additional
+    /// store — with AIA/URL retrieval disabled entirely
+    /// (`CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL`), i.e. the reconnect-behind-
+    /// the-kill-switch scenario. The control run without the intermediates
+    /// shows the partial chain this fix eliminates.
+    #[test]
+    fn handshake_intermediates_complete_chain_without_aia() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
+        };
+        use windows::Win32::Security::Cryptography::{
+            CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_TRUST_IS_PARTIAL_CHAIN,
+        };
+
+        // Each cert needs a DISTINCT subject name: rcgen's default DN is
+        // "rcgen self signed cert" for every cert, and with colliding names
+        // the chain engine would treat the leaf as self-issued and never
+        // look for the real issuers.
+        fn named(name: &str) -> DistinguishedName {
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, name);
+            dn
+        }
+
+        // root -> intermediate -> leaf(vpn.example.com). The root is not in
+        // any machine store, so the completed chain is expected to come back
+        // as an untrusted ROOT — the point is that it COMPLETES (no
+        // partial-chain bit) purely from the handshake intermediates.
+        let root_key = KeyPair::generate().expect("root keygen");
+        let mut root_params =
+            CertificateParams::new(vec!["rvpn-test-root".to_string()]).expect("root params");
+        root_params.distinguished_name = named("rvpn-test-root");
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root = root_params.self_signed(&root_key).expect("root cert");
+
+        let inter_key = KeyPair::generate().expect("intermediate keygen");
+        let mut inter_params = CertificateParams::new(vec!["rvpn-test-intermediate".to_string()])
+            .expect("intermediate params");
+        inter_params.distinguished_name = named("rvpn-test-intermediate");
+        inter_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let inter = inter_params
+            .signed_by(&inter_key, &root, &root_key)
+            .expect("intermediate cert");
+
+        let leaf_key = KeyPair::generate().expect("leaf keygen");
+        let leaf_params =
+            CertificateParams::new(vec!["vpn.example.com".to_string()]).expect("leaf params");
+        let leaf = leaf_params
+            .signed_by(&leaf_key, &inter, &inter_key)
+            .expect("leaf cert");
+
+        // A fully independent hierarchy for the control run: the chain
+        // engine caches discovered intermediates process-wide, so a control
+        // leaf from the SAME hierarchy would still complete from the certs
+        // the main run just used. The control leaf's issuer must have never
+        // been seen for the chain to come back partial.
+        let control_root_key = KeyPair::generate().expect("control root keygen");
+        let mut control_root_params =
+            CertificateParams::new(vec!["rvpn-test-control-root".to_string()])
+                .expect("control root params");
+        control_root_params.distinguished_name = named("rvpn-test-control-root");
+        control_root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let control_root = control_root_params
+            .self_signed(&control_root_key)
+            .expect("control root cert");
+
+        let control_inter_key = KeyPair::generate().expect("control intermediate keygen");
+        let mut control_inter_params =
+            CertificateParams::new(vec!["rvpn-test-control-intermediate".to_string()])
+                .expect("control intermediate params");
+        control_inter_params.distinguished_name = named("rvpn-test-control-intermediate");
+        control_inter_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let control_inter = control_inter_params
+            .signed_by(&control_inter_key, &control_root, &control_root_key)
+            .expect("control intermediate cert");
+
+        let control_key = KeyPair::generate().expect("control leaf keygen");
+        let control_params = CertificateParams::new(vec!["vpn.example.com".to_string()])
+            .expect("control leaf params");
+        let control_leaf = control_params
+            .signed_by(&control_key, &control_inter, &control_inter_key)
+            .expect("control leaf cert");
+
+        let leaf_der: &[u8] = leaf.der().as_ref();
+        let inter_der: &[u8] = inter.der().as_ref();
+        let root_der: &[u8] = root.der().as_ref();
+        let control_leaf_der: &[u8] = control_leaf.der().as_ref();
+
+        // Handshake intermediates (leaf excluded): intermediate + root.
+        let status = evaluate_chain_win32_flags(
+            leaf_der,
+            &[inter_der, root_der],
+            "vpn.example.com",
+            CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
+        )
+        .expect("chain evaluation must not fail at the API level");
+        assert_eq!(
+            status.trust_bits & CERT_TRUST_IS_PARTIAL_CHAIN,
+            0,
+            "handshake intermediates must complete the chain without AIA"
+        );
+        assert_ne!(
+            status.trust_bits & CERT_TRUST_IS_UNTRUSTED_ROOT,
+            0,
+            "the test root is not in the machine store, so the completed \
+             chain must root untrusted"
+        );
+        assert_eq!(
+            decide(status),
+            Err(ChainRefusal::UntrustedRoot),
+            "the untrusted test root must fail closed, not be accepted"
+        );
+
+        // Control: without the handshake intermediates the control leaf
+        // (independent hierarchy) cannot complete its chain with URL
+        // retrieval disabled — the failure mode this fix eliminates.
+        let control = evaluate_chain_win32_flags(
+            control_leaf_der,
+            &[],
+            "vpn.example.com",
+            CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
+        )
+        .expect("control chain evaluation must not fail at the API level");
+        assert_ne!(
+            control.trust_bits & CERT_TRUST_IS_PARTIAL_CHAIN,
+            0,
+            "without the handshake intermediates the chain must be partial"
+        );
     }
 
     /// Every refusal maps to a distinct, specific TLS alert.

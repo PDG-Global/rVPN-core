@@ -305,6 +305,14 @@ fn install_platform_roots(builder: &mut boring::ssl::SslConnectorBuilder) -> Res
 /// because CRL/OCSP being unreachable must not block connecting offline.
 /// The known_hosts identity pin in rvpn-client stays the primary guard and
 /// is unaffected by this check's outcome.
+///
+/// The intermediates from the handshake are passed through so the chain
+/// builds without AIA network fetches (see [`crate::chain_engine`]). Known
+/// follow-up: the chain build — including revocation URL retrievals bounded
+/// to 5 seconds — runs synchronously inside this callback, i.e. inside the
+/// TLS handshake on a tokio worker thread. That is acceptable for now but
+/// should move off the worker (or onto a dedicated thread) if it ever shows
+/// up as handshake latency.
 #[cfg(all(windows, not(target_os = "android")))]
 fn set_windows_chain_verify(builder: &mut boring::ssl::SslConnectorBuilder, hostname: &str) {
     use boring::ssl::{SslAlert, SslVerifyError};
@@ -325,7 +333,28 @@ fn set_windows_chain_verify(builder: &mut boring::ssl::SslConnectorBuilder, host
                     return Err(SslVerifyError::Invalid(SslAlert::INTERNAL_ERROR));
                 }
             };
-            match crate::chain_engine::verify_server_chain(&der, &expected) {
+            // The chain engine needs the intermediates the server sent in
+            // the handshake: without them it would have to fetch them over
+            // the network (AIA), which our own kill switch blocks during
+            // reconnect — see crate::chain_engine. The leaf is first in the
+            // peer chain and is passed separately above.
+            let mut intermediates: Vec<Vec<u8>> = Vec::new();
+            if let Some(chain) = ssl.peer_cert_chain() {
+                for intermediate in chain.iter().skip(1) {
+                    match intermediate.to_der() {
+                        Ok(der) => intermediates.push(der),
+                        Err(e) => {
+                            error!(
+                                "Failed to encode a handshake intermediate ({}); refusing",
+                                e
+                            );
+                            return Err(SslVerifyError::Invalid(SslAlert::INTERNAL_ERROR));
+                        }
+                    }
+                }
+            }
+            let intermediates: Vec<&[u8]> = intermediates.iter().map(Vec::as_slice).collect();
+            match crate::chain_engine::verify_server_chain(&der, &intermediates, &expected) {
                 Ok(verdict) => {
                     crate::chain_engine::log_verdict(verdict, &expected);
                     Ok(())
