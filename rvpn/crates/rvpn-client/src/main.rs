@@ -522,13 +522,13 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 t
             }
             Err(e) => {
-                error!("Failed to connect VPN tunnel: {}", e);
+                error!("Failed to connect VPN tunnel: {:#}", e);
                 // VpnTunnel::connect already recorded handshake_fail; don't double-count.
                 reconnect_attempts += 1;
                 dashboard::record_reconnect();
                 if reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
                     error!("Max connection attempts ({}) reached, giving up", MAX_RECONNECT_ATTEMPTS);
-                    return Err(anyhow::anyhow!("Failed to connect after {} attempts: {}", MAX_RECONNECT_ATTEMPTS, e));
+                    return Err(anyhow::anyhow!("Failed to connect after {} attempts: {:#}", MAX_RECONNECT_ATTEMPTS, e));
                 }
                 let delay_ms = std::cmp::min(
                     INITIAL_RECONNECT_DELAY_MS * (2_u64.pow(reconnect_attempts.min(5))),
@@ -571,7 +571,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         {
             Ok(d) => d,
             Err(e) => {
-                error!("Failed to create TUN device: {}", e);
+                error!("Failed to create TUN device: {:#}", e);
                 reconnect_attempts += 1;
                 let delay_ms = std::cmp::min(
                     INITIAL_RECONNECT_DELAY_MS * (2_u64.pow(reconnect_attempts.min(5))),
@@ -611,13 +611,13 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 break;
             }
             Some(Err(e)) => {
-                error!("TUN device error: {}", e);
+                error!("TUN device error: {:#}", e);
                 reconnect_attempts += 1;
                 dashboard::record_reconnect();
 
                 if reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
                     error!("Max reconnection attempts ({}) reached, giving up", MAX_RECONNECT_ATTEMPTS);
-                    return Err(anyhow::anyhow!("Tunnel disconnected after {} reconnection attempts: {}", MAX_RECONNECT_ATTEMPTS, e));
+                    return Err(anyhow::anyhow!("Tunnel disconnected after {} reconnection attempts: {:#}", MAX_RECONNECT_ATTEMPTS, e));
                 }
 
                 let delay_ms = std::cmp::min(
