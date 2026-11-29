@@ -52,34 +52,61 @@ const BLOCK_LAYERS: [GUID; 2] = [
 /// `FWPM_SESSION_FLAG_DYNAMIC` session, so every filter we added is dynamic:
 /// dropping the guard closes the handle and process death has the same
 /// effect — the filters never outlive the client.
-pub struct Ipv6BlockGuard(HANDLE);
+pub struct Ipv6BlockGuard {
+    engine: HANDLE,
+    ops: Ipv6BlockOps,
+}
 
 impl Drop for Ipv6BlockGuard {
     fn drop(&mut self) {
-        unsafe {
-            let _ = FwpmEngineClose0(self.0);
-        }
+        (self.ops.close)(self.engine);
         info!("IPv6 block removed: WFP engine closed, dynamic filters gone");
     }
 }
 
+/// WFP engine operations for the IPv6 block. Production uses the Win32
+/// wrappers; tests substitute stubs that record calls (same seam style as
+/// DnsBlockOps and routes.rs's CoveringRouteOps) so no real WFP engine is
+/// touched in unit tests.
+#[derive(Clone, Copy)]
+pub struct Ipv6BlockOps {
+    open: fn() -> Result<HANDLE>,
+    install: fn(HANDLE) -> Result<()>,
+    close: fn(HANDLE),
+}
+
+/// Production operations: dynamic-session engine, the permit+block filter
+/// plan, FwpmEngineClose0.
+pub const WIN32_IPV6_OPS: Ipv6BlockOps = Ipv6BlockOps {
+    open: open_ipv6_engine,
+    install: install_filters,
+    close: close_engine,
+};
+
 /// Install the IPv6 fail-fast block. Requires no special privileges beyond
 /// what the client already runs with (WFP filter add needs admin).
 pub fn block_ipv6() -> Result<Ipv6BlockGuard> {
-    let engine = open_dynamic_session(
-        "rVPN IPv6 block",
-        "Dynamic session: IPv6 fail-fast filters die with the client process",
-    )?;
+    block_ipv6_with_ops(WIN32_IPV6_OPS)
+}
 
-    match install_filters(engine) {
-        Ok(()) => Ok(Ipv6BlockGuard(engine)),
+fn block_ipv6_with_ops(ops: Ipv6BlockOps) -> Result<Ipv6BlockGuard> {
+    let engine = (ops.open)()?;
+    match (ops.install)(engine) {
+        Ok(()) => Ok(Ipv6BlockGuard { engine, ops }),
         Err(e) => {
-            unsafe {
-                let _ = FwpmEngineClose0(engine);
-            }
+            // Partial install must not stay behind: closing the dynamic
+            // session removes whatever was added.
+            (ops.close)(engine);
             Err(e)
         }
     }
+}
+
+fn open_ipv6_engine() -> Result<HANDLE> {
+    open_dynamic_session(
+        "rVPN IPv6 block",
+        "Dynamic session: IPv6 fail-fast filters die with the client process",
+    )
 }
 
 /// Open a WFP engine handle on a dynamic session: every filter added through
@@ -585,7 +612,7 @@ mod tests {
     }
 
     // fn-pointer stubs cannot capture state, so the call log lives in
-    // statics. The two lifecycle tests below serialize on TEST_LOCK.
+    // statics. The lifecycle tests serialize on TEST_LOCK.
     static DNS_ADDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
     static DNS_CLOSED: AtomicUsize = AtomicUsize::new(0);
     static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -648,5 +675,60 @@ mod tests {
         let result = block_dns_with_ops(TEST_TUNNEL_LUID, dns_test_ops(stub_fail_on_third));
         assert!(result.is_err());
         assert_eq!(DNS_CLOSED.load(Ordering::SeqCst), 1);
+    }
+
+    // ---- IPv6 block lifecycle (same seam style as the DNS block) -----------
+
+    static IPV6_INSTALLED: AtomicUsize = AtomicUsize::new(0);
+    static IPV6_CLOSED: AtomicUsize = AtomicUsize::new(0);
+
+    fn stub_ipv6_install_ok(_engine: HANDLE) -> Result<()> {
+        IPV6_INSTALLED.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn stub_ipv6_install_fail(_engine: HANDLE) -> Result<()> {
+        bail!("injected WFP failure")
+    }
+
+    fn stub_ipv6_close(_engine: HANDLE) {
+        IPV6_CLOSED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn ipv6_test_ops(install: fn(HANDLE) -> Result<()>) -> Ipv6BlockOps {
+        Ipv6BlockOps {
+            open: stub_open,
+            install,
+            close: stub_ipv6_close,
+        }
+    }
+
+    /// The guard's drop closes the engine exactly once — with a dynamic
+    /// session that removes every IPv6 filter, so the filters can never
+    /// outlive the client.
+    #[test]
+    fn ipv6_guard_drop_removes_all_filters() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        IPV6_CLOSED.store(0, Ordering::SeqCst);
+        {
+            let guard = block_ipv6_with_ops(ipv6_test_ops(stub_ipv6_install_ok))
+                .expect("ipv6 block installs");
+            drop(guard);
+        }
+        assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 1);
+    }
+
+    /// A failed IPv6 block install must be an error — main.rs treats that
+    /// error as fail-closed (tear down and retry, never reporting connected
+    /// without the block) — and must leave nothing behind: the engine is
+    /// closed, removing any partially installed filters, and no guard is
+    /// handed out.
+    #[test]
+    fn ipv6_install_failure_is_fail_closed_and_cleans_up() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        IPV6_CLOSED.store(0, Ordering::SeqCst);
+        let result = block_ipv6_with_ops(ipv6_test_ops(stub_ipv6_install_fail));
+        assert!(result.is_err());
+        assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 1);
     }
 }

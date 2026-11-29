@@ -695,8 +695,11 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         // `continue` drops this guard at the end of the loop iteration, so
         // the filters are removed on rollback and reinstalled on the next
         // attempt. Filters are non-persistent: they vanish when this process
-        // exits or crashes. The covering routes are the leak protection; if
-        // the WFP add fails, v6 is still blackholed.
+        // exits or crashes. Fail closed like the DNS block below: with the
+        // block missing, dual-stack apps would wait out v6 timeouts for the
+        // whole session and a partial filter set is worse than none, so a
+        // failed install tears down and retries instead of reporting
+        // connected (the covering routes keep v6 blackholed meanwhile).
         #[cfg(windows)]
         let _v6_block_guard = match crate::windows::wfp::block_ipv6() {
             Ok(g) => {
@@ -704,8 +707,12 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 Some(g)
             }
             Err(e) => {
-                warn!("WFP IPv6 block failed ({:#}); v6 still blackholed by covering routes", e);
-                None
+                error!("WFP IPv6 block failed: {:#}", e);
+                reconnect_attempts += 1;
+                let delay = retry_delay(reconnect_attempts);
+                warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                tokio::time::sleep(delay).await;
+                continue;
             }
         };
 
