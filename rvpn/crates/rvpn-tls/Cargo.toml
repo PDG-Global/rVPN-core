@@ -58,3 +58,9 @@ native-tls = ["dep:native-tls", "dep:tokio-native-tls"]
 [dev-dependencies]
 # Self-signed certificates for the resumption test harness (local TLS servers).
 rcgen = "0.13"
+
+# Windows system root store for the BoringSSL backend (crypt32:
+# CertOpenSystemStoreW & friends). Same `windows` crate idiom as
+# rvpn-client's Windows modules.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Security_Cryptography"] }

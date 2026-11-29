@@ -2674,6 +2674,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "webpki-roots 0.26.11",
+ "windows",
 ]
 
 [[package]]
