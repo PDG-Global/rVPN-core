@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 /// Config wrapper for [server] section format
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConfigWrapper {
     #[serde(default)]
     server: ServerConfig,
@@ -13,6 +14,7 @@ struct ConfigWrapper {
 
 /// Main server configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// Bind address
     #[serde(default = "default_bind_address")]
@@ -124,6 +126,7 @@ impl Default for ServerConfig {
 ///
 /// Cannot be combined with a static `tls_cert_file` — startup refuses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcmeConfig {
     /// Enable automatic ACME certificate issuance.
     #[serde(default)]
@@ -176,12 +179,16 @@ impl ServerConfig {
 
         match ext {
             "toml" => {
-                // Try parsing with [server] section first (documented format)
-                // If that fails, try root level (direct format)
-                if let Ok(wrapper) = toml::from_str::<ConfigWrapper>(&content) {
-                    Ok(wrapper.server)
+                // Pick the format by inspection, not trial-and-error, so a
+                // typo'd key reports the real offending key instead of the
+                // failed first parse's artifact. The wrapper carries
+                // deny_unknown_fields, so a root-level `[tun]` or a stray
+                // top-level key is refused here rather than silently
+                // dropped onto defaults.
+                let value: toml::Value = toml::from_str(&content)?;
+                if value.get("server").is_some() {
+                    Ok(toml::from_str::<ConfigWrapper>(&content)?.server)
                 } else {
-                    // Fall back to direct parsing for root-level format
                     Ok(toml::from_str(&content)?)
                 }
             }
@@ -225,6 +232,7 @@ fn default_redirect_http() -> bool {
 
 /// Rate limiting configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RateLimitConfig {
     /// Max concurrent connections per IP
     #[serde(default = "default_max_connections")]
@@ -254,6 +262,7 @@ fn default_max_handshakes() -> u32 {
 
 /// Network configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkConfig {
     /// Enable server-managed NAT; containment remains enabled when this is false.
     #[serde(default = "default_true")]
@@ -321,6 +330,7 @@ fn default_dhcp_range() -> String {
 
 /// TUN interface configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TunNetworkConfig {
     /// Enable TUN interface (default: false for backward compatibility)
     #[serde(default)]
@@ -431,4 +441,85 @@ fn default_admission_pending_file() -> PathBuf {
 
 fn default_admission_audit_file() -> PathBuf {
     PathBuf::from("/usr/local/etc/rvpn/clients-audit.log")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ServerConfig;
+
+    fn load_str(name: &str, content: &str) -> anyhow::Result<ServerConfig> {
+        let path =
+            std::env::temp_dir().join(format!("rvpn-cfg-test-{name}-{}.toml", std::process::id()));
+        std::fs::write(&path, content).unwrap();
+        let r = ServerConfig::load(&path);
+        let _ = std::fs::remove_file(&path);
+        r
+    }
+
+    #[test]
+    fn valid_server_section_parses() {
+        let cfg = load_str(
+            "valid",
+            "[server]\nbind_address = \"0.0.0.0:443\"\n\n[server.tun]\nenabled = true\n",
+        )
+        .unwrap();
+        assert!(cfg.tun.enabled);
+        assert_eq!(cfg.bind_address, "0.0.0.0:443");
+    }
+
+    #[test]
+    fn flat_known_keys_still_parse() {
+        let cfg = load_str("flat", "bind_address = \"127.0.0.1:9443\"\n").unwrap();
+        assert_eq!(cfg.bind_address, "127.0.0.1:9443");
+    }
+
+    #[test]
+    fn typo_key_in_server_section_refused() {
+        // `bind_adress` must not fall back to the default bind.
+        let err = load_str("typo", "[server]\nbind_adress = \"0.0.0.0:443\"\n").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("bind_adress"),
+            "error should name the key: {msg}"
+        );
+    }
+
+    #[test]
+    fn root_level_tun_section_refused() {
+        // The pre-fix trap: `[tun]` at root was silently dropped and the
+        // server ran with tun.enabled = false.
+        let err = load_str("roottun", "[server]\n\n[tun]\nenabled = true\n").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("tun"), "error should name the section: {msg}");
+    }
+
+    #[test]
+    fn misplaced_admission_section_refused() {
+        // The security case: a root-level `[admission]` looked enabled but
+        // the server ran pre-admission behaviour.
+        let err = load_str("rootadm", "[server]\n\n[admission]\nenabled = true\n").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("admission"),
+            "error should name the section: {msg}"
+        );
+    }
+
+    #[test]
+    fn unknown_top_level_key_refused() {
+        let err = load_str("topkey", "[server]\n\nbogus_key = 1\n").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("bogus_key"),
+            "error should name the key: {msg}"
+        );
+    }
+
+    #[test]
+    fn typo_in_nested_section_refused() {
+        let err =
+            load_str("nestedtypo", "[server]\n\n[server.tun]\nenabledd = true\n").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("enabledd"), "error should name the key: {msg}");
+    }
 }
