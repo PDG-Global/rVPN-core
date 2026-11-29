@@ -709,6 +709,54 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             }
         };
 
+        // Windows: DNS leak block. The Windows resolver's smart multi-homed
+        // name resolution sends queries to the PHYSICAL adapter's DNS
+        // servers straight out of the physical interface with the physical
+        // source address — the per-interface resolver path bypasses route
+        // policy, so the covering /1 routes cannot contain DNS (observed
+        // with pktmon while the routes were active). WFP blocks outbound
+        // UDP/TCP 53 and TCP 853 (DoT) on every interface except the
+        // tunnel, which is permitted by LUID at a higher weight; loopback
+        // is permitted for local resolvers. Installed in the same step as
+        // the IPv6 block, BEFORE route setup, so the whole setup window is
+        // covered; declared before _route_guard, so reverse drop order
+        // rolls the routes (and the NRPT rule) back first and removes the
+        // block last. Fail closed: unlike the IPv6 block there is no route
+        // backstop for DNS, so a failed install retries the attempt like a
+        // route-setup failure instead of staying up with a live leak.
+        // Filters are dynamic: they vanish when this process exits or
+        // crashes.
+        #[cfg(windows)]
+        let _dns_block_guard = {
+            let tunnel_luid = match crate::windows::routes::adapter_luid_value(
+                tun_device.adapter_index()?,
+            ) {
+                Ok(luid) => luid,
+                Err(e) => {
+                    error!("Failed to resolve tunnel adapter LUID for the DNS block: {:#}", e);
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
+            match crate::windows::wfp::block_dns(tunnel_luid) {
+                Ok(g) => {
+                    info!("DNS blocked off-tunnel while connected (UDP/TCP 53, TCP 853)");
+                    Some(g)
+                }
+                Err(e) => {
+                    error!("WFP DNS block failed ({:#}); DNS would leak via the physical adapter", e);
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            }
+        };
+
         // Windows: pin the server host route, cover IPv4 (two /1s) and IPv6
         // (::/1 + 8000::/1) via the adapter, and set adapter DNS with a
         // winning interface metric. Every change is persisted to the state

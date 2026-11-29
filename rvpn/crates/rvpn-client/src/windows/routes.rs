@@ -2,9 +2,11 @@
 //!
 //! On connect we (a) pin a host route for the VPN server through the
 //! physical gateway, (b) cover IPv4 with two /1 routes and IPv6 with
-//! ::/1 + 8000::/1 through the wintun adapter, and (c) point the adapter's
+//! ::/1 + 8000::/1 through the wintun adapter, (c) point the adapter's
 //! DNS at the resolvers that work through the tunnel with a winning
-//! interface metric. Every change is recorded in the state file *before* it
+//! interface metric, and (d) install an NRPT `.` catch-all rule pointing
+//! at the same resolvers so the system resolver never uses the physical
+//! adapter's DNS (see nrpt.rs). Every change is recorded in the state file *before* it
 //! is applied, so a crash can never leave the machine with broken routing:
 //! the next start restores from that file first, and a clean disconnect
 //! tears down the same changes.
@@ -15,6 +17,10 @@
 //! and PowerShell; that was dropped because an elevated child process
 //! inherits user-controllable state (PATH, SystemRoot, PSModulePath module
 //! auto-load), which made it hijackable by malware running as the user.
+//! The one exception is the NRPT rule (nrpt.rs): no documented API exists
+//! for it, so it shells out to the DnsClient PowerShell module with a
+//! hardened spawn (system-resolved powershell.exe, scrubbed environment)
+//! — accepted for this prototype, see nrpt.rs.
 //!
 //! The state file lives at `%ProgramData%\rvpn\route_state.json` in a
 //! directory created with a SYSTEM + Administrators-only ACL (ProgramData is
@@ -60,6 +66,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::core::{GUID, HRESULT, PCWSTR, PWSTR, w};
 
+use super::nrpt;
 use super::sec;
 use super::sec::check;
 
@@ -129,6 +136,13 @@ struct AppliedState {
     routes: Vec<CoveringRoute>,
     /// DNS servers set on the adapter; empty means DNS was never touched.
     dns_servers: Vec<IpAddr>,
+    /// An NRPT `.` catch-all rule was installed pointing at dns_servers.
+    /// Recorded so teardown and crash recovery remove the rule; without the
+    /// removal a leftover rule would keep directing all name resolution at
+    /// the (now dead) tunnel DNS. Defaults false so state files written
+    /// before the NRPT change still parse.
+    #[serde(default)]
+    nrpt_dot_rule: bool,
     /// Previous per-family interface metric settings, restored on rollback.
     interface_metrics: Vec<InterfaceMetricState>,
 }
@@ -139,6 +153,7 @@ impl AppliedState {
         self.server_route.is_none()
             && self.routes.is_empty()
             && self.dns_servers.is_empty()
+            && !self.nrpt_dot_rule
             && self.interface_metrics.is_empty()
     }
 }
@@ -211,6 +226,7 @@ pub struct RouteGuard {
     cfg: RouteConfig,
     state: AppliedState,
     ops: CoveringRouteOps,
+    nrpt: nrpt::NrptOps,
 }
 
 /// Apply the full routing setup. Every change is persisted to the state
@@ -221,7 +237,14 @@ pub fn apply(cfg: RouteConfig, state_path: &PathBuf) -> Result<RouteGuard> {
     // DNS and metric change (and its rollback) to this adapter.
     let adapter_luid = interface_luid(cfg.adapter_index)?;
     let adapter_guid = adapter_guid_string(cfg.adapter_index)?;
-    apply_with_ops(cfg, state_path, adapter_luid, adapter_guid, WIN32_OPS)
+    apply_with_ops(
+        cfg,
+        state_path,
+        adapter_luid,
+        adapter_guid,
+        WIN32_OPS,
+        nrpt::POWERSHELL_OPS,
+    )
 }
 
 /// apply() with the covering-route operations injectable, so tests can
@@ -232,11 +255,13 @@ fn apply_with_ops(
     adapter_luid: NET_LUID_LH,
     adapter_guid: String,
     ops: CoveringRouteOps,
+    nrpt: nrpt::NrptOps,
 ) -> Result<RouteGuard> {
     let mut guard = RouteGuard {
         state_path: state_path.clone(),
         cfg,
         ops,
+        nrpt,
         state: AppliedState {
             adapter_luid: Some(luid_value(adapter_luid)),
             adapter_guid: Some(adapter_guid),
@@ -294,7 +319,10 @@ pub fn restore_from_state_file(state_path: &Path) {
             return;
         }
     };
-    finish_restore(state_path, rollback_state(&state, &WIN32_OPS));
+    finish_restore(
+        state_path,
+        rollback_state(&state, &WIN32_OPS, &nrpt::POWERSHELL_OPS),
+    );
 }
 
 impl RouteGuard {
@@ -308,7 +336,7 @@ impl RouteGuard {
     /// state deletes the file.
     fn rollback_and_update_file(&mut self) {
         let ops = self.ops;
-        self.state = rollback_state(&self.state, &ops);
+        self.state = rollback_state(&self.state, &ops, &self.nrpt);
         if self.state.is_empty() {
             let _ = std::fs::remove_file(&self.state_path);
         } else {
@@ -420,6 +448,23 @@ impl RouteGuard {
             self.state.interface_metrics.push(record);
             self.persist()?;
             force_interface_metric(row)?;
+        }
+
+        // 5. NRPT catch-all rule pointing at the tunnel DNS. The resolver
+        //    consults the Name Resolution Policy Table before per-interface
+        //    DNS, so a "." rule keeps even smart multi-homed resolution (the
+        //    per-interface path that bypasses route policy) inside the
+        //    tunnel. Recorded before applying like every other change, so
+        //    RouteGuard drop removes it on teardown and restore_from_state
+        //    file removes it after a crash — a leftover "." rule would keep
+        //    directing ALL name resolution at the dead tunnel DNS. See
+        //    nrpt.rs for the mechanism (DnsClient PowerShell module) and its
+        //    caveats. Skipped when no tunnel DNS was configured: there would
+        //    be nothing to point the rule at.
+        if !self.cfg.dns_servers.is_empty() {
+            self.state.nrpt_dot_rule = true;
+            self.persist()?;
+            (self.nrpt.install)(&self.cfg.dns_servers)?;
         }
 
         // 6. Leak check (fail closed): the route lookups a host will do must
@@ -572,7 +617,11 @@ fn validate_state_file(path: &Path) -> Result<()> {
 /// application. Logs and continues on individual failures so one bad entry
 /// cannot block the rest; returns the entries that could NOT be reversed
 /// (an empty state means the system is fully restored).
-fn rollback_state(state: &AppliedState, ops: &CoveringRouteOps) -> AppliedState {
+fn rollback_state(
+    state: &AppliedState,
+    ops: &CoveringRouteOps,
+    nrpt: &nrpt::NrptOps,
+) -> AppliedState {
     let mut remaining = AppliedState::default();
     let luid = state.adapter_luid.map(luid_from_value);
 
@@ -589,6 +638,17 @@ fn rollback_state(state: &AppliedState, ops: &CoveringRouteOps) -> AppliedState 
     } else if !state.interface_metrics.is_empty() {
         warn!("no adapter LUID recorded; cannot restore interface metric");
         remaining.interface_metrics = state.interface_metrics.clone();
+    }
+
+    // NRPT rule removal comes before the adapter-DNS clear below: while the
+    // rule lives it points all name resolution at the tunnel DNS, so the
+    // rule must be gone before that DNS is handed back to DHCP. (The WFP
+    // DNS block outlives this whole rollback, so nothing leaks in between.)
+    if state.nrpt_dot_rule {
+        if let Err(e) = (nrpt.remove)() {
+            warn!("failed to remove NRPT catch-all rule: {e:#}");
+            remaining.nrpt_dot_rule = true;
+        }
     }
 
     if !state.dns_servers.is_empty() {
@@ -662,6 +722,13 @@ fn interface_luid(if_index: u32) -> Result<NET_LUID_LH> {
 fn luid_value(luid: NET_LUID_LH) -> u64 {
     // SAFETY: Value is the flat u64 view of the LUID union.
     unsafe { luid.Value }
+}
+
+/// Flat u64 LUID of an interface index, exposed for the WFP DNS block
+/// (wfp.rs), which installs BEFORE route setup but must permit DNS on the
+/// tunnel adapter by LUID.
+pub fn adapter_luid_value(if_index: u32) -> Result<u64> {
+    Ok(luid_value(interface_luid(if_index)?))
 }
 
 fn luid_from_value(value: u64) -> NET_LUID_LH {
@@ -1814,6 +1881,7 @@ mod tests {
                 IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
                 "::1".parse().unwrap(),
             ],
+            nrpt_dot_rule: true,
             interface_metrics: vec![
                 InterfaceMetricState {
                     family: AF_INET.0,
@@ -1866,6 +1934,148 @@ mod tests {
         Ok(())
     }
 
+    fn nrpt_noop_install(_servers: &[IpAddr]) -> Result<()> {
+        Ok(())
+    }
+
+    fn nrpt_noop_remove() -> Result<()> {
+        Ok(())
+    }
+
+    static NRPT_REMOVED: AtomicUsize = AtomicUsize::new(0);
+    /// Serializes the tests that share NRPT_REMOVED (fn-pointer stubs
+    /// cannot capture, so the counter is a static).
+    static NRPT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn nrpt_recording_remove() -> Result<()> {
+        NRPT_REMOVED.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Crash recovery of a pre-upgrade state file: files written before the
+    /// NRPT change have no nrpt_dot_rule field; serde must default it to
+    /// false so the file still parses and restores instead of being left
+    /// for manual inspection.
+    #[test]
+    fn old_state_file_without_nrpt_field_parses() {
+        let json = r#"{
+            "adapter_luid": 1234,
+            "adapter_guid": null,
+            "server_route": null,
+            "routes": [],
+            "dns_servers": [],
+            "interface_metrics": []
+        }"#;
+        let state: AppliedState = serde_json::from_str(json).unwrap();
+        assert!(!state.nrpt_dot_rule);
+        assert!(state.is_empty());
+    }
+
+    /// Rollback removes a recorded NRPT rule exactly once and leaves
+    /// nothing behind. This is the logic both RouteGuard drop (clean
+    /// teardown, incl. forced-timeout) and restore_from_state_file (crash
+    /// recovery) funnel through, so both paths are covered by this test.
+    #[test]
+    fn rollback_removes_recorded_nrpt_rule() {
+        let _lock = NRPT_TEST_LOCK.lock().unwrap();
+        NRPT_REMOVED.store(0, Ordering::SeqCst);
+        let state = AppliedState {
+            nrpt_dot_rule: true,
+            ..Default::default()
+        };
+        let ops = CoveringRouteOps {
+            add: stub_fail_on_second, // never called: no routes recorded
+            delete: stub_record_delete,
+        };
+        let remaining = rollback_state(
+            &state,
+            &ops,
+            &nrpt::NrptOps {
+                install: nrpt_noop_install,
+                remove: nrpt_recording_remove,
+            },
+        );
+        assert_eq!(NRPT_REMOVED.load(Ordering::SeqCst), 1);
+        assert!(remaining.is_empty());
+    }
+
+    /// If the removal itself fails, the record must survive so the next
+    /// start retries it — a leftover "." rule would otherwise keep pointing
+    /// all name resolution at the dead tunnel DNS.
+    #[test]
+    fn rollback_keeps_nrpt_record_when_removal_fails() {
+        fn failing_remove() -> Result<()> {
+            bail!("injected NRPT removal failure")
+        }
+        let state = AppliedState {
+            nrpt_dot_rule: true,
+            ..Default::default()
+        };
+        let ops = CoveringRouteOps {
+            add: stub_fail_on_second,
+            delete: stub_record_delete,
+        };
+        let remaining = rollback_state(
+            &state,
+            &ops,
+            &nrpt::NrptOps {
+                install: nrpt_noop_install,
+                remove: failing_remove,
+            },
+        );
+        assert!(remaining.nrpt_dot_rule);
+        assert!(!remaining.is_empty());
+    }
+
+    /// Install intent is persisted BEFORE the rule is applied, and drop
+    /// removes it: the same record-before-apply discipline as the routes.
+    /// Uses a hand-built guard because apply_all's DNS step is not behind
+    /// a seam; the mock ops never touch a real PowerShell.
+    #[test]
+    fn nrpt_install_records_then_drop_removes() {
+        let _lock = NRPT_TEST_LOCK.lock().unwrap();
+        NRPT_REMOVED.store(0, Ordering::SeqCst);
+        let state_path = std::env::temp_dir().join(format!(
+            "rvpn-nrpt-lifecycle-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&state_path);
+        let mut guard = RouteGuard {
+            state_path: state_path.clone(),
+            cfg: RouteConfig {
+                server_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                adapter_name: "test".to_string(),
+                adapter_index: 0,
+                dns_servers: vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))],
+            },
+            state: AppliedState::default(),
+            ops: CoveringRouteOps {
+                add: stub_fail_on_second,
+                delete: stub_record_delete,
+            },
+            nrpt: nrpt::NrptOps {
+                install: nrpt_noop_install,
+                remove: nrpt_recording_remove,
+            },
+        };
+        // Mirror apply_all's step 5: record, persist, then install.
+        guard.state.nrpt_dot_rule = true;
+        guard.persist().expect("persist intent");
+        (guard.nrpt.install)(&guard.cfg.dns_servers).expect("mock install");
+        let recorded: AppliedState =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert!(
+            recorded.nrpt_dot_rule,
+            "install intent must be persisted before the install"
+        );
+        drop(guard);
+        assert_eq!(NRPT_REMOVED.load(Ordering::SeqCst), 1);
+        assert!(
+            !state_path.exists(),
+            "fully rolled-back state deletes the file"
+        );
+    }
+
     /// Fail closed: when a covering-route install fails mid-apply, apply must
     /// fail and roll back the route that did install — the client must never
     /// stay up with partial routing.
@@ -1896,6 +2106,10 @@ mod tests {
             luid_from_value(0xbeef_beef),
             "{11111111-1111-1111-1111-111111111111}".to_string(),
             ops,
+            nrpt::NrptOps {
+                install: nrpt_noop_install,
+                remove: nrpt_noop_remove,
+            },
         );
         assert!(result.is_err());
         // Two installs were attempted; the second failed.
