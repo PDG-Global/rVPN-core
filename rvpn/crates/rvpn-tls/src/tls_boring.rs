@@ -195,7 +195,8 @@ fn build_chrome_connector_ext(
     // Certificate verification.
     // On iOS: the Network Extension sandbox blocks /etc/ssl/ entirely, so we use a
     // custom callback that delegates to the iOS Security framework instead.
-    // On other platforms: use boring's built-in CA store via set_default_verify_paths().
+    // On other platforms: platform roots via install_platform_roots() (see
+    // there for the Windows policy).
     #[cfg(target_os = "ios")]
     {
         let sni = sni_hostname.unwrap_or(host);
@@ -209,7 +210,7 @@ fn build_chrome_connector_ext(
             Some(store) => builder
                 .set_verify_cert_store(store)
                 .context("Failed to install TLS trust store")?,
-            None => builder.set_default_verify_paths()?,
+            None => install_platform_roots(&mut builder)?,
         }
     }
 
@@ -223,6 +224,56 @@ fn build_chrome_connector_ext(
     }
 
     Ok(builder.build())
+}
+
+/// Install the platform's root CA certificates into the connector builder.
+///
+/// Linux/macOS: BoringSSL's default paths (/etc/ssl, …) via
+/// `set_default_verify_paths()`.
+///
+/// Windows: BoringSSL ships no root store there, so the Windows system store
+/// (CertOpenSystemStoreW "ROOT") is loaded into the SSL_CTX cert store
+/// instead, and we FAIL CLOSED when it yields zero usable roots — without
+/// trust anchors no public-CA certificate could ever verify, so continuing
+/// would silently break every connection later.
+///
+/// `set_default_verify_paths()` must never run on Windows RELEASE builds:
+/// BoringSSL's by_file lookup honors the SSL_CERT_FILE environment variable,
+/// which would let anyone plant a trusted CA. In DEBUG builds
+/// (cfg(debug_assertions)) it is called IN ADDITION to the Windows roots so
+/// SSL_CERT_FILE works alongside them — required for localhost self-signed
+/// smoke tests, and mirroring the debug-only RVPN_WINTUN_DLL /
+/// RVPN_ROUTE_VERIFY_TIMEOUT_MS overrides in rvpn-client. Release builds
+/// ignore the environment entirely.
+#[cfg(not(target_os = "android"))]
+fn install_platform_roots(builder: &mut boring::ssl::SslConnectorBuilder) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let count = crate::windows_roots::add_windows_roots(builder.cert_store_mut())
+            .context("Failed to load the Windows system root store")?;
+        if count == 0 {
+            anyhow::bail!(
+                "Windows system root store contained no usable certificates; \
+                 refusing to continue without any trust anchors"
+            );
+        }
+        debug!(
+            "Loaded {} root certificates from the Windows system store",
+            count
+        );
+        #[cfg(debug_assertions)]
+        {
+            // Debug builds only: allow SSL_CERT_FILE/SSL_CERT_DIR alongside
+            // the Windows roots (localhost self-signed smoke tests). Never in
+            // release — see the function-level comment above.
+            builder.set_default_verify_paths()?;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        builder.set_default_verify_paths()?;
+    }
+    Ok(())
 }
 
 /// Connect to a server with Chrome-like TLS fingerprint
@@ -396,7 +447,7 @@ async fn connect_standard(
     #[cfg(not(target_os = "ios"))]
     {
         builder.set_verify(boring::ssl::SslVerifyMode::PEER);
-        builder.set_default_verify_paths()?;
+        install_platform_roots(&mut builder)?;
     }
 
     let connector = builder.build();
@@ -439,6 +490,30 @@ mod tests {
     fn test_chrome_connector_builds() {
         let connector = build_chrome_connector("example.com", None);
         assert!(connector.is_ok());
+    }
+
+    /// Windows: the system root store must yield usable roots and the
+    /// production connector builder must succeed with them (the fail-closed
+    /// guard in install_platform_roots rejects an empty store). Gated to
+    /// Windows so CI on other platforms is unaffected.
+    #[cfg(windows)]
+    #[test]
+    fn windows_system_store_provides_roots() {
+        use boring::x509::store::X509StoreBuilder;
+
+        let mut store = X509StoreBuilder::new().expect("x509 store builder");
+        let count = crate::windows_roots::add_windows_roots(&mut store)
+            .expect("Windows system root store must load");
+        assert!(
+            count > 0,
+            "Windows ROOT store must contain at least one usable certificate"
+        );
+
+        let connector = build_chrome_connector("example.com", None);
+        assert!(
+            connector.is_ok(),
+            "connector must build from the Windows root store"
+        );
     }
 
     #[cfg(not(target_os = "android"))]
@@ -515,7 +590,7 @@ mod tests {
             let (addr, cert) = spawn_test_server().await;
 
             // Trust store pinning the self-signed server cert (test-only
-            // override; production uses set_default_verify_paths).
+            // override; production uses install_platform_roots).
             let mut trust = X509StoreBuilder::new().expect("x509 store builder");
             trust.add_cert(cert).expect("add cert");
             let trust = trust.build();
@@ -579,6 +654,47 @@ mod tests {
             assert!(
                 !stream3.session_reused(),
                 "fresh store must force a full handshake"
+            );
+        }
+
+        /// Negative control: a server certificate chaining to a root that is
+        /// NOT in the client's trust store must be refused (fail closed), and
+        /// the error must name the certificate verification failure.
+        #[tokio::test]
+        async fn untrusted_chain_is_refused() {
+            let (addr, _cert) = spawn_test_server().await;
+
+            // Trust store WITHOUT the server's root — nothing to chain
+            // against. Mirroring the resumption test above, but with an
+            // empty store instead of the pinning one.
+            let trust = X509StoreBuilder::new()
+                .expect("x509 store builder")
+                .build();
+
+            let store = ResumptionStore::new();
+            let slot = store.boring_connector_slot();
+            slot.set(
+                build_chrome_connector_ext("localhost", None, Some(&store), Some(trust))
+                    .expect("connector builds"),
+            )
+            .expect("slot empty");
+            let connector = slot.get().unwrap();
+
+            let tcp = TcpStream::connect(addr).await.expect("tcp connect");
+            let err = match connect_with_connector(connector, tcp, "localhost", Some(&store)).await
+            {
+                Ok(_) => panic!("handshake must fail: server root is not trusted"),
+                Err(e) => e,
+            };
+            let chain = format!("{err:#}");
+            assert!(
+                chain.contains("TLS handshake failed"),
+                "outer context must be preserved: {chain}"
+            );
+            let lower = chain.to_ascii_lowercase();
+            assert!(
+                lower.contains("certificate"),
+                "cause must identify the certificate verification failure: {chain}"
             );
         }
     }

@@ -24,6 +24,9 @@ pub mod resumption;
 #[cfg(feature = "boring")]
 pub mod tls_boring;
 
+#[cfg(all(feature = "boring", windows))]
+mod windows_roots;
+
 #[cfg(feature = "rustls")]
 pub mod tls_rustls;
 
