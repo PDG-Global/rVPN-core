@@ -15,18 +15,23 @@
 //!
 //! The DNS block below (port 53 / DoT 853 on every interface except the
 //! tunnel) uses the same dynamic-session machinery; see the DNS section.
+//! The IPv4 kill switch below (all outbound IPv4 blocked except the
+//! tunnel adapter, the VPN server's IP+port, loopback and DHCP) likewise;
+//! see the IPv4 section.
 //!
-//! Lifetime: the BLOCK filters (the IPv6 block and the DNS / LAN
-//! name-resolution blocks) are installed once per connection session and
-//! held across every reconnect attempt — dropping them between attempts
-//! would open a leak window where traffic escapes over the physical
-//! adapter unprotected — and removed only when the session is torn down
-//! (explicit Disconnect); see [`LeakBlocks`]. The tunnel-LUID DNS PERMIT
-//! is per-adapter instead: each retry creates a fresh wintun adapter with
-//! a new LUID, so it is installed per attempt ([`permit_tunnel_dns`]) and
-//! dropped with the attempt. While no permit exists the blocks keep DNS
-//! off every interface — fail closed across the reconnect.
+//! Lifetime: the BLOCK filters (the IPv6 block, the DNS / LAN
+//! name-resolution blocks and the IPv4 kill switch) are installed once per
+//! connection session and held across every reconnect attempt — dropping
+//! them between attempts would open a leak window where traffic escapes
+//! over the physical adapter unprotected — and removed only when the
+//! session is torn down (explicit Disconnect); see [`LeakBlocks`]. The
+//! tunnel-LUID PERMITS are per-adapter instead: each retry creates a
+//! fresh wintun adapter with a new LUID, so they are installed per attempt
+//! ([`permit_tunnel_dns`], [`permit_tunnel_ipv4`]) and dropped with the
+//! attempt. While no permit exists the blocks keep traffic off every
+//! interface — fail closed across the reconnect.
 
+use std::net::Ipv4Addr;
 use std::ptr;
 
 use anyhow::{Context, Result, bail};
@@ -35,12 +40,12 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_CONDITION_VALUE0,
     FWP_MATCH_FLAGS_ALL_SET, FWP_MATCH_EQUAL, FWP_UINT8, FWP_UINT16, FWP_UINT32, FWP_UINT64,
-    FWP_VALUE0, FWPM_ACTION0, FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_INTERFACE,
-    FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
-    FWPM_FILTER_CONDITION0, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0,
-    FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER_UNIVERSAL, FwpmEngineClose0, FwpmEngineOpen0,
-    FwpmFilterAdd0,
+    FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_VALUE0, FWPM_ACTION0, FWPM_CONDITION_FLAGS,
+    FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
+    FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER0,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC,
+    FWPM_SUBLAYER_UNIVERSAL, FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0,
 };
 use windows::Win32::Networking::WinSock::{IPPROTO_TCP, IPPROTO_UDP};
 use windows::Win32::System::Com::CoCreateGuid;
@@ -77,7 +82,7 @@ impl Drop for Ipv6BlockGuard {
 
 /// WFP engine operations for the IPv6 block. Production uses the Win32
 /// wrappers; tests substitute stubs that record calls (same seam style as
-/// DnsBlockOps and routes.rs's CoveringRouteOps) so no real WFP engine is
+/// FilterEngineOps and routes.rs's CoveringRouteOps) so no real WFP engine is
 /// touched in unit tests.
 #[derive(Clone, Copy)]
 pub struct Ipv6BlockOps {
@@ -263,11 +268,14 @@ enum Condition {
     RemotePort(u16),
     /// FWPM_CONDITION_IP_LOCAL_INTERFACE == the tunnel adapter's LUID.
     LocalInterface(u64),
+    /// FWPM_CONDITION_IP_REMOTE_ADDRESS == the IPv4 address (host + /32
+    /// mask; FWP_V4_ADDR_MASK).
+    RemoteAddrV4(Ipv4Addr),
 }
 
-/// One filter of the DNS block plan, inspectable by tests.
+/// One filter of a block plan, inspectable by tests.
 #[derive(Debug)]
-struct DnsFilter {
+struct FilterSpec {
     name: &'static str,
     description: &'static str,
     action: FWP_ACTION_TYPE,
@@ -275,39 +283,41 @@ struct DnsFilter {
     conditions: Vec<Condition>,
 }
 
-/// WFP engine operations for the DNS block. Production uses the Win32
-/// wrappers; tests substitute stubs that record calls (same seam style as
-/// routes.rs's CoveringRouteOps/WatchdogOps) so no real WFP engine is
-/// touched in unit tests.
+/// WFP engine operations for a filter plan (DNS block, IPv4 kill switch,
+/// per-attempt permits). Production uses the Win32 wrappers; tests
+/// substitute stubs that record calls (same seam style as routes.rs's
+/// CoveringRouteOps/WatchdogOps) so no real WFP engine is touched in unit
+/// tests.
 #[derive(Clone, Copy)]
-pub struct DnsBlockOps {
+pub struct FilterEngineOps {
     open: fn() -> Result<HANDLE>,
-    add: fn(HANDLE, &DnsFilter) -> Result<()>,
+    add: fn(HANDLE, &FilterSpec) -> Result<()>,
     close: fn(HANDLE),
 }
 
 /// Production operations: dynamic-session engine, FwpmFilterAdd0,
 /// FwpmEngineClose0.
-pub const WIN32_DNS_OPS: DnsBlockOps = DnsBlockOps {
+pub const WIN32_DNS_OPS: FilterEngineOps = FilterEngineOps {
     open: open_dns_engine,
-    add: add_dns_filter,
+    add: add_filter_from_spec,
     close: close_engine,
 };
 
-/// Guard holding the DNS-block engine handle. Dropping closes the handle;
-/// because the session is dynamic every DNS filter is removed at that
-/// moment (and process death has the same effect).
-pub struct DnsBlockGuard {
+/// Guard holding a filter-engine handle (DNS block, IPv4 kill switch or a
+/// per-attempt permit). Dropping closes the handle; because the session is
+/// dynamic every filter of that plan is removed at that moment (and process
+/// death has the same effect).
+pub struct FilterGuard {
     engine: HANDLE,
-    ops: DnsBlockOps,
+    ops: FilterEngineOps,
     filter_count: usize,
 }
 
-impl Drop for DnsBlockGuard {
+impl Drop for FilterGuard {
     fn drop(&mut self) {
         (self.ops.close)(self.engine);
         info!(
-            "DNS block removed: WFP engine closed, {} dynamic filters gone",
+            "WFP filter session closed, {} dynamic filters gone",
             self.filter_count
         );
     }
@@ -322,24 +332,24 @@ impl Drop for DnsBlockGuard {
 /// uses is [`block_off_tunnel_dns`] (session-lifetime blocks) plus
 /// [`permit_tunnel_dns`] (per-attempt permit for the current adapter's
 /// LUID); see the module docs.
-pub fn block_dns(tunnel_luid: u64) -> Result<DnsBlockGuard> {
+pub fn block_dns(tunnel_luid: u64) -> Result<FilterGuard> {
     block_dns_with_ops(tunnel_luid, WIN32_DNS_OPS)
 }
 
-fn block_dns_with_ops(tunnel_luid: u64, ops: DnsBlockOps) -> Result<DnsBlockGuard> {
-    install_dns_plan(dns_filter_plan(tunnel_luid), ops)
+fn block_dns_with_ops(tunnel_luid: u64, ops: FilterEngineOps) -> Result<FilterGuard> {
+    install_plan(dns_filter_plan(tunnel_luid), ops)
 }
 
 /// Install the session-lifetime DNS leak blocks: the loopback permit, the
 /// off-tunnel DNS blocks and the LAN name-resolution blocks — everything
 /// that has no per-adapter LUID dependency. Held across reconnects; see
 /// [`LeakBlocks`].
-pub fn block_off_tunnel_dns() -> Result<DnsBlockGuard> {
+pub fn block_off_tunnel_dns() -> Result<FilterGuard> {
     block_off_tunnel_dns_with_ops(WIN32_DNS_OPS)
 }
 
-fn block_off_tunnel_dns_with_ops(ops: DnsBlockOps) -> Result<DnsBlockGuard> {
-    install_dns_plan(dns_block_filter_plan(), ops)
+fn block_off_tunnel_dns_with_ops(ops: FilterEngineOps) -> Result<FilterGuard> {
+    install_plan(dns_block_filter_plan(), ops)
 }
 
 /// Install the per-attempt tunnel permit: DNS to port 53/853 through the
@@ -348,15 +358,15 @@ fn block_off_tunnel_dns_with_ops(ops: DnsBlockOps) -> Result<DnsBlockGuard> {
 /// LUID, so this is installed per attempt and dropped with the attempt —
 /// while no permit exists the session blocks keep DNS off every interface
 /// (fail closed).
-pub fn permit_tunnel_dns(tunnel_luid: u64) -> Result<DnsBlockGuard> {
+pub fn permit_tunnel_dns(tunnel_luid: u64) -> Result<FilterGuard> {
     permit_tunnel_dns_with_ops(tunnel_luid, WIN32_DNS_PERMIT_OPS)
 }
 
-fn permit_tunnel_dns_with_ops(tunnel_luid: u64, ops: DnsBlockOps) -> Result<DnsBlockGuard> {
-    install_dns_plan(dns_tunnel_permit_plan(tunnel_luid), ops)
+fn permit_tunnel_dns_with_ops(tunnel_luid: u64, ops: FilterEngineOps) -> Result<FilterGuard> {
+    install_plan(dns_tunnel_permit_plan(tunnel_luid), ops)
 }
 
-fn install_dns_plan(plan: Vec<DnsFilter>, ops: DnsBlockOps) -> Result<DnsBlockGuard> {
+fn install_plan(plan: Vec<FilterSpec>, ops: FilterEngineOps) -> Result<FilterGuard> {
     let engine = (ops.open)()?;
     let filter_count = plan.len();
     for filter in &plan {
@@ -367,56 +377,71 @@ fn install_dns_plan(plan: Vec<DnsFilter>, ops: DnsBlockOps) -> Result<DnsBlockGu
             return Err(e);
         }
     }
-    Ok(DnsBlockGuard {
+    Ok(FilterGuard {
         engine,
         ops,
         filter_count,
     })
 }
 
-/// Session-lifetime leak-protection blocks: the IPv6 fail-fast block and
-/// the off-tunnel DNS / LAN name-resolution blocks, held across every
-/// reconnect attempt of a connection session. Installed on the first
-/// attempt that reaches network setup and removed only when the session is
-/// torn down (explicit Disconnect); dropping them between attempts would
-/// open a leak window where traffic escapes over the physical adapter
-/// unprotected. The per-adapter DNS permit is separate
-/// ([`permit_tunnel_dns`]): each retry creates a fresh adapter with a new
-/// LUID, so it is reinstalled per attempt and dropped with the attempt —
-/// DNS fails closed while no tunnel exists.
+/// Session-lifetime leak-protection blocks: the IPv6 fail-fast block, the
+/// off-tunnel DNS / LAN name-resolution blocks and the IPv4 kill switch,
+/// held across every reconnect attempt of a connection session. Installed
+/// on the first attempt that reaches network setup and removed only when
+/// the session is torn down (explicit Disconnect); dropping them between
+/// attempts would open a leak window where traffic escapes over the
+/// physical adapter unprotected. The per-adapter permits are separate
+/// ([`permit_tunnel_dns`], [`permit_tunnel_ipv4`]): each retry creates a
+/// fresh adapter with a new LUID, so they are reinstalled per attempt and
+/// dropped with the attempt — traffic fails closed while no tunnel exists.
 pub struct LeakBlocks {
     _v6: Ipv6BlockGuard,
-    _dns: DnsBlockGuard,
+    _dns: FilterGuard,
+    _v4: FilterGuard,
 }
 
-/// Operations behind the two block engines, injectable for tests (same
-/// seam style as [`Ipv6BlockOps`]/[`DnsBlockOps`]).
+/// Operations behind the three block engines, injectable for tests (same
+/// seam style as [`Ipv6BlockOps`]/[`FilterEngineOps`]).
 #[derive(Clone, Copy)]
 pub struct LeakBlockOps {
     pub v6: Ipv6BlockOps,
-    pub dns: DnsBlockOps,
+    pub dns: FilterEngineOps,
+    pub v4: FilterEngineOps,
 }
 
-/// Production operations: the dynamic-session IPv6 and DNS block engines.
+/// Production operations: the dynamic-session IPv6, DNS and IPv4 block
+/// engines.
 pub const WIN32_LEAK_OPS: LeakBlockOps = LeakBlockOps {
     v6: WIN32_IPV6_OPS,
     dns: WIN32_DNS_OPS,
+    v4: WIN32_IPV4_OPS,
 };
 
-/// Install the session-lifetime leak-protection blocks. Requires no
-/// special privileges beyond what the client already runs with (WFP filter
-/// add needs admin).
-pub fn install_leak_blocks() -> Result<LeakBlocks> {
-    install_leak_blocks_with_ops(WIN32_LEAK_OPS)
+/// Install the session-lifetime leak-protection blocks. `server_ip` and
+/// `server_port` pin the IPv4 kill switch's server permit: exactly that
+/// address+port stays reachable off-tunnel so the tunnel can (re)connect
+/// while everything else is blocked. Requires no special privileges beyond
+/// what the client already runs with (WFP filter add needs admin).
+pub fn install_leak_blocks(server_ip: Ipv4Addr, server_port: u16) -> Result<LeakBlocks> {
+    install_leak_blocks_with_ops(server_ip, server_port, WIN32_LEAK_OPS)
 }
 
-fn install_leak_blocks_with_ops(ops: LeakBlockOps) -> Result<LeakBlocks> {
-    // Install order: v6 first, then the DNS/LAN blocks. On a DNS failure
-    // the v6 guard drops, closing its engine and removing its filters, so
-    // a partial install never stays behind.
+fn install_leak_blocks_with_ops(
+    server_ip: Ipv4Addr,
+    server_port: u16,
+    ops: LeakBlockOps,
+) -> Result<LeakBlocks> {
+    // Install order: v6 first, then the DNS/LAN blocks, then the IPv4 kill
+    // switch. On a failure the earlier guards drop, closing their engines
+    // and removing their filters, so a partial install never stays behind.
     let v6 = block_ipv6_with_ops(ops.v6)?;
     let dns = block_off_tunnel_dns_with_ops(ops.dns)?;
-    Ok(LeakBlocks { _v6: v6, _dns: dns })
+    let v4 = block_ipv4_kill_switch_with_ops(server_ip, server_port, ops.v4)?;
+    Ok(LeakBlocks {
+        _v6: v6,
+        _dns: dns,
+        _v4: v4,
+    })
 }
 
 /// The full DNS filter set: loopback and tunnel permits at PERMIT_WEIGHT,
@@ -429,7 +454,7 @@ fn install_leak_blocks_with_ops(ops: LeakBlockOps) -> Result<LeakBlocks> {
 /// permit outranks them. This is the union of [`dns_block_filter_plan`] and
 /// [`dns_tunnel_permit_plan`]; install order between the two parts is
 /// irrelevant because WFP decides by weight, not insertion order.
-fn dns_filter_plan(tunnel_luid: u64) -> Vec<DnsFilter> {
+fn dns_filter_plan(tunnel_luid: u64) -> Vec<FilterSpec> {
     let mut plan = dns_block_filter_plan();
     plan.extend(dns_tunnel_permit_plan(tunnel_luid));
     plan
@@ -439,8 +464,8 @@ fn dns_filter_plan(tunnel_luid: u64) -> Vec<DnsFilter> {
 /// block (off-tunnel DNS and LAN name resolution). Nothing here depends on
 /// the per-adapter LUID, so it can be installed once and held across
 /// reconnects.
-fn dns_block_filter_plan() -> Vec<DnsFilter> {
-    let mut plan = vec![DnsFilter {
+fn dns_block_filter_plan() -> Vec<FilterSpec> {
+    let mut plan = vec![FilterSpec {
         name: "rVPN DNS loopback permit",
         description: "Allow loopback DNS while off-tunnel DNS is blocked (local resolvers)",
         action: FWP_ACTION_PERMIT,
@@ -448,7 +473,7 @@ fn dns_block_filter_plan() -> Vec<DnsFilter> {
         conditions: vec![Condition::Loopback],
     }];
     for (proto, port) in dns_ports() {
-        plan.push(DnsFilter {
+        plan.push(FilterSpec {
             name: "rVPN DNS block",
             description:
                 "Block DNS off the tunnel: per-interface resolver queries bypass route policy",
@@ -458,7 +483,7 @@ fn dns_block_filter_plan() -> Vec<DnsFilter> {
         });
     }
     for (proto, port) in lan_name_resolution_ports() {
-        plan.push(DnsFilter {
+        plan.push(FilterSpec {
             name: "rVPN LAN name-resolution block",
             description:
                 "Block LAN name resolution everywhere except loopback: no on-tunnel resolver",
@@ -474,10 +499,10 @@ fn dns_block_filter_plan() -> Vec<DnsFilter> {
 /// (protocol, port) pair, scoped to the adapter this attempt created. A
 /// reconnect creates a fresh adapter with a new LUID, so this plan is
 /// installed per attempt, never held across attempts.
-fn dns_tunnel_permit_plan(tunnel_luid: u64) -> Vec<DnsFilter> {
+fn dns_tunnel_permit_plan(tunnel_luid: u64) -> Vec<FilterSpec> {
     dns_ports()
         .into_iter()
-        .map(|(proto, port)| DnsFilter {
+        .map(|(proto, port)| FilterSpec {
             name: "rVPN DNS tunnel permit",
             description: "Allow DNS through the wintun tunnel adapter only",
             action: FWP_ACTION_PERMIT,
@@ -530,11 +555,161 @@ fn open_dns_permit_engine() -> Result<HANDLE> {
 /// Production operations for the per-attempt tunnel permit: a dynamic
 /// session on its own engine handle, so closing the attempt's guard removes
 /// the permit filters without touching the session blocks.
-pub const WIN32_DNS_PERMIT_OPS: DnsBlockOps = DnsBlockOps {
+pub const WIN32_DNS_PERMIT_OPS: FilterEngineOps = FilterEngineOps {
     open: open_dns_permit_engine,
-    add: add_dns_filter,
+    add: add_filter_from_spec,
     close: close_engine,
 };
+
+// ---- IPv4 kill switch (outbound IPv4 blocked except tunnel, server, -----
+// ---- loopback and DHCP) --------------------------------------------------
+//
+// The covering /1 routes are rolled back between reconnect attempts, so
+// without a block every ordinary IPv4 connection (web, apps) would leave
+// over the physical adapter in the reconnect window. The kill switch is the
+// fail-closed half of the session blocks: on the ALE connect layer it
+// blocks ALL outbound IPv4, with exactly four permit classes above it:
+//
+//   (a) a per-attempt permit scoped to THIS attempt's wintun LUID
+//       ([`permit_tunnel_ipv4`], mirroring [`permit_tunnel_dns`]) — each
+//       retry creates a fresh adapter with a new LUID, so it is installed
+//       per attempt and dropped with it; while no permit exists even
+//       tunnel-bound traffic stays blocked;
+//   (b) the VPN server's IP+port only, so the tunnel can (re)connect
+//       through the physical adapter while nothing else can leave;
+//   (c) loopback, so local services and the localhost smoke server keep
+//       working;
+//   (d) DHCP (UDP remote ports 67 and 68), so the machine keeps its
+//       leased address.
+//
+// LAN access (private ranges — printers, NAS, the LAN DNS server) is
+// BLOCKED by default: there is deliberately no LAN permit here. "Allow
+// local network" is a later, explicit product setting, not an omission —
+// when it is added it belongs exactly here as a fifth permit class gated
+// by config. Like every other plan, the filters are dynamic: they die
+// with the engine handle, and the handle dies with the process.
+
+/// Production operations: dynamic-session engine, FwpmFilterAdd0,
+/// FwpmEngineClose0.
+pub const WIN32_IPV4_OPS: FilterEngineOps = FilterEngineOps {
+    open: open_ipv4_engine,
+    add: add_filter_from_spec,
+    close: close_engine,
+};
+
+/// Production operations for the per-attempt IPv4 tunnel permit (mirrors
+/// [`WIN32_DNS_PERMIT_OPS`]).
+pub const WIN32_IPV4_PERMIT_OPS: FilterEngineOps = FilterEngineOps {
+    open: open_ipv4_permit_engine,
+    add: add_filter_from_spec,
+    close: close_engine,
+};
+
+fn open_ipv4_engine() -> Result<HANDLE> {
+    open_dynamic_session(
+        "rVPN IPv4 kill switch",
+        "Dynamic session: IPv4 kill-switch filters die with the client process",
+    )
+}
+
+fn open_ipv4_permit_engine() -> Result<HANDLE> {
+    open_dynamic_session(
+        "rVPN IPv4 tunnel permit",
+        "Dynamic session: per-adapter IPv4 permit filters die with the connection attempt",
+    )
+}
+
+/// Install the per-attempt IPv4 permit: ALL outbound IPv4 through the
+/// wintun adapter identified by `tunnel_luid` is permitted at a weight
+/// above the session kill switch. Each retry creates a fresh adapter with
+/// a new LUID, so this is installed per attempt and dropped with the
+/// attempt — while no permit exists the kill switch keeps IPv4 off every
+/// interface (fail closed), including the tunnel's own, which at that
+/// moment does not exist anyway.
+pub fn permit_tunnel_ipv4(tunnel_luid: u64) -> Result<FilterGuard> {
+    permit_tunnel_ipv4_with_ops(tunnel_luid, WIN32_IPV4_PERMIT_OPS)
+}
+
+fn permit_tunnel_ipv4_with_ops(tunnel_luid: u64, ops: FilterEngineOps) -> Result<FilterGuard> {
+    install_plan(ipv4_tunnel_permit_plan(tunnel_luid), ops)
+}
+
+fn block_ipv4_kill_switch_with_ops(
+    server_ip: Ipv4Addr,
+    server_port: u16,
+    ops: FilterEngineOps,
+) -> Result<FilterGuard> {
+    install_plan(ipv4_kill_switch_filter_plan(server_ip, server_port), ops)
+}
+
+/// The session-lifetime IPv4 kill-switch plan: the loopback permit, the
+/// DHCP permits, the server permit (exactly `server_ip`:`server_port` over
+/// TCP) and the catch-all block. Nothing here depends on the per-adapter
+/// LUID, so it is installed once and held across reconnects — see
+/// [`LeakBlocks`]. LAN is deliberately NOT permitted (see the section
+/// comment above): no private-range permit may be added here except
+/// behind an explicit "allow local network" setting.
+fn ipv4_kill_switch_filter_plan(server_ip: Ipv4Addr, server_port: u16) -> Vec<FilterSpec> {
+    let mut plan = vec![FilterSpec {
+        name: "rVPN IPv4 loopback permit",
+        description: "Allow loopback IPv4 while the kill switch is active (local services)",
+        action: FWP_ACTION_PERMIT,
+        weight: PERMIT_WEIGHT,
+        conditions: vec![Condition::Loopback],
+    }];
+    // (d) DHCP: the client sends from local port 68 to remote port 67; both
+    // port permits keep lease renewal working while the block is up.
+    for port in [67u16, 68u16] {
+        plan.push(FilterSpec {
+            name: "rVPN DHCP permit",
+            description:
+                "Allow DHCP (UDP 67/68) while IPv4 is blocked, so the machine keeps its lease",
+            action: FWP_ACTION_PERMIT,
+            weight: PERMIT_WEIGHT,
+            conditions: vec![
+                Condition::Protocol(IPPROTO_UDP.0 as u8),
+                Condition::RemotePort(port),
+            ],
+        });
+    }
+    // (b) exactly the VPN server's IP+port, so the tunnel can (re)connect
+    // through the physical adapter.
+    plan.push(FilterSpec {
+        name: "rVPN server permit",
+        description: "Allow the VPN server's IP+port only, so the tunnel can reconnect",
+        action: FWP_ACTION_PERMIT,
+        weight: PERMIT_WEIGHT,
+        conditions: vec![
+            Condition::RemoteAddrV4(server_ip),
+            Condition::Protocol(IPPROTO_TCP.0 as u8),
+            Condition::RemotePort(server_port),
+        ],
+    });
+    // The catch-all: every other outbound IPv4 connection is blocked. No
+    // conditions — it matches everything not already permitted above.
+    plan.push(FilterSpec {
+        name: "rVPN IPv4 kill switch",
+        description: "Block all outbound IPv4 except tunnel, server, loopback and DHCP (LAN blocked by default)",
+        action: FWP_ACTION_BLOCK,
+        weight: BLOCK_WEIGHT,
+        conditions: vec![],
+    });
+    plan
+}
+
+/// The per-attempt part of the IPv4 plan (class (a)): one permit pinned to
+/// the attempt's adapter LUID, at a weight above the kill switch. A
+/// reconnect creates a fresh adapter with a new LUID, so this plan is
+/// installed per attempt, never held across attempts.
+fn ipv4_tunnel_permit_plan(tunnel_luid: u64) -> Vec<FilterSpec> {
+    vec![FilterSpec {
+        name: "rVPN IPv4 tunnel permit",
+        description: "Allow all outbound IPv4 through the wintun tunnel adapter only",
+        action: FWP_ACTION_PERMIT,
+        weight: PERMIT_WEIGHT,
+        conditions: vec![Condition::LocalInterface(tunnel_luid)],
+    }]
+}
 
 fn close_engine(engine: HANDLE) {
     unsafe {
@@ -542,11 +717,12 @@ fn close_engine(engine: HANDLE) {
     }
 }
 
-/// Convert a plan filter to FWPM_FILTER0 and add it. Boxes returned by
-/// [`to_fwpm_conditions`] keep the LUID values alive until FwpmFilterAdd0
-/// has copied them (FwpmFilterAdd0 is synchronous).
-fn add_dns_filter(engine: HANDLE, filter: &DnsFilter) -> Result<()> {
-    let (mut conditions, _luid_boxes) = to_fwpm_conditions(&filter.conditions);
+/// Convert a plan filter to FWPM_FILTER0 and add it. The keepers returned
+/// by [`to_fwpm_conditions`] hold the values the condition pointers
+/// reference (LUID boxes, addr+mask boxes) alive until FwpmFilterAdd0 has
+/// copied them (FwpmFilterAdd0 is synchronous).
+fn add_filter_from_spec(engine: HANDLE, filter: &FilterSpec) -> Result<()> {
+    let (mut conditions, _keepers) = to_fwpm_conditions(&filter.conditions);
     add_filter(
         engine,
         FWPM_LAYER_ALE_AUTH_CONNECT_V4,
@@ -559,8 +735,18 @@ fn add_dns_filter(engine: HANDLE, filter: &DnsFilter) -> Result<()> {
     )
 }
 
-fn to_fwpm_conditions(conditions: &[Condition]) -> (Vec<FWPM_FILTER_CONDITION0>, Vec<Box<u64>>) {
-    let mut luid_boxes = Vec::new();
+/// Boxes backing pointer-typed condition values, kept alive until
+/// FwpmFilterAdd0 has copied the filter.
+struct ConditionKeepers {
+    luid_boxes: Vec<Box<u64>>,
+    addr_mask_boxes: Vec<Box<FWP_V4_ADDR_AND_MASK>>,
+}
+
+fn to_fwpm_conditions(conditions: &[Condition]) -> (Vec<FWPM_FILTER_CONDITION0>, ConditionKeepers) {
+    let mut keepers = ConditionKeepers {
+        luid_boxes: Vec::new(),
+        addr_mask_boxes: Vec::new(),
+    };
     let converted = conditions
         .iter()
         .map(|condition| match condition {
@@ -600,6 +786,26 @@ fn to_fwpm_conditions(conditions: &[Condition]) -> (Vec<FWPM_FILTER_CONDITION0>,
                     v
                 },
             },
+            Condition::RemoteAddrV4(ip) => {
+                // FWP_V4_ADDR_AND_MASK takes the address in network byte
+                // order; on a little-endian host that is the byte-swapped
+                // integer.
+                let mut boxed = Box::new(FWP_V4_ADDR_AND_MASK {
+                    addr: u32::from_le_bytes(ip.octets()),
+                    mask: u32::MAX,
+                });
+                let mut v = FWP_CONDITION_VALUE0 {
+                    r#type: FWP_V4_ADDR_MASK,
+                    ..Default::default()
+                };
+                v.Anonymous.v4AddrMask = &mut *boxed;
+                keepers.addr_mask_boxes.push(boxed);
+                FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: v,
+                }
+            }
             Condition::LocalInterface(luid) => {
                 let mut boxed = Box::new(*luid);
                 let mut v = FWP_CONDITION_VALUE0 {
@@ -607,7 +813,7 @@ fn to_fwpm_conditions(conditions: &[Condition]) -> (Vec<FWPM_FILTER_CONDITION0>,
                     ..Default::default()
                 };
                 v.Anonymous.uint64 = &mut *boxed;
-                luid_boxes.push(boxed);
+                keepers.luid_boxes.push(boxed);
                 FWPM_FILTER_CONDITION0 {
                     fieldKey: FWPM_CONDITION_IP_LOCAL_INTERFACE,
                     matchType: FWP_MATCH_EQUAL,
@@ -616,7 +822,7 @@ fn to_fwpm_conditions(conditions: &[Condition]) -> (Vec<FWPM_FILTER_CONDITION0>,
             }
         })
         .collect();
-    (converted, luid_boxes)
+    (converted, keepers)
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -675,7 +881,7 @@ mod tests {
     #[test]
     fn blocks_cover_dns_and_lan_name_resolution_ports() {
         let plan = dns_filter_plan(TEST_TUNNEL_LUID);
-        let blocks: Vec<&DnsFilter> = plan
+        let blocks: Vec<&FilterSpec> = plan
             .iter()
             .filter(|f| f.action == FWP_ACTION_BLOCK)
             .collect();
@@ -740,7 +946,7 @@ mod tests {
             .map(|(_, port)| *port)
             .collect();
         for port in &lan_ports {
-            let blocks: Vec<&DnsFilter> = plan
+            let blocks: Vec<&FilterSpec> = plan
                 .iter()
                 .filter(|f| {
                     f.action == FWP_ACTION_BLOCK
@@ -786,7 +992,7 @@ mod tests {
 
         // One tunnel permit per (protocol, port), each pinned to the tunnel
         // LUID and its (proto, port) pair.
-        let tunnel_permits: Vec<&DnsFilter> = plan
+        let tunnel_permits: Vec<&FilterSpec> = plan
             .iter()
             .filter(|f| {
                 f.action == FWP_ACTION_PERMIT
@@ -820,12 +1026,12 @@ mod tests {
         Ok(HANDLE(0xdead_beefusize as *mut core::ffi::c_void))
     }
 
-    fn stub_add(_engine: HANDLE, filter: &DnsFilter) -> Result<()> {
+    fn stub_add(_engine: HANDLE, filter: &FilterSpec) -> Result<()> {
         DNS_ADDED.lock().unwrap().push(filter.name.to_string());
         Ok(())
     }
 
-    fn stub_fail_on_third(_engine: HANDLE, filter: &DnsFilter) -> Result<()> {
+    fn stub_fail_on_third(_engine: HANDLE, filter: &FilterSpec) -> Result<()> {
         let mut added = DNS_ADDED.lock().unwrap();
         if added.len() == 2 {
             bail!("injected WFP failure");
@@ -838,8 +1044,8 @@ mod tests {
         DNS_CLOSED.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn dns_test_ops(add: fn(HANDLE, &DnsFilter) -> Result<()>) -> DnsBlockOps {
-        DnsBlockOps {
+    fn dns_test_ops(add: fn(HANDLE, &FilterSpec) -> Result<()>) -> FilterEngineOps {
+        FilterEngineOps {
             open: stub_open,
             add,
             close: stub_close,
@@ -900,10 +1106,10 @@ mod tests {
     }
 
     fn dns_test_ops_with_close(
-        add: fn(HANDLE, &DnsFilter) -> Result<()>,
+        add: fn(HANDLE, &FilterSpec) -> Result<()>,
         close: fn(HANDLE),
-    ) -> DnsBlockOps {
-        DnsBlockOps {
+    ) -> FilterEngineOps {
+        FilterEngineOps {
             open: stub_open,
             add,
             close,
@@ -959,11 +1165,26 @@ mod tests {
         );
     }
 
+    static SESSION_IPV4_CLOSED: AtomicUsize = AtomicUsize::new(0);
+    static PERMIT_IPV4_CLOSED: AtomicUsize = AtomicUsize::new(0);
+
+    fn stub_session_ipv4_close(_engine: HANDLE) {
+        SESSION_IPV4_CLOSED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn stub_permit_ipv4_close(_engine: HANDLE) {
+        PERMIT_IPV4_CLOSED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    const TEST_SERVER_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
+    const TEST_SERVER_PORT: u16 = 443;
+
     /// Simulate a full reconnect cycle through the seams: the session blocks
     /// install exactly once and are never closed between attempts; each
-    /// attempt's tunnel permit installs for that attempt's new LUID and
-    /// closes with the attempt; only the explicit disconnect (dropping the
-    /// session blocks) closes the block engines — exactly once each.
+    /// attempt's tunnel permits (DNS and IPv4, both pinned to that attempt's
+    /// new LUID) install for the attempt and close with it; only the
+    /// explicit disconnect (dropping the session blocks) closes the block
+    /// engines — exactly once each.
     #[test]
     fn session_blocks_persist_across_reconnect_until_disconnect() {
         let _lock = TEST_LOCK.lock().unwrap();
@@ -971,46 +1192,197 @@ mod tests {
         IPV6_CLOSED.store(0, Ordering::SeqCst);
         SESSION_DNS_CLOSED.store(0, Ordering::SeqCst);
         PERMIT_DNS_CLOSED.store(0, Ordering::SeqCst);
+        SESSION_IPV4_CLOSED.store(0, Ordering::SeqCst);
+        PERMIT_IPV4_CLOSED.store(0, Ordering::SeqCst);
         DNS_ADDED.lock().unwrap().clear();
 
         let leak_ops = LeakBlockOps {
             v6: ipv6_test_ops(stub_ipv6_install_ok),
             dns: dns_test_ops_with_close(stub_add, stub_session_close),
+            v4: dns_test_ops_with_close(stub_add, stub_session_ipv4_close),
         };
-        let permit_ops = dns_test_ops_with_close(stub_add, stub_permit_close);
+        let dns_permit_ops = dns_test_ops_with_close(stub_add, stub_permit_close);
+        let ipv4_permit_ops = dns_test_ops_with_close(stub_add, stub_permit_ipv4_close);
 
-        let blocks = install_leak_blocks_with_ops(leak_ops).expect("session blocks install");
+        let blocks = install_leak_blocks_with_ops(TEST_SERVER_IP, TEST_SERVER_PORT, leak_ops)
+            .expect("session blocks install");
         assert_eq!(
             IPV6_INSTALLED.load(Ordering::SeqCst),
             1,
             "the IPv6 block installs exactly once per session"
         );
 
-        // Attempt 1: the permit covers this attempt's adapter; when the
-        // attempt ends the permit is dropped with it...
-        let permit1 =
-            permit_tunnel_dns_with_ops(0xaaaa_aaaa, permit_ops).expect("attempt-1 permit installs");
-        drop(permit1);
+        // Attempt 1: the permits cover this attempt's adapter; when the
+        // attempt ends they are dropped with it...
+        let dns_permit1 =
+            permit_tunnel_dns_with_ops(0xaaaa_aaaa, dns_permit_ops).expect("attempt-1 DNS permit");
+        let ipv4_permit1 = permit_tunnel_ipv4_with_ops(0xaaaa_aaaa, ipv4_permit_ops)
+            .expect("attempt-1 IPv4 permit");
+        drop(ipv4_permit1);
+        drop(dns_permit1);
         assert_eq!(PERMIT_DNS_CLOSED.load(Ordering::SeqCst), 1);
+        assert_eq!(PERMIT_IPV4_CLOSED.load(Ordering::SeqCst), 1);
         // ...but the session blocks must be untouched across the reconnect.
         assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 0);
         assert_eq!(SESSION_DNS_CLOSED.load(Ordering::SeqCst), 0);
+        assert_eq!(SESSION_IPV4_CLOSED.load(Ordering::SeqCst), 0);
 
-        // Attempt 2: a fresh adapter with a new LUID gets its own permit;
+        // Attempt 2: a fresh adapter with a new LUID gets its own permits;
         // the session blocks are still not reinstalled or removed.
-        let permit2 =
-            permit_tunnel_dns_with_ops(0xbbbb_bbbb, permit_ops).expect("attempt-2 permit installs");
-        drop(permit2);
+        let dns_permit2 =
+            permit_tunnel_dns_with_ops(0xbbbb_bbbb, dns_permit_ops).expect("attempt-2 DNS permit");
+        let ipv4_permit2 = permit_tunnel_ipv4_with_ops(0xbbbb_bbbb, ipv4_permit_ops)
+            .expect("attempt-2 IPv4 permit");
+        drop(ipv4_permit2);
+        drop(dns_permit2);
         assert_eq!(PERMIT_DNS_CLOSED.load(Ordering::SeqCst), 2);
+        assert_eq!(PERMIT_IPV4_CLOSED.load(Ordering::SeqCst), 2);
         assert_eq!(IPV6_INSTALLED.load(Ordering::SeqCst), 1);
         assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 0);
         assert_eq!(SESSION_DNS_CLOSED.load(Ordering::SeqCst), 0);
+        assert_eq!(SESSION_IPV4_CLOSED.load(Ordering::SeqCst), 0);
 
         // Explicit Disconnect tears the session down: each block engine is
         // closed exactly once.
         drop(blocks);
         assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 1);
         assert_eq!(SESSION_DNS_CLOSED.load(Ordering::SeqCst), 1);
+        assert_eq!(SESSION_IPV4_CLOSED.load(Ordering::SeqCst), 1);
+    }
+
+    // ---- IPv4 kill switch ----------------------------------------------------
+
+    /// The IPv4 kill switch blocks ALL outbound IPv4 (one catch-all block
+    /// with no conditions) and permits exactly four classes: (a) the
+    /// per-attempt tunnel LUID permit (a separate plan, tested below), (b)
+    /// the VPN server's IP+port, (c) loopback, (d) DHCP UDP 67/68. LAN is
+    /// deliberately blocked: no permit may carry a private-range address —
+    /// "allow local network" is a later, explicit setting.
+    #[test]
+    fn ipv4_plan_blocks_all_and_permits_exactly_four_classes() {
+        let plan = ipv4_kill_switch_filter_plan(TEST_SERVER_IP, TEST_SERVER_PORT);
+
+        let blocks: Vec<&FilterSpec> = plan
+            .iter()
+            .filter(|f| f.action == FWP_ACTION_BLOCK)
+            .collect();
+        assert_eq!(blocks.len(), 1, "exactly one catch-all block");
+        assert!(blocks[0].conditions.is_empty(), "block matches everything");
+        assert_eq!(blocks[0].weight, BLOCK_WEIGHT);
+
+        let permits: Vec<&FilterSpec> = plan
+            .iter()
+            .filter(|f| f.action == FWP_ACTION_PERMIT)
+            .collect();
+        assert_eq!(
+            permits.len(),
+            4,
+            "exactly loopback, DHCP 67, DHCP 68 and the server permit"
+        );
+        for permit in &permits {
+            assert_eq!(permit.weight, PERMIT_WEIGHT);
+            // The session plan must not be adapter-scoped: it is held
+            // across reconnects and each retry creates a new LUID.
+            assert!(
+                !permit
+                    .conditions
+                    .iter()
+                    .any(|c| matches!(c, Condition::LocalInterface(_))),
+                "no session filter may be scoped to an adapter LUID"
+            );
+        }
+
+        // (c) loopback.
+        assert_eq!(
+            permits
+                .iter()
+                .filter(|f| f.conditions == vec![Condition::Loopback])
+                .count(),
+            1,
+            "exactly one loopback permit"
+        );
+
+        // (d) DHCP: UDP, remote ports 67 and 68.
+        let dhcp: Vec<&FilterSpec> = permits
+            .iter()
+            .filter(|f| {
+                f.conditions
+                    .contains(&Condition::Protocol(IPPROTO_UDP.0 as u8))
+            })
+            .copied()
+            .collect();
+        assert_eq!(dhcp.len(), 2, "exactly the two DHCP permits");
+        let mut dhcp_ports: Vec<u16> = dhcp
+            .iter()
+            .filter_map(|f| {
+                f.conditions.iter().find_map(|c| match c {
+                    Condition::RemotePort(p) => Some(*p),
+                    _ => None,
+                })
+            })
+            .collect();
+        dhcp_ports.sort();
+        assert_eq!(dhcp_ports, vec![67, 68]);
+
+        // (b) the server permit pins exactly the server's IP and port over
+        // TCP, and it is the ONLY address-scoped permit: no LAN/private-range
+        // permit may exist (blocked by default).
+        let addr_permits: Vec<&FilterSpec> = permits
+            .iter()
+            .filter(|f| {
+                f.conditions
+                    .iter()
+                    .any(|c| matches!(c, Condition::RemoteAddrV4(_)))
+            })
+            .copied()
+            .collect();
+        assert_eq!(
+            addr_permits.len(),
+            1,
+            "the server permit is the only address permit"
+        );
+        let server_permit = addr_permits[0];
+        assert!(server_permit
+            .conditions
+            .contains(&Condition::RemoteAddrV4(TEST_SERVER_IP)));
+        assert!(server_permit
+            .conditions
+            .contains(&Condition::RemotePort(TEST_SERVER_PORT)));
+        assert!(server_permit
+            .conditions
+            .contains(&Condition::Protocol(IPPROTO_TCP.0 as u8)));
+    }
+
+    /// The per-attempt IPv4 permit is exactly one permit pinned to the
+    /// attempt's adapter LUID, at a weight above the catch-all block so
+    /// tunnel traffic wins; mirroring the DNS tunnel permit, it is
+    /// installed per attempt (each retry creates a fresh adapter).
+    #[test]
+    fn ipv4_tunnel_permit_plan_is_scoped_to_the_attempt_luid() {
+        let permits = ipv4_tunnel_permit_plan(TEST_TUNNEL_LUID);
+        assert_eq!(permits.len(), 1);
+        let permit = &permits[0];
+        assert!(permit.action == FWP_ACTION_PERMIT);
+        assert!(permit.weight > BLOCK_WEIGHT);
+        assert_eq!(
+            permit.conditions,
+            vec![Condition::LocalInterface(TEST_TUNNEL_LUID)],
+            "the permit is scoped to exactly the attempt's LUID and nothing else"
+        );
+    }
+
+    /// Byte-order pin: the WFP FWP_V4_ADDR_AND_MASK takes the address in
+    /// network byte order; on a little-endian host that is the byte-swapped
+    /// integer. A wrong conversion here would silently permit the wrong
+    /// host while the server's connection is blocked.
+    #[test]
+    fn remote_addr_v4_condition_is_network_byte_order() {
+        let (converted, keepers) = to_fwpm_conditions(&[Condition::RemoteAddrV4(TEST_SERVER_IP)]);
+        assert_eq!(converted.len(), 1);
+        assert_eq!(keepers.addr_mask_boxes.len(), 1);
+        let addr_mask = &keepers.addr_mask_boxes[0];
+        assert_eq!(addr_mask.addr, u32::from_le_bytes(TEST_SERVER_IP.octets()));
+        assert_eq!(addr_mask.mask, u32::MAX);
     }
 
     // ---- IPv6 block lifecycle (same seam style as the DNS block) -----------

@@ -126,6 +126,11 @@ impl Drop for WebSocketTaskHandle {
 /// `resumption` is the per-exit-server TLS session store: reconnects with the
 /// same store offer the cached TLS 1.3 ticket (1-RTT resume, no certificate
 /// flight) instead of a full handshake. `None` disables resumption.
+///
+/// `dial_override` pins the TCP target (resolve-once: Windows reconnects dial
+/// the server IP resolved at the first connect because DNS is blocked
+/// off-tunnel between attempts); `host` still drives SNI, the Host header
+/// below and identity verification.
 #[cfg(not(target_os = "android"))]
 pub async fn connect_websocket(
     host: &str,
@@ -134,12 +139,19 @@ pub async fn connect_websocket(
     fingerprint: TlsFingerprint,
     sni_hostname: Option<&str>,
     resumption: Option<&ResumptionStore>,
+    dial_override: Option<std::net::SocketAddr>,
 ) -> Result<WebSocketStream<ChromeTlsStream>> {
     // Establish TLS connection with Chrome fingerprint via boring
-    let tls_stream =
-        connect_chrome_like_with_resumption(host, port, fingerprint, sni_hostname, resumption)
-            .await
-            .context("Failed to establish Chrome-fingerprinted TLS connection")?;
+    let tls_stream = connect_chrome_like_with_resumption(
+        host,
+        port,
+        fingerprint,
+        sni_hostname,
+        resumption,
+        dial_override,
+    )
+    .await
+    .context("Failed to establish Chrome-fingerprinted TLS connection")?;
 
     // Build Chrome-like WebSocket upgrade request with 15 headers.
     // Real Chrome 131 sends these on WebSocket upgrade — matching this profile makes

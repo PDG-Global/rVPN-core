@@ -296,7 +296,7 @@ pub async fn connect_chrome_like(
     fingerprint: TlsFingerprint,
     sni_hostname: Option<&str>,
 ) -> Result<ChromeTlsStream> {
-    connect_chrome_like_with_resumption(host, port, fingerprint, sni_hostname, None).await
+    connect_chrome_like_with_resumption(host, port, fingerprint, sni_hostname, None, None).await
 }
 
 /// Connect to a server with Chrome-like TLS fingerprint, optionally resuming
@@ -318,12 +318,18 @@ pub async fn connect_chrome_like(
 /// — the standard path builds a one-off connector, and sessions must never
 /// cross `SslContext`s.
 ///
+/// `dial_override` pins the TCP target instead of resolving `host` (resolve-
+/// once: Windows reconnects dial the server IP resolved at the first connect
+/// because DNS is blocked off-tunnel between attempts). `host` still drives
+/// SNI (via `sni_hostname` or itself) and the TLS identity checks.
+///
 /// # Arguments
 /// * `host` - The hostname to connect to (for TCP and SNI fallback)
 /// * `port` - The port to connect to
 /// * `fingerprint` - The TLS fingerprint to use
 /// * `sni_hostname` - Optional SNI hostname override (uses `host` if None)
 /// * `resumption` - Optional shared session store (per exit server)
+/// * `dial_override` - Optional pinned TCP target (uses `host` if None)
 #[cfg(not(target_os = "android"))]
 pub async fn connect_chrome_like_with_resumption(
     host: &str,
@@ -331,8 +337,12 @@ pub async fn connect_chrome_like_with_resumption(
     fingerprint: TlsFingerprint,
     sni_hostname: Option<&str>,
     resumption: Option<&ResumptionStore>,
+    dial_override: Option<std::net::SocketAddr>,
 ) -> Result<ChromeTlsStream> {
-    let addr = format!("{}:{}", host, port);
+    let addr = match dial_override {
+        Some(pinned) => pinned.to_string(),
+        None => format!("{}:{}", host, port),
+    };
 
     // Connect TCP
     let tcp = TcpStream::connect(&addr)
