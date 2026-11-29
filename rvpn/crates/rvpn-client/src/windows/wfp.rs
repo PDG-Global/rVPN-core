@@ -46,6 +46,7 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC,
     FWPM_SUBLAYER_UNIVERSAL, FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0,
+    FwpmFilterGetById0, FwpmFreeMemory0,
 };
 use windows::Win32::Networking::WinSock::{IPPROTO_TCP, IPPROTO_UDP};
 use windows::Win32::System::Com::CoCreateGuid;
@@ -151,6 +152,9 @@ fn open_dynamic_session(name: &str, description: &str) -> Result<HANDLE> {
         )
     };
     check(err, "FwpmEngineOpen0")?;
+    // Handle value logged so a later close can be matched to its open
+    // (vanishing-filter investigation: which handle installed the six).
+    info!("WFP engine session '{}' opened (handle {:?})", name, engine);
     Ok(engine)
 }
 
@@ -229,7 +233,13 @@ fn add_filter(
     let mut id = 0u64;
     let err = unsafe { FwpmFilterAdd0(engine, &mut filter, None, Some(&mut id)) };
     check(err, "FwpmFilterAdd0")?;
-    debug!("WFP filter '{}' installed (id {})", name, id);
+    // Key and handle logged (kept after the "(id N)" shape the smoke's id
+    // parser matches): a delete-by-key or a close of this handle is what
+    // could take the filter (vanishing-filter investigation).
+    info!(
+        "WFP filter '{}' installed (id {}) [key {:?}, engine {:?}]",
+        name, id, key, engine
+    );
     Ok(id)
 }
 
@@ -291,7 +301,9 @@ struct FilterSpec {
 #[derive(Clone, Copy)]
 pub struct FilterEngineOps {
     open: fn() -> Result<HANDLE>,
-    add: fn(HANDLE, &FilterSpec) -> Result<()>,
+    /// Adds the filter and returns the id assigned by the filter engine
+    /// (the ids feed the RVPN_WFP_WATCH_IDS diagnostic poll).
+    add: fn(HANDLE, &FilterSpec) -> Result<u64>,
     close: fn(HANDLE),
 }
 
@@ -311,6 +323,9 @@ pub struct FilterGuard {
     engine: HANDLE,
     ops: FilterEngineOps,
     filter_count: usize,
+    /// Ids the filter engine assigned to this plan's filters, in install
+    /// order; the RVPN_WFP_WATCH_IDS diagnostic polls them.
+    filter_ids: Vec<u64>,
 }
 
 impl Drop for FilterGuard {
@@ -369,18 +384,23 @@ fn permit_tunnel_dns_with_ops(tunnel_luid: u64, ops: FilterEngineOps) -> Result<
 fn install_plan(plan: Vec<FilterSpec>, ops: FilterEngineOps) -> Result<FilterGuard> {
     let engine = (ops.open)()?;
     let filter_count = plan.len();
+    let mut filter_ids = Vec::with_capacity(filter_count);
     for filter in &plan {
-        if let Err(e) = (ops.add)(engine, filter) {
-            // Partial install must not stay behind: closing the dynamic
-            // session removes whatever was added.
-            (ops.close)(engine);
-            return Err(e);
+        match (ops.add)(engine, filter) {
+            Ok(id) => filter_ids.push(id),
+            Err(e) => {
+                // Partial install must not stay behind: closing the dynamic
+                // session removes whatever was added.
+                (ops.close)(engine);
+                return Err(e);
+            }
         }
     }
     Ok(FilterGuard {
         engine,
         ops,
         filter_count,
+        filter_ids,
     })
 }
 
@@ -436,12 +456,72 @@ fn install_leak_blocks_with_ops(
     // and removing their filters, so a partial install never stays behind.
     let v6 = block_ipv6_with_ops(ops.v6)?;
     let dns = block_off_tunnel_dns_with_ops(ops.dns)?;
+    if std::env::var_os("RVPN_WFP_WATCH_IDS").is_some() {
+        spawn_dns_filter_watch(&dns.filter_ids);
+    }
     let v4 = block_ipv4_kill_switch_with_ops(server_ip, server_port, ops.v4)?;
     Ok(LeakBlocks {
         _v6: v6,
         _dns: dns,
         _v4: v4,
     })
+}
+
+/// Diagnostic for the vanishing-filter investigation (2026-11-29 smoke
+/// evidence, RVPN_WFP_WATCH_IDS): poll FwpmFilterGetById0 for every id of
+/// the DNS session plan every 500 ms for 120 s and log each
+/// PRESENT/NOT-FOUND transition with millisecond timestamps. The six
+/// conditioned blocks vanish from enumeration ~8 s after install under the
+/// client while the identical plan survives standalone in
+/// wfp_dns_block_probe; the transition timestamps discriminate
+/// never-committed vs deleted-later vs present-but-unenumerable, and pin the
+/// death to the client's own logged activity (adapter create, DAD, routes,
+/// NRPT). The poll runs on its own dynamic session holding no filters; it
+/// dies with the process. Temporary diagnostic for this investigation.
+fn spawn_dns_filter_watch(ids: &[u64]) {
+    let ids = ids.to_vec();
+    info!("wfp-watch: polling ids {:?} every 500 ms for 120 s", ids);
+    std::thread::spawn(move || {
+        let engine = match open_dynamic_session(
+            "rVPN WFP watch (diagnostic)",
+            "Diagnostic session for RVPN_WFP_WATCH_IDS polling; holds no filters",
+        ) {
+            Ok(handle) => handle,
+            Err(e) => {
+                info!("wfp-watch: engine open failed: {e:#}");
+                return;
+            }
+        };
+        let start = std::time::Instant::now();
+        let mut previous: Vec<Option<bool>> = vec![None; ids.len()];
+        for _ in 0..240 {
+            let elapsed = start.elapsed().as_secs_f64();
+            for (i, id) in ids.iter().enumerate() {
+                let mut out: *mut FWPM_FILTER0 = std::ptr::null_mut();
+                let err = unsafe { FwpmFilterGetById0(engine, *id, &mut out) };
+                let present = err == 0;
+                if present {
+                    let mut mem: *mut core::ffi::c_void = out.cast();
+                    unsafe { FwpmFreeMemory0(&mut mem) };
+                }
+                if previous[i] != Some(present) {
+                    info!(
+                        "wfp-watch: t+{:.3}s id {} {}",
+                        elapsed,
+                        id,
+                        if present {
+                            "PRESENT".to_string()
+                        } else {
+                            format!("NOT-FOUND err={err:#010x}")
+                        },
+                    );
+                    previous[i] = Some(present);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        info!("wfp-watch: 120 s elapsed, poll ends");
+    });
 }
 
 /// The full DNS filter set: loopback and tunnel permits at PERMIT_WEIGHT,
@@ -712,6 +792,11 @@ fn ipv4_tunnel_permit_plan(tunnel_luid: u64) -> Vec<FilterSpec> {
 }
 
 fn close_engine(engine: HANDLE) {
+    // Logged with the handle value: if the six conditioned blocks die at the
+    // moment an engine closes, the handle's dynamic session took them
+    // (vanishing-filter investigation). This is the client's only call site
+    // for FwpmEngineClose0; there are no FwpmFilterDelete* calls anywhere.
+    info!("WFP engine close requested (handle {:?})", engine);
     unsafe {
         let _ = FwpmEngineClose0(engine);
     }
@@ -721,7 +806,7 @@ fn close_engine(engine: HANDLE) {
 /// by [`to_fwpm_conditions`] hold the values the condition pointers
 /// reference (LUID boxes, addr+mask boxes) alive until FwpmFilterAdd0 has
 /// copied them (FwpmFilterAdd0 is synchronous).
-fn add_filter_from_spec(engine: HANDLE, filter: &FilterSpec) -> Result<()> {
+fn add_filter_from_spec(engine: HANDLE, filter: &FilterSpec) -> Result<u64> {
     let (mut conditions, _keepers) = to_fwpm_conditions(&filter.conditions);
     add_filter(
         engine,
@@ -733,7 +818,6 @@ fn add_filter_from_spec(engine: HANDLE, filter: &FilterSpec) -> Result<()> {
         conditions.as_mut_ptr(),
         conditions.len() as u32,
     )
-    .map(|_| ())
 }
 
 /// Boxes backing pointer-typed condition values, kept alive until
@@ -1027,25 +1111,26 @@ mod tests {
         Ok(HANDLE(0xdead_beefusize as *mut core::ffi::c_void))
     }
 
-    fn stub_add(_engine: HANDLE, filter: &FilterSpec) -> Result<()> {
-        DNS_ADDED.lock().unwrap().push(filter.name.to_string());
-        Ok(())
+    fn stub_add(_engine: HANDLE, filter: &FilterSpec) -> Result<u64> {
+        let mut added = DNS_ADDED.lock().unwrap();
+        added.push(filter.name.to_string());
+        Ok(added.len() as u64)
     }
 
-    fn stub_fail_on_third(_engine: HANDLE, filter: &FilterSpec) -> Result<()> {
+    fn stub_fail_on_third(_engine: HANDLE, filter: &FilterSpec) -> Result<u64> {
         let mut added = DNS_ADDED.lock().unwrap();
         if added.len() == 2 {
             bail!("injected WFP failure");
         }
         added.push(filter.name.to_string());
-        Ok(())
+        Ok(added.len() as u64)
     }
 
     fn stub_close(_engine: HANDLE) {
         DNS_CLOSED.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn dns_test_ops(add: fn(HANDLE, &FilterSpec) -> Result<()>) -> FilterEngineOps {
+    fn dns_test_ops(add: fn(HANDLE, &FilterSpec) -> Result<u64>) -> FilterEngineOps {
         FilterEngineOps {
             open: stub_open,
             add,
@@ -1107,7 +1192,7 @@ mod tests {
     }
 
     fn dns_test_ops_with_close(
-        add: fn(HANDLE, &FilterSpec) -> Result<()>,
+        add: fn(HANDLE, &FilterSpec) -> Result<u64>,
         close: fn(HANDLE),
     ) -> FilterEngineOps {
         FilterEngineOps {
