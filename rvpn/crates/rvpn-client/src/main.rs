@@ -724,7 +724,11 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         // with pktmon while the routes were active). WFP blocks outbound
         // UDP/TCP 53 and TCP 853 (DoT) on every interface except the
         // tunnel, which is permitted by LUID at a higher weight; loopback
-        // is permitted for local resolvers. Installed in the same step as
+        // is permitted for local resolvers. The same step blocks LAN name
+        // resolution — LLMNR (UDP 5355), mDNS (UDP 5353) and NetBIOS name
+        // service (UDP 137) — on every interface except loopback: unlike
+        // DNS there is no on-tunnel resolver, so these get no tunnel-LUID
+        // permit. Installed in the same step as
         // the IPv6 block, BEFORE route setup, so the whole setup window is
         // covered; declared before _route_guard, so reverse drop order
         // rolls the routes (and the NRPT rule) back first and removes the
@@ -750,7 +754,11 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             };
             match crate::windows::wfp::block_dns(tunnel_luid) {
                 Ok(g) => {
-                    info!("DNS blocked off-tunnel while connected (UDP/TCP 53, TCP 853)");
+                    info!(
+                        "DNS blocked off-tunnel while connected (UDP/TCP 53, TCP 853); \
+                         LAN name resolution blocked except on loopback \
+                         (UDP 5355 LLMNR, UDP 5353 mDNS, UDP 137 NetBIOS)"
+                    );
                     Some(g)
                 }
                 Err(e) => {

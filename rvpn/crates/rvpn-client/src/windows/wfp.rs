@@ -230,6 +230,13 @@ fn add_filter(
 // resolvers keep working. IPv6 DNS needs no extra coverage: the IPv6 block
 // above already blocks all v6 off the loopback interface.
 //
+// The same plan blocks LAN name resolution — LLMNR (UDP 5355), mDNS
+// (UDP 5353) and NetBIOS name service (UDP 137) — which leak names and
+// captions to the physical LAN exactly like resolver queries do. Unlike
+// DNS there is no on-tunnel resolver for these protocols, so they get no
+// tunnel-LUID permit: the block applies on every interface and the shared
+// loopback permit is their only carve-out.
+//
 // Like the IPv6 block, the filters are dynamic: they die with the engine
 // handle, and the handle dies with the process.
 
@@ -297,7 +304,8 @@ impl Drop for DnsBlockGuard {
 
 /// Install the DNS leak block. `tunnel_luid` is the wintun adapter's
 /// NET_LUID value; DNS to port 53/853 through it is permitted while every
-/// other interface is blocked.
+/// other interface is blocked. LAN name resolution (LLMNR/mDNS/NetBIOS)
+/// is blocked on every interface except loopback.
 pub fn block_dns(tunnel_luid: u64) -> Result<DnsBlockGuard> {
     block_dns_with_ops(tunnel_luid, WIN32_DNS_OPS)
 }
@@ -325,7 +333,10 @@ fn block_dns_with_ops(tunnel_luid: u64, ops: DnsBlockOps) -> Result<DnsBlockGuar
 /// the blocks one step below at BLOCK_WEIGHT. WFP evaluates filters at a
 /// layer by descending weight and the first match with a terminating action
 /// (PERMIT/BLOCK) decides, so the permits always win their traffic and
-/// everything else to port 53/853 is blocked.
+/// everything else to port 53/853 is blocked. The LAN name-resolution
+/// blocks carry no LocalInterface condition, so they match on the tunnel
+/// too — there is no on-tunnel resolver for them — and only the loopback
+/// permit outranks them.
 fn dns_filter_plan(tunnel_luid: u64) -> Vec<DnsFilter> {
     let mut plan = vec![DnsFilter {
         name: "rVPN DNS loopback permit",
@@ -357,17 +368,38 @@ fn dns_filter_plan(tunnel_luid: u64) -> Vec<DnsFilter> {
             conditions: vec![Condition::Protocol(proto), Condition::RemotePort(port)],
         });
     }
+    for (proto, port) in lan_name_resolution_ports() {
+        plan.push(DnsFilter {
+            name: "rVPN LAN name-resolution block",
+            description:
+                "Block LAN name resolution everywhere except loopback: no on-tunnel resolver",
+            action: FWP_ACTION_BLOCK,
+            weight: BLOCK_WEIGHT,
+            conditions: vec![Condition::Protocol(proto), Condition::RemotePort(port)],
+        });
+    }
     plan
 }
 
 /// (protocol, remote port) pairs the block covers: plain DNS over UDP and
-/// TCP, and DNS over TLS. mDNS/LLMNR (5353/5355) are deliberately out of
-/// scope for now.
+/// TCP, and DNS over TLS.
 fn dns_ports() -> [(u8, u16); 3] {
     [
         (IPPROTO_UDP.0 as u8, 53),
         (IPPROTO_TCP.0 as u8, 53),
         (IPPROTO_TCP.0 as u8, 853),
+    ]
+}
+
+/// (protocol, remote port) pairs for LAN name resolution, blocked on every
+/// interface except loopback: LLMNR, mDNS and NetBIOS name service. Unlike
+/// DNS there is no on-tunnel resolver for these, so they get no tunnel
+/// permit — the loopback permit above is their only carve-out.
+fn lan_name_resolution_ports() -> [(u8, u16); 3] {
+    [
+        (IPPROTO_UDP.0 as u8, 5355),
+        (IPPROTO_UDP.0 as u8, 5353),
+        (IPPROTO_UDP.0 as u8, 137),
     ]
 }
 
@@ -510,10 +542,12 @@ mod tests {
 
     const TEST_TUNNEL_LUID: u64 = 0x5eed_5eed_5eed_5eed;
 
-    /// The block must cover every channel DNS can escape on: plain DNS over
-    /// UDP and TCP, and DNS over TLS (853). mDNS/LLMNR stay out of scope.
+    /// The block must cover every channel name resolution can escape on:
+    /// plain DNS over UDP and TCP, DNS over TLS (853), and the LAN
+    /// name-resolution protocols LLMNR (UDP 5355), mDNS (UDP 5353) and
+    /// NetBIOS name service (UDP 137).
     #[test]
-    fn dns_blocks_cover_udp53_tcp53_tcp853() {
+    fn blocks_cover_dns_and_lan_name_resolution_ports() {
         let plan = dns_filter_plan(TEST_TUNNEL_LUID);
         let blocks: Vec<&DnsFilter> = plan
             .iter()
@@ -544,11 +578,19 @@ mod tests {
         covered.sort();
         assert_eq!(
             covered,
-            vec![(6, 53), (6, 853), (17, 53)],
-            "blocks must cover TCP 53, TCP 853 and UDP 53"
+            vec![
+                (6, 53),
+                (6, 853),
+                (17, 53),
+                (17, 137),
+                (17, 5353),
+                (17, 5355)
+            ],
+            "blocks must cover TCP 53, TCP 853, UDP 53, UDP 137, UDP 5353 and UDP 5355"
         );
         // No block may be scoped to an interface: it must apply everywhere,
-        // the tunnel being carved out by the higher-weight permit.
+        // the tunnel being carved out by the higher-weight permit where one
+        // exists (DNS only).
         for block in blocks {
             assert!(
                 !block
@@ -558,6 +600,37 @@ mod tests {
                 "block must not be interface-scoped"
             );
         }
+    }
+
+    /// Unlike DNS, LAN name resolution gets no tunnel-LUID permit — there
+    /// is no on-tunnel resolver — so each LAN port has exactly one block at
+    /// BLOCK_WEIGHT and no port-scoped permit; the shared loopback permit
+    /// is the only carve-out covering them.
+    #[test]
+    fn lan_name_blocks_have_no_tunnel_carveout() {
+        let plan = dns_filter_plan(TEST_TUNNEL_LUID);
+        let lan_ports: Vec<u16> = lan_name_resolution_ports()
+            .iter()
+            .map(|(_, port)| *port)
+            .collect();
+        for port in &lan_ports {
+            let blocks: Vec<&DnsFilter> = plan
+                .iter()
+                .filter(|f| {
+                    f.action == FWP_ACTION_BLOCK
+                        && f.conditions.contains(&Condition::RemotePort(*port))
+                })
+                .collect();
+            assert_eq!(blocks.len(), 1, "LAN port {port} has exactly one block");
+            assert_eq!(blocks[0].weight, BLOCK_WEIGHT);
+        }
+        let lan_permits = plan.iter().filter(|f| {
+            f.action == FWP_ACTION_PERMIT
+                && f.conditions
+                    .iter()
+                    .any(|c| matches!(c, Condition::RemotePort(p) if lan_ports.contains(p)))
+        });
+        assert_eq!(lan_permits.count(), 0, "no permit may be LAN-port-scoped");
     }
 
     /// The tunnel permit must outrank the block so DNS through the wintun
@@ -659,7 +732,17 @@ mod tests {
         {
             let guard = block_dns_with_ops(TEST_TUNNEL_LUID, dns_test_ops(stub_add))
                 .expect("dns block installs");
-            assert_eq!(DNS_ADDED.lock().unwrap().len(), expected);
+            let names = DNS_ADDED.lock().unwrap();
+            assert_eq!(names.len(), expected);
+            // The LAN name-resolution blocks install through the seam too,
+            // one per LAN port.
+            assert_eq!(
+                names
+                    .iter()
+                    .filter(|n| n.as_str() == "rVPN LAN name-resolution block")
+                    .count(),
+                lan_name_resolution_ports().len()
+            );
             drop(guard);
         }
         assert_eq!(DNS_CLOSED.load(Ordering::SeqCst), 1);
