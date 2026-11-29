@@ -507,11 +507,30 @@ mod tests {
 
     #[test]
     fn unknown_top_level_key_refused() {
-        let err = load_str("topkey", "[server]\n\nbogus_key = 1\n").unwrap_err();
+        // A real top-level key comes BEFORE any section header; a key after
+        // `[server]` belongs to `server` (covered by the typo test above).
+        let err = load_str("topkey", "bogus_key = 1\n\n[server]\n").unwrap_err();
         let msg = format!("{err:#}");
         assert!(
             msg.contains("bogus_key"),
             "error should name the key: {msg}"
+        );
+    }
+
+    #[test]
+    fn invalid_admission_mode_value_refused() {
+        // The other half of the trap: a typo'd mode VALUE must fail the
+        // startup parse, not map to a default. The loaded config feeds the
+        // same parse_admission_mode call startup makes (main.rs).
+        let cfg = load_str(
+            "badmode",
+            "[server]\n\n[server.admission]\nenabled = true\nmode = \"enfroce\"\n",
+        )
+        .unwrap();
+        let err = crate::admission::parse_admission_mode(&cfg.admission.mode).unwrap_err();
+        assert!(
+            err.contains("enfroce"),
+            "error should name the value: {err}"
         );
     }
 
