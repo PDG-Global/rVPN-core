@@ -1488,22 +1488,45 @@ mod tests {
         let install_start = Instant::now();
         for spec in &plan {
             let (mut conditions, _keepers) = to_fwpm_conditions(&spec.conditions);
-            let id = match add_filter(
-                engine,
-                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            // Dump everything that distinguishes these filters from the
+            // surviving ones (Thomas): layer, sublayer, weight and the full
+            // condition list. FWP_UINT64 weights are passed by pointer (see
+            // uint64_weight) — here we report the u64 input value.
+            println!(
+                "probe: installing '{}' action={:?} weight={} layer={:?} sublayer={:?} numConditions={}",
                 spec.name,
-                spec.description,
                 spec.action,
                 spec.weight,
-                conditions.as_mut_ptr(),
-                conditions.len() as u32,
-            ) {
-                Ok(id) => id,
-                Err(e) => panic!("probe: add of '{}' failed: {e:#}", spec.name),
-            };
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                FWPM_SUBLAYER_UNIVERSAL,
+                conditions.len(),
+            );
+            for cond in &conditions {
+                println!(
+                    "probe:   condition fieldKey={:?} matchType={:?} valueType={:?}",
+                    cond.fieldKey, cond.matchType, cond.conditionValue.r#type,
+                );
+            }
+            let id = probe_add_filter(engine, spec.name, spec.description, spec.action, spec.weight, conditions.as_mut_ptr(), conditions.len() as u32);
             installed.push((spec.name, id));
-            println!("probe: installed '{}' id={}", spec.name, id);
         }
+        // Control case (Thomas): a DNS block with its conditions REMOVED on
+        // the same layer, same action, same weight. If this copy survives
+        // while the conditioned ones die, the conditions are what kills
+        // them; if it also dies, the pattern is not condition-related.
+        let control = FilterSpec {
+            name: "rVPN DNS block probe control",
+            description: "Probe control: DNS block with conditions removed (survival discriminates conditions)",
+            action: FWP_ACTION_BLOCK,
+            weight: BLOCK_WEIGHT,
+            conditions: vec![],
+        };
+        println!(
+            "probe: installing CONTROL '{}' action={:?} weight={} layer={:?} sublayer={:?} numConditions=0",
+            control.name, control.action, control.weight, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_SUBLAYER_UNIVERSAL,
+        );
+        let control_id = probe_add_filter(engine, control.name, control.description, control.action, control.weight, ptr::null_mut(), 0);
+        installed.push((control.name, control_id));
         for seconds in [0u64, 1, 2, 3, 5, 10] {
             let target = install_start + Duration::from_secs(seconds);
             let now = Instant::now();
@@ -1542,5 +1565,44 @@ mod tests {
         }
         println!("probe: closing engine; the dynamic session removes all {} filters", installed.len());
         close_engine(engine);
+    }
+
+    /// Probe-local add that logs the raw FwpmFilterAdd0 return code and the
+    /// resulting id (Thomas: the rc of every add, not just the id). Panics
+    /// on failure, so a nonzero rc is never silently dropped.
+    fn probe_add_filter(
+        engine: HANDLE,
+        name: &str,
+        description: &str,
+        action: FWP_ACTION_TYPE,
+        weight: u64,
+        conditions: *mut FWPM_FILTER_CONDITION0,
+        num_conditions: u32,
+    ) -> u64 {
+        let name_w = wide(name);
+        let desc_w = wide(description);
+        let key = unsafe { CoCreateGuid() }.expect("CoCreateGuid failed");
+        let mut filter = FWPM_FILTER0 {
+            filterKey: key,
+            displayData: FWPM_DISPLAY_DATA0 {
+                name: windows::core::PWSTR(name_w.as_ptr() as *mut u16),
+                description: windows::core::PWSTR(desc_w.as_ptr() as *mut u16),
+            },
+            layerKey: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            subLayerKey: FWPM_SUBLAYER_UNIVERSAL,
+            weight: uint64_weight(weight),
+            numFilterConditions: num_conditions,
+            filterCondition: conditions,
+            action: FWPM_ACTION0 {
+                r#type: action,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut id = 0u64;
+        let err = unsafe { FwpmFilterAdd0(engine, &mut filter, None, Some(&mut id)) };
+        println!("probe: FwpmFilterAdd0 '{name}' rc={err} ({err:#010x}) id={id}");
+        assert_eq!(err, 0, "probe: FwpmFilterAdd0 '{}' failed rc={:#010x}", name, err);
+        id
     }
 }
