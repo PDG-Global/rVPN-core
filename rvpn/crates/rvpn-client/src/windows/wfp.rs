@@ -201,6 +201,10 @@ fn install_filters(engine: HANDLE) -> Result<()> {
         // services reachable over fe80::/10 keep working while the rest of
         // inbound v6 is blocked below. The box keeps the condition value
         // alive until FwpmFilterAdd0 has copied it (synchronous call).
+        // Note (Thomas): duplicate-address checks from other devices source
+        // from :: (the unspecified address), not fe80::/10, so they hit the
+        // block below. Harmless — our own DAD is outbound — but a capture
+        // shows them blocked; don't read them as a leak.
         if layer == FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6 {
             let mut link_local = Box::new(FWP_V6_ADDR_AND_MASK {
                 addr: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -989,6 +993,11 @@ pub const WIN32_INBOUND_TUNNEL_OPS: FilterEngineOps = FilterEngineOps {
 /// server-assigned address and its prefix) are blocked at a weight above
 /// the LAN permits. Installed per attempt and dropped with it, mirroring
 /// [`permit_tunnel_ipv4`].
+///
+/// Prefix caveat (Thomas): the VirtualIp handshake carries no prefix, so the
+/// caller passes the client's assumed /24, which equals the pool by server
+/// config (default dhcp_range 10.200.0.0/24). If a server ever hands out a
+/// wider pool, only the assigned /24 is blocked here.
 pub fn block_tunnel_range_inbound(tunnel_ip: Ipv4Addr, prefix: u8) -> Result<FilterGuard> {
     block_tunnel_range_inbound_with_ops(tunnel_ip, prefix, WIN32_INBOUND_TUNNEL_OPS)
 }
