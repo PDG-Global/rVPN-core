@@ -137,6 +137,14 @@ if ($ipify) { (Find-NetRoute -RemoteIPAddress $ipify | Format-Table InterfaceAli
 "NRPT rules (must be exactly our '.' catch-all: count 1): @(Get-DnsClientNrptPolicy).Count = $(@(Get-DnsClientNrptPolicy).Count)" | Out-File $probeOut -Append
 $wifiIp = (Get-NetIPAddress -InterfaceAlias 'Wi-Fi' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty IPAddress)
 "Wi-Fi IPv4 (leak marker): $wifiIp" | Out-File $probeOut -Append
+# An empty marker would make [regex]::Escape('') match every line and report
+# a "leak" for the wrong reason; stop loudly instead (same rule as the
+# reconnect-window classifier below).
+if (-not $wifiIp) {
+    "FATAL: Wi-Fi adapter has no IPv4 address -- the leak-marker pattern would be empty and match every capture line. Aborting before the leak passes." | Out-File $probeOut -Append
+    Stop-Process -Id $p.Id -Force
+    exit 1
+}
 function Leak-Pass($label) {
     $etl = Join-Path $work "dns-leak-$label.etl"
     $txt = Join-Path $work "dns-leak-$label.txt"
@@ -158,23 +166,50 @@ function Leak-Pass($label) {
     $wifiMeta = @($wifiLines | Where-Object { $_ -like '*Property:*' }).Count
     $wifiLeaks = @($wifiLines | Where-Object { $_ -notlike '*Drop:*' -and $_ -notlike '*Property:*' })
     $tunnel53 = @(Select-String -Path $txt -Pattern "10\.200\.0\." -ErrorAction SilentlyContinue).Count
-    "$label - non-Drop Wi-Fi-IP lines ($wifiIp): $($wifiLeaks.Count) (MUST be 0) | Drop lines: $wifiDrops (protection held) | metadata lines: $wifiMeta (excluded) | tunnel-IP lines (10.200.0.x): $tunnel53 (informational)" | Out-File $probeOut -Append
-    if ($wifiLeaks.Count -gt 0) { "LEAK DETECTED - non-Drop packet lines:" | Out-File $probeOut -Append; $wifiLeaks | Out-File $probeOut -Append }
+    "$label - non-Drop Wi-Fi IPv4 lines ($wifiIp): $($wifiLeaks.Count) (MUST be 0) | Drop lines: $wifiDrops (protection held) | metadata lines: $wifiMeta (excluded) | tunnel-IP lines (10.200.0.x): $tunnel53 (informational) [IPv4 only; IPv6 covered by the WFP IPv6 block probe]" | Out-File $probeOut -Append
+    if ($wifiLeaks.Count -gt 0) { "LEAK DETECTED - non-Drop IPv4 packet lines:" | Out-File $probeOut -Append; $wifiLeaks | Out-File $probeOut -Append }
 }
 pktmon filter add leakdns -p 53 | Out-String | Out-File $probeOut -Append
 pktmon filter add leakllmnr -p 5355 | Out-String | Out-File $probeOut -Append
 Leak-Pass "pass1-current-dns"
 # Pass 2 (Thomas): temporarily point the Wi-Fi DNS at an ON-LINK address, the
 # common home setup where the router itself is the DNS server - that is where
-# a leak would actually show up. Restore the original DNS right after.
+# a leak would actually show up. The on-link address is the Wi-Fi adapter's
+# own default gateway, so this works on any network (no hard-coded IP).
+# Restore runs in finally: an error inside Leak-Pass must not leave the DNS
+# changed. The restore method matches the pre-pass source: DHCP-managed DNS
+# (the interface's registry NameServer value is empty) gets
+# -ResetServerAddresses so the run does not convert DHCP to a static pin;
+# a static pin gets its original list back.
+$wifiGuid = (Get-NetAdapter -Name 'Wi-Fi' | Select-Object -First 1).InterfaceGuid
+$regNameServer = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$wifiGuid" -Name NameServer -ErrorAction SilentlyContinue).NameServer
+$dnsWasDhcp = [string]::IsNullOrWhiteSpace($regNameServer)
 $origDns = (Get-DnsClientServerAddress -InterfaceAlias 'Wi-Fi' | Where-Object { $_.AddressFamily -eq 2 }).ServerAddresses
-"original Wi-Fi DNS (restored after pass 2): $($origDns -join ', ')" | Out-File $probeOut -Append
-Set-DnsClientServerAddress -InterfaceAlias 'Wi-Fi' -ServerAddresses '192.168.10.1'
-"route pick for 192.168.10.1 while connected (on-link beats the /1 covering routes - this is the leak path under test):" | Out-File $probeOut -Append
-(Find-NetRoute -RemoteIPAddress 192.168.10.1 | Format-Table InterfaceAlias, InterfaceIndex, DestinationPrefix, NextHop, RouteMetric | Out-String) 2>&1 | Out-File $probeOut -Append
-Leak-Pass "pass2-onlink-dns"
-if ($origDns) { Set-DnsClientServerAddress -InterfaceAlias 'Wi-Fi' -ServerAddresses $origDns } else { Set-DnsClientServerAddress -InterfaceAlias 'Wi-Fi' -ResetServerAddresses }
-"Wi-Fi DNS restored to: $((Get-DnsClientServerAddress -InterfaceAlias 'Wi-Fi' | Where-Object { $_.AddressFamily -eq 2 }).ServerAddresses -join ', ')" | Out-File $probeOut -Append
+"Wi-Fi DNS source before pass 2: $(if ($dnsWasDhcp) { 'DHCP (registry NameServer empty)' } else { "STATIC pin (registry NameServer = $regNameServer)" }) | configured servers: $($origDns -join ', ')" | Out-File $probeOut -Append
+$onlinkDns = (Get-NetRoute -InterfaceAlias 'Wi-Fi' -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty NextHop)
+"on-link DNS for pass 2 (Wi-Fi default gateway): $onlinkDns" | Out-File $probeOut -Append
+if (-not $onlinkDns) {
+    "PASS 2 SKIPPED: no default gateway on Wi-Fi -- cannot derive the on-link DNS address; refusing to guess one." | Out-File $probeOut -Append
+} else {
+    try {
+        Set-DnsClientServerAddress -InterfaceAlias 'Wi-Fi' -ServerAddresses $onlinkDns
+        "route pick for $onlinkDns while connected (on-link beats the /1 covering routes - this is the leak path under test):" | Out-File $probeOut -Append
+        (Find-NetRoute -RemoteIPAddress $onlinkDns | Format-Table InterfaceAlias, InterfaceIndex, DestinationPrefix, NextHop, RouteMetric | Out-String) 2>&1 | Out-File $probeOut -Append
+        Leak-Pass "pass2-onlink-dns"
+    } finally {
+        if ($dnsWasDhcp) {
+            Set-DnsClientServerAddress -InterfaceAlias 'Wi-Fi' -ResetServerAddresses
+            "Wi-Fi DNS restored to DHCP (was DHCP-managed before pass 2)" | Out-File $probeOut -Append
+        } elseif ($origDns) {
+            Set-DnsClientServerAddress -InterfaceAlias 'Wi-Fi' -ServerAddresses $origDns
+            "Wi-Fi DNS restored to static: $($origDns -join ', ')" | Out-File $probeOut -Append
+        } else {
+            Set-DnsClientServerAddress -InterfaceAlias 'Wi-Fi' -ResetServerAddresses
+            "Wi-Fi DNS restored via -ResetServerAddresses (static pin, empty list)" | Out-File $probeOut -Append
+        }
+        "Wi-Fi DNS now: $((Get-DnsClientServerAddress -InterfaceAlias 'Wi-Fi' | Where-Object { $_.AddressFamily -eq 2 }).ServerAddresses -join ', ')" | Out-File $probeOut -Append
+    }
+}
 
 # Step-wise continuation of the WFP watch above: if the DNS/LAN blocks
 # survived the 90 s post-connect window, these pin the step that kills them.
