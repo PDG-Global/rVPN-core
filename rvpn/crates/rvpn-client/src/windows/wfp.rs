@@ -35,16 +35,18 @@ use std::net::Ipv4Addr;
 use std::ptr;
 
 use anyhow::{Context, Result, bail};
-use tracing::{debug, info};
+use tracing::info;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_CONDITION_VALUE0,
     FWP_MATCH_FLAGS_ALL_SET, FWP_MATCH_EQUAL, FWP_UINT8, FWP_UINT16, FWP_UINT32, FWP_UINT64,
-    FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_VALUE0, FWPM_ACTION0, FWPM_CONDITION_FLAGS,
+    FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0,
+    FWPM_ACTION0, FWPM_CONDITION_FLAGS,
     FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
     FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER0,
     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0,
+    FWPM_SESSION_FLAG_DYNAMIC,
     FWPM_SUBLAYER_UNIVERSAL, FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0,
     FwpmFilterGetById0, FwpmFreeMemory0,
 };
@@ -185,6 +187,39 @@ fn install_filters(engine: HANDLE) -> Result<()> {
             1,
         )?;
 
+        // Inbound link-local permit (Thomas's inbound LAN-only rule): LAN
+        // services reachable over fe80::/10 keep working while the rest of
+        // inbound v6 is blocked below. The box keeps the condition value
+        // alive until FwpmFilterAdd0 has copied it (synchronous call).
+        if layer == FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6 {
+            let mut link_local = Box::new(FWP_V6_ADDR_AND_MASK {
+                addr: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                prefixLength: 10,
+            });
+            let mut link_conditions = [FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: {
+                    let mut v = FWP_CONDITION_VALUE0 {
+                        r#type: FWP_V6_ADDR_MASK,
+                        ..Default::default()
+                    };
+                    v.Anonymous.v6AddrMask = &mut *link_local;
+                    v
+                },
+            }];
+            add_filter(
+                engine,
+                layer,
+                "rVPN IPv6 link-local inbound permit",
+                "Allow inbound IPv6 from link-local sources while IPv6 is blocked (LAN services)",
+                FWP_ACTION_PERMIT,
+                PERMIT_WEIGHT,
+                link_conditions.as_mut_ptr(),
+                1,
+            )?;
+        }
+
         add_filter(
             engine,
             layer,
@@ -281,6 +316,9 @@ enum Condition {
     /// FWPM_CONDITION_IP_REMOTE_ADDRESS == the IPv4 address (host + /32
     /// mask; FWP_V4_ADDR_MASK).
     RemoteAddrV4(Ipv4Addr),
+    /// FWPM_CONDITION_IP_REMOTE_ADDRESS within the IPv4 net (addr + prefix
+    /// mask; FWP_V4_ADDR_MASK). Used by the inbound LAN-only permits.
+    RemoteV4Net(Ipv4Addr, u8),
 }
 
 /// One filter of a block plan, inspectable by tests.
@@ -288,6 +326,9 @@ enum Condition {
 struct FilterSpec {
     name: &'static str,
     description: &'static str,
+    /// ALE layer the filter is installed on (CONNECT_V4 for the outbound
+    /// plans, RECV_ACCEPT_V4 for the inbound LAN-only plan).
+    layer: GUID,
     action: FWP_ACTION_TYPE,
     weight: u64,
     conditions: Vec<Condition>,
@@ -405,36 +446,40 @@ fn install_plan(plan: Vec<FilterSpec>, ops: FilterEngineOps) -> Result<FilterGua
 }
 
 /// Session-lifetime leak-protection blocks: the IPv6 fail-fast block, the
-/// off-tunnel DNS / LAN name-resolution blocks and the IPv4 kill switch,
-/// held across every reconnect attempt of a connection session. Installed
-/// on the first attempt that reaches network setup and removed only when
-/// the session is torn down (explicit Disconnect); dropping them between
-/// attempts would open a leak window where traffic escapes over the
-/// physical adapter unprotected. The per-adapter permits are separate
-/// ([`permit_tunnel_dns`], [`permit_tunnel_ipv4`]): each retry creates a
-/// fresh adapter with a new LUID, so they are reinstalled per attempt and
-/// dropped with the attempt — traffic fails closed while no tunnel exists.
+/// off-tunnel DNS / LAN name-resolution blocks, the IPv4 kill switch and
+/// the inbound LAN-only accepts, held across every reconnect attempt of a
+/// connection session. Installed on the first attempt that reaches network
+/// setup and removed only when the session is torn down (explicit
+/// Disconnect); dropping them between attempts would open a leak window
+/// where traffic escapes over the physical adapter unprotected. The
+/// per-adapter permits are separate ([`permit_tunnel_dns`],
+/// [`permit_tunnel_ipv4`]): each retry creates a fresh adapter with a new
+/// LUID, so they are reinstalled per attempt and dropped with the attempt —
+/// traffic fails closed while no tunnel exists.
 pub struct LeakBlocks {
     _v6: Ipv6BlockGuard,
     _dns: FilterGuard,
     _v4: FilterGuard,
+    _inbound: FilterGuard,
 }
 
-/// Operations behind the three block engines, injectable for tests (same
+/// Operations behind the four block engines, injectable for tests (same
 /// seam style as [`Ipv6BlockOps`]/[`FilterEngineOps`]).
 #[derive(Clone, Copy)]
 pub struct LeakBlockOps {
     pub v6: Ipv6BlockOps,
     pub dns: FilterEngineOps,
     pub v4: FilterEngineOps,
+    pub inbound: FilterEngineOps,
 }
 
-/// Production operations: the dynamic-session IPv6, DNS and IPv4 block
-/// engines.
+/// Production operations: the dynamic-session IPv6, DNS, IPv4 block and
+/// inbound accept engines.
 pub const WIN32_LEAK_OPS: LeakBlockOps = LeakBlockOps {
     v6: WIN32_IPV6_OPS,
     dns: WIN32_DNS_OPS,
     v4: WIN32_IPV4_OPS,
+    inbound: WIN32_INBOUND_V4_OPS,
 };
 
 /// Install the session-lifetime leak-protection blocks. `server_ip` and
@@ -452,18 +497,21 @@ fn install_leak_blocks_with_ops(
     ops: LeakBlockOps,
 ) -> Result<LeakBlocks> {
     // Install order: v6 first, then the DNS/LAN blocks, then the IPv4 kill
-    // switch. On a failure the earlier guards drop, closing their engines
-    // and removing their filters, so a partial install never stays behind.
+    // switch, then the inbound LAN-only accepts. On a failure the earlier
+    // guards drop, closing their engines and removing their filters, so a
+    // partial install never stays behind.
     let v6 = block_ipv6_with_ops(ops.v6)?;
     let dns = block_off_tunnel_dns_with_ops(ops.dns)?;
     if std::env::var_os("RVPN_WFP_WATCH_IDS").is_some() {
         spawn_dns_filter_watch(&dns.filter_ids);
     }
     let v4 = block_ipv4_kill_switch_with_ops(server_ip, server_port, ops.v4)?;
+    let inbound = install_plan(inbound_v4_filter_plan(), ops.inbound)?;
     Ok(LeakBlocks {
         _v6: v6,
         _dns: dns,
         _v4: v4,
+        _inbound: inbound,
     })
 }
 
@@ -559,6 +607,7 @@ fn dns_block_filter_plan() -> Vec<FilterSpec> {
     let mut plan = vec![FilterSpec {
         name: "rVPN DNS loopback permit",
         description: "Allow loopback DNS while off-tunnel DNS is blocked (local resolvers)",
+        layer: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         action: FWP_ACTION_PERMIT,
         weight: PERMIT_WEIGHT,
         conditions: vec![Condition::Loopback],
@@ -568,6 +617,7 @@ fn dns_block_filter_plan() -> Vec<FilterSpec> {
             name: "rVPN DNS block",
             description:
                 "Block DNS off the tunnel: per-interface resolver queries bypass route policy",
+            layer: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             action: FWP_ACTION_BLOCK,
             weight: BLOCK_WEIGHT,
             conditions: vec![Condition::Protocol(proto), Condition::RemotePort(port)],
@@ -578,6 +628,7 @@ fn dns_block_filter_plan() -> Vec<FilterSpec> {
             name: "rVPN LAN name-resolution block",
             description:
                 "Block LAN name resolution everywhere except loopback: no on-tunnel resolver",
+            layer: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             action: FWP_ACTION_BLOCK,
             weight: BLOCK_WEIGHT,
             conditions: vec![Condition::Protocol(proto), Condition::RemotePort(port)],
@@ -596,6 +647,7 @@ fn dns_tunnel_permit_plan(tunnel_luid: u64) -> Vec<FilterSpec> {
         .map(|(proto, port)| FilterSpec {
             name: "rVPN DNS tunnel permit",
             description: "Allow DNS through the wintun tunnel adapter only",
+            layer: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             action: FWP_ACTION_PERMIT,
             weight: PERMIT_WEIGHT,
             conditions: vec![
@@ -744,6 +796,7 @@ fn ipv4_kill_switch_filter_plan(server_ip: Ipv4Addr, server_port: u16) -> Vec<Fi
     let mut plan = vec![FilterSpec {
         name: "rVPN IPv4 loopback permit",
         description: "Allow loopback IPv4 while the kill switch is active (local services)",
+        layer: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         action: FWP_ACTION_PERMIT,
         weight: PERMIT_WEIGHT,
         conditions: vec![Condition::Loopback],
@@ -755,6 +808,7 @@ fn ipv4_kill_switch_filter_plan(server_ip: Ipv4Addr, server_port: u16) -> Vec<Fi
             name: "rVPN DHCP permit",
             description:
                 "Allow DHCP (UDP 67/68) while IPv4 is blocked, so the machine keeps its lease",
+            layer: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             action: FWP_ACTION_PERMIT,
             weight: PERMIT_WEIGHT,
             conditions: vec![
@@ -768,6 +822,7 @@ fn ipv4_kill_switch_filter_plan(server_ip: Ipv4Addr, server_port: u16) -> Vec<Fi
     plan.push(FilterSpec {
         name: "rVPN server permit",
         description: "Allow the VPN server's IP+port only, so the tunnel can reconnect",
+        layer: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         action: FWP_ACTION_PERMIT,
         weight: PERMIT_WEIGHT,
         conditions: vec![
@@ -781,6 +836,7 @@ fn ipv4_kill_switch_filter_plan(server_ip: Ipv4Addr, server_port: u16) -> Vec<Fi
     plan.push(FilterSpec {
         name: "rVPN IPv4 kill switch",
         description: "Block all outbound IPv4 except tunnel, server, loopback and DHCP (LAN blocked by default)",
+        layer: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         action: FWP_ACTION_BLOCK,
         weight: BLOCK_WEIGHT,
         conditions: vec![],
@@ -796,10 +852,95 @@ fn ipv4_tunnel_permit_plan(tunnel_luid: u64) -> Vec<FilterSpec> {
     vec![FilterSpec {
         name: "rVPN IPv4 tunnel permit",
         description: "Allow all outbound IPv4 through the wintun tunnel adapter only",
+        layer: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         action: FWP_ACTION_PERMIT,
         weight: PERMIT_WEIGHT,
         conditions: vec![Condition::LocalInterface(tunnel_luid)],
     }]
+}
+
+// ---- IPv4 inbound: LAN-only accepts (RECV_ACCEPT_V4) -----------------------
+//
+// The kill switch closes the outbound direction, but inbound accepts are a
+// separate ALE layer: without filters there, any off-LAN host could open a
+// connection to a listening app directly over the physical adapter while
+// the tunnel is up, bypassing it (Thomas's beta item). This plan permits
+// inbound only from LAN and link-local sources (RFC1918 + 169.254/16) and
+// loopback, and blocks every other inbound accept. Jeremy's RDP session
+// into the test box is LAN-local so it keeps working; DHCP offers come from
+// the LAN router so lease renewal keeps working too. IPv6 inbound gets the
+// same treatment inside the IPv6 block (a fe80::/10 permit above the block
+// on RECV_ACCEPT_V6, see install_filters).
+fn open_inbound_v4_engine() -> Result<HANDLE> {
+    open_dynamic_session(
+        "rVPN IPv4 inbound LAN-only",
+        "Dynamic session: inbound accept filters die with the client process",
+    )
+}
+
+/// Production operations for the inbound LAN-only plan: dynamic-session
+/// engine, FwpmFilterAdd0, FwpmEngineClose0.
+pub const WIN32_INBOUND_V4_OPS: FilterEngineOps = FilterEngineOps {
+    open: open_inbound_v4_engine,
+    add: add_filter_from_spec,
+    close: close_engine,
+};
+
+/// (net, prefix) pairs whose inbound connections stay allowed while the
+/// inbound block is up: RFC1918 and link-local (Thomas's list).
+fn lan_v4_nets() -> [(Ipv4Addr, u8); 4] {
+    [
+        (Ipv4Addr::new(10, 0, 0, 0), 8),
+        (Ipv4Addr::new(172, 16, 0, 0), 12),
+        (Ipv4Addr::new(192, 168, 0, 0), 16),
+        (Ipv4Addr::new(169, 254, 0, 0), 16),
+    ]
+}
+
+/// The session-lifetime inbound plan: the loopback permit and the LAN /
+/// link-local permits at the top weight, then the catch-all block below
+/// them. Nothing here depends on the per-adapter LUID, so it is installed
+/// once and held across reconnects, like the kill switch (see
+/// [`LeakBlocks`]).
+fn inbound_v4_filter_plan() -> Vec<FilterSpec> {
+    let mut plan = vec![FilterSpec {
+        name: "rVPN IPv4 inbound loopback permit",
+        description: "Allow loopback inbound while inbound IPv4 is blocked (local IPC)",
+        layer: FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+        action: FWP_ACTION_PERMIT,
+        weight: PERMIT_WEIGHT,
+        conditions: vec![Condition::Loopback],
+    }];
+    for (net, prefix) in lan_v4_nets() {
+        plan.push(FilterSpec {
+            name: "rVPN IPv4 inbound LAN permit",
+            description: "Allow inbound IPv4 from LAN and link-local sources only",
+            layer: FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+            action: FWP_ACTION_PERMIT,
+            weight: PERMIT_WEIGHT,
+            conditions: vec![Condition::RemoteV4Net(net, prefix)],
+        });
+    }
+    // The catch-all: every inbound accept from beyond the LAN is blocked.
+    // No conditions — it matches everything not already permitted above.
+    plan.push(FilterSpec {
+        name: "rVPN IPv4 inbound block",
+        description: "Block inbound IPv4 accepts from beyond the LAN while the tunnel is up",
+        layer: FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+        action: FWP_ACTION_BLOCK,
+        weight: BLOCK_WEIGHT,
+        conditions: vec![],
+    });
+    plan
+}
+
+/// Contiguous IPv4 prefix mask in host byte order (/0 -> 0, /32 -> MAX).
+fn v4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix.min(32))
+    }
 }
 
 fn close_engine(engine: HANDLE) {
@@ -821,7 +962,7 @@ fn add_filter_from_spec(engine: HANDLE, filter: &FilterSpec) -> Result<u64> {
     let (mut conditions, _keepers) = to_fwpm_conditions(&filter.conditions);
     add_filter(
         engine,
-        FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        filter.layer,
         filter.name,
         filter.description,
         filter.action,
@@ -889,6 +1030,25 @@ fn to_fwpm_conditions(conditions: &[Condition]) -> (Vec<FWPM_FILTER_CONDITION0>,
                 let mut boxed = Box::new(FWP_V4_ADDR_AND_MASK {
                     addr: u32::from_be_bytes(ip.octets()),
                     mask: u32::MAX,
+                });
+                let mut v = FWP_CONDITION_VALUE0 {
+                    r#type: FWP_V4_ADDR_MASK,
+                    ..Default::default()
+                };
+                v.Anonymous.v4AddrMask = &mut *boxed;
+                keepers.addr_mask_boxes.push(boxed);
+                FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: v,
+                }
+            }
+            Condition::RemoteV4Net(net, prefix) => {
+                // Same host-byte-order convention as RemoteAddrV4; the mask
+                // is the contiguous prefix mask (e.g. /16 -> 0xFFFF0000).
+                let mut boxed = Box::new(FWP_V4_ADDR_AND_MASK {
+                    addr: u32::from_be_bytes(net.octets()),
+                    mask: v4_mask(*prefix),
                 });
                 let mut v = FWP_CONDITION_VALUE0 {
                     r#type: FWP_V4_ADDR_MASK,
@@ -1264,6 +1424,7 @@ mod tests {
 
     static SESSION_IPV4_CLOSED: AtomicUsize = AtomicUsize::new(0);
     static PERMIT_IPV4_CLOSED: AtomicUsize = AtomicUsize::new(0);
+    static INBOUND_CLOSED: AtomicUsize = AtomicUsize::new(0);
 
     fn stub_session_ipv4_close(_engine: HANDLE) {
         SESSION_IPV4_CLOSED.fetch_add(1, Ordering::SeqCst);
@@ -1271,6 +1432,10 @@ mod tests {
 
     fn stub_permit_ipv4_close(_engine: HANDLE) {
         PERMIT_IPV4_CLOSED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn stub_inbound_close(_engine: HANDLE) {
+        INBOUND_CLOSED.fetch_add(1, Ordering::SeqCst);
     }
 
     const TEST_SERVER_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
@@ -1291,12 +1456,14 @@ mod tests {
         PERMIT_DNS_CLOSED.store(0, Ordering::SeqCst);
         SESSION_IPV4_CLOSED.store(0, Ordering::SeqCst);
         PERMIT_IPV4_CLOSED.store(0, Ordering::SeqCst);
+        INBOUND_CLOSED.store(0, Ordering::SeqCst);
         DNS_ADDED.lock().unwrap().clear();
 
         let leak_ops = LeakBlockOps {
             v6: ipv6_test_ops(stub_ipv6_install_ok),
             dns: dns_test_ops_with_close(stub_add, stub_session_close),
             v4: dns_test_ops_with_close(stub_add, stub_session_ipv4_close),
+            inbound: dns_test_ops_with_close(stub_add, stub_inbound_close),
         };
         let dns_permit_ops = dns_test_ops_with_close(stub_add, stub_permit_close);
         let ipv4_permit_ops = dns_test_ops_with_close(stub_add, stub_permit_ipv4_close);
@@ -1338,6 +1505,7 @@ mod tests {
         assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 0);
         assert_eq!(SESSION_DNS_CLOSED.load(Ordering::SeqCst), 0);
         assert_eq!(SESSION_IPV4_CLOSED.load(Ordering::SeqCst), 0);
+        assert_eq!(INBOUND_CLOSED.load(Ordering::SeqCst), 0);
 
         // Explicit Disconnect tears the session down: each block engine is
         // closed exactly once.
@@ -1345,6 +1513,7 @@ mod tests {
         assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 1);
         assert_eq!(SESSION_DNS_CLOSED.load(Ordering::SeqCst), 1);
         assert_eq!(SESSION_IPV4_CLOSED.load(Ordering::SeqCst), 1);
+        assert_eq!(INBOUND_CLOSED.load(Ordering::SeqCst), 1);
     }
 
     // ---- IPv4 kill switch ----------------------------------------------------
@@ -1468,6 +1637,85 @@ mod tests {
         );
     }
 
+    // ---- IPv4 inbound LAN-only accepts --------------------------------------
+
+    /// The inbound LAN-only plan: every filter sits on RECV_ACCEPT_V4 (inbound
+    /// accepts are a separate ALE layer from the outbound kill switch);
+    /// exactly one catch-all BLOCK with no conditions at BLOCK_WEIGHT; the
+    /// permits are exactly the loopback permit plus one per LAN net, all at
+    /// PERMIT_WEIGHT and none adapter-scoped.
+    #[test]
+    fn inbound_plan_permits_lan_and_blocks_the_rest() {
+        let plan = inbound_v4_filter_plan();
+        for spec in &plan {
+            assert_eq!(
+                spec.layer, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                "every inbound filter must sit on the RECV_ACCEPT layer"
+            );
+        }
+        let blocks: Vec<&FilterSpec> = plan
+            .iter()
+            .filter(|f| f.action == FWP_ACTION_BLOCK)
+            .collect();
+        assert_eq!(blocks.len(), 1, "exactly one catch-all inbound block");
+        assert!(blocks[0].conditions.is_empty(), "block matches everything");
+        assert_eq!(blocks[0].weight, BLOCK_WEIGHT);
+
+        let permits: Vec<&FilterSpec> = plan
+            .iter()
+            .filter(|f| f.action == FWP_ACTION_PERMIT)
+            .collect();
+        assert_eq!(
+            permits.len(),
+            1 + lan_v4_nets().len(),
+            "exactly loopback plus one permit per LAN net"
+        );
+        for permit in &permits {
+            assert_eq!(permit.weight, PERMIT_WEIGHT);
+            // The session plan must not be adapter-scoped: it is held across
+            // reconnects and each retry creates a new LUID.
+            assert!(
+                !permit
+                    .conditions
+                    .iter()
+                    .any(|c| matches!(c, Condition::LocalInterface(_))),
+                "no inbound filter may be scoped to an adapter LUID"
+            );
+        }
+        assert_eq!(
+            permits
+                .iter()
+                .filter(|f| f.conditions == vec![Condition::Loopback])
+                .count(),
+            1,
+            "exactly one loopback permit"
+        );
+        let nets: Vec<(Ipv4Addr, u8)> = permits
+            .iter()
+            .flat_map(|f| f.conditions.iter())
+            .filter_map(|c| match c {
+                Condition::RemoteV4Net(net, prefix) => Some((*net, *prefix)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            nets,
+            lan_v4_nets().to_vec(),
+            "one permit per LAN net, in the plan's order"
+        );
+    }
+
+    /// The prefix mask is contiguous: /0 -> 0, /32 -> MAX, and the LAN
+    /// prefixes (/8, /12, /16) land where expected.
+    #[test]
+    fn v4_mask_builds_contiguous_prefix_masks() {
+        assert_eq!(v4_mask(0), 0);
+        assert_eq!(v4_mask(8), 0xFF00_0000);
+        assert_eq!(v4_mask(12), 0xFFF0_0000);
+        assert_eq!(v4_mask(16), 0xFFFF_0000);
+        assert_eq!(v4_mask(32), u32::MAX);
+    }
+
     /// Byte-order pin: FWP_V4_ADDR_AND_MASK takes the address in HOST byte
     /// order — that is its documented contract ("the IPv4 address in host
     /// order" / "mask in host order") — so the integer is the plain
@@ -1579,6 +1827,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
         use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
+            FwpmFilterCreateEnumHandle0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0,
             FwpmFilterGetById0, FwpmFreeMemory0,
         };
 
@@ -1652,6 +1901,7 @@ mod tests {
         let control = FilterSpec {
             name: "rVPN DNS block probe control",
             description: "Probe control: DNS block with conditions removed (survival discriminates conditions)",
+            layer: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             action: FWP_ACTION_BLOCK,
             weight: BLOCK_WEIGHT,
             conditions: vec![],
@@ -1695,6 +1945,52 @@ mod tests {
                     println!(
                         "probe: t+{elapsed:.2}s id={id} '{name}': NOT-FOUND err={err:#010x}"
                     );
+                }
+            }
+        }
+        // Enumeration pass (Thomas): does BFE's own enumeration
+        // (FwpmFilterEnum0, the same API family netsh uses) return the
+        // filters GetById just proved present? If BFE enumeration also
+        // misses them, the blindness is in BFE's enum path or the dynamic
+        // session scoping; if BFE sees them, netsh's renderer is the one
+        // skipping them. No template = enumerate every filter.
+        println!("probe: enumeration pass (FwpmFilterEnum0, no template)");
+        let mut enum_handle = HANDLE::default();
+        let create_rc =
+            unsafe { FwpmFilterCreateEnumHandle0(engine, None, &mut enum_handle) };
+        if create_rc != 0 {
+            println!("probe: enum create failed rc={create_rc:#010x} -- enumeration inconclusive");
+        } else {
+            let mut enumerated: Vec<u64> = Vec::new();
+            let mut enum_failed = false;
+            loop {
+                let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
+                let mut num: u32 = 0;
+                let rc = unsafe { FwpmFilterEnum0(engine, enum_handle, 256, &mut entries, &mut num) };
+                if rc != 0 {
+                    println!("probe: FwpmFilterEnum0 failed rc={rc:#010x}");
+                    enum_failed = true;
+                    break;
+                }
+                if num == 0 {
+                    break;
+                }
+                for i in 0..num {
+                    let entry = unsafe { *entries.offset(i as isize) };
+                    enumerated.push(unsafe { (*entry).filterId });
+                }
+                let mut mem: *mut core::ffi::c_void = entries.cast();
+                unsafe { FwpmFreeMemory0(&mut mem) };
+            }
+            let destroy_rc = unsafe { FwpmFilterDestroyEnumHandle0(engine, enum_handle) };
+            println!(
+                "probe: enumeration returned {} filters (destroy rc={destroy_rc:#010x})",
+                enumerated.len()
+            );
+            if !enum_failed {
+                for (name, id) in &installed {
+                    let verdict = if enumerated.contains(id) { "ENUMERATED" } else { "NOT-ENUMERATED" };
+                    println!("probe: enum id={id} '{name}': {verdict}");
                 }
             }
         }
