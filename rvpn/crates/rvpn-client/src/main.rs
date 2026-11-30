@@ -767,17 +767,22 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             }
         }
 
-        // Windows: per-attempt tunnel permits (DNS and IPv4). Both are
-        // scoped to THIS adapter's LUID, and each retry creates a fresh
-        // adapter with a new LUID, so they must be reinstalled per attempt;
-        // they are declared inside the attempt (before _route_guard, so
+        // Windows: per-attempt tunnel permits (DNS and IPv4) and the inbound
+        // tunnel-range block. The permits are scoped to THIS adapter's LUID,
+        // and each retry creates a fresh adapter with a new LUID, so they must
+        // be reinstalled per attempt; the inbound block needs the tunnel net,
+        // derived from this attempt's server-assigned address (the range sits
+        // inside RFC1918 10/8, so without it the session inbound LAN permit
+        // would let VPN peers open inbound connections to the client). All
+        // three are declared inside the attempt (before _route_guard, so
         // reverse drop order rolls the routes back first) and are dropped
-        // with the attempt — while no permit exists the session blocks
-        // above keep DNS and IPv4 off every interface (fail closed). Fail
-        // closed on install failure like every other setup step: retry
-        // instead of reporting connected with a live leak.
+        // with the attempt — while no permit exists the session blocks above
+        // keep DNS and IPv4 off every interface (fail closed), and between
+        // attempts no tunnel adapter exists so the tunnel-range block has
+        // nothing to cover. Fail closed on install failure like every other
+        // setup step: retry instead of reporting connected with a live leak.
         #[cfg(windows)]
-        let (_dns_permit_guard, _ipv4_permit_guard) = {
+        let (_dns_permit_guard, _ipv4_permit_guard, _inbound_tunnel_guard) = {
             let tunnel_luid = match crate::windows::routes::adapter_luid_value(
                 tun_device.adapter_index()?,
             ) {
@@ -819,7 +824,28 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     continue;
                 }
             };
-            (Some(dns_permit), Some(ipv4_permit))
+            // virtual_ip is known to be Some here: ip_cidr above was built
+            // from it and the attempt would have continued otherwise.
+            let inbound_tunnel = match virtual_ip {
+                Some(tunnel_ip) => match crate::windows::wfp::block_tunnel_range_inbound(
+                    tunnel_ip, 24,
+                ) {
+                    Ok(g) => {
+                        info!("Inbound accepts from the tunnel range blocked (LAN permit does not cover VPN peers)");
+                        Some(g)
+                    }
+                    Err(e) => {
+                        error!("WFP inbound tunnel-range block failed ({:#}); VPN peers could open inbound connections via the LAN permit", e);
+                        reconnect_attempts += 1;
+                        let delay = retry_delay(reconnect_attempts);
+                        warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            (Some(dns_permit), Some(ipv4_permit), inbound_tunnel)
         };
 
         // Windows: pin the server host route, cover IPv4 (two /1s) and IPv6
