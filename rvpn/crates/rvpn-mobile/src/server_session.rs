@@ -552,6 +552,7 @@ impl ServerSession {
                 rvpn_tls::TlsFingerprint::Chrome,
                 Some(sni),
                 Some(&self.resumption),
+                None,
             ),
         )
         .await

@@ -427,6 +427,7 @@ impl DohClient {
                     rvpn_tls::TlsFingerprint::Chrome,
                     Some(&config.server_host),
                     config.resumption.as_ref(),
+                    None,
                 )
                 .await
                 .context("DNS TLS handshake failed")?;

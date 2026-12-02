@@ -216,13 +216,21 @@ impl Socks5Tunnel {
         let probe = crate::dashboard::HandshakeProbe::start();
 
         debug!("WebSocket path for mux tunnel: {}", path);
-        let ws_stream = connect_websocket(host, port, path, fingerprint, sni_hostname, resumption)
-            .await
-            .map_err(|e| {
-                error!("MUX WebSocket connect failed: {}:{}", host, port);
-                e
-            })
-            .context("Failed to establish multiplexed WebSocket connection")?;
+        let ws_stream = connect_websocket(
+            host,
+            port,
+            path,
+            fingerprint,
+            sni_hostname,
+            resumption,
+            None,
+        )
+        .await
+        .map_err(|e| {
+            error!("MUX WebSocket connect failed: {}:{}", host, port);
+            e
+        })
+        .context("Failed to establish multiplexed WebSocket connection")?;
 
         let (mut ws_reader, ws_writer, ws_tasks) = split_websocket(ws_stream);
 

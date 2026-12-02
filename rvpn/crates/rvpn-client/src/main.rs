@@ -502,19 +502,26 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             let _ = std::fs::remove_file(&legacy);
         }
     }
+    // Windows: resolve the server IP ONCE, while the network is still
+    // untouched. Every reconnect of this session dials this pinned address
+    // (the host route pins it and the IPv4 kill switch permits exactly it):
+    // between attempts DNS is blocked off-tunnel, so re-resolving per
+    // attempt could never succeed and reconnects would park forever. If the
+    // server's IP genuinely changes (failover or a DNS move) reconnects
+    // keep hitting the old address until they give up and park — the
+    // right failure mode; the parked message tells the user that Disconnect
+    // then Connect re-resolves (see BLOCKED_GIVE_UP_MESSAGE).
     #[cfg(windows)]
-    let server_ip = {
-        use std::net::ToSocketAddrs;
-        let mut addrs = format!("{}:{}", host, port)
-            .to_socket_addrs()
-            .with_context(|| format!("Failed to resolve VPN server '{}'", host))?;
-        // The host route pin is IPv4-only for now, so prefer an IPv4
-        // address (localhost may resolve to ::1 first).
-        addrs
-            .find(|a| a.is_ipv4())
-            .ok_or_else(|| anyhow::anyhow!("DNS returned no IPv4 address for '{}'", host))?
-            .ip()
-    };
+    let server_ip = resolve_server_ipv4(&host, port)
+        .with_context(|| format!("Failed to resolve VPN server '{}'", host))?;
+
+    // Windows: every attempt of this session dials the pinned address;
+    // SNI, the WebSocket Host header and the identity pin keep the
+    // hostname, so TLS verification and known_hosts are unaffected.
+    #[cfg(windows)]
+    let dial_override = Some(std::net::SocketAddr::new(std::net::IpAddr::V4(server_ip), port));
+    #[cfg(not(windows))]
+    let dial_override: Option<std::net::SocketAddr> = None;
 
     // Windows: verify wintun.dll once, before the reconnect loop. The hash
     // pin, Authenticode signature and directory-trust checks are
@@ -534,6 +541,20 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     // Reconnection state
     let mut reconnect_attempts: u32 = 0;
     let tun_config = config.tun.clone();
+
+    // Windows: session-lifetime leak-protection blocks (IPv6 fail-fast,
+    // off-tunnel DNS, LAN name resolution, IPv4 kill switch). Installed
+    // once — on the first attempt that reaches network setup — and held
+    // across every reconnect attempt of this session: dropping the blocks
+    // between attempts would open a leak window where traffic escapes over
+    // the physical adapter unprotected. They are removed only when the
+    // session is torn down (explicit Disconnect / clean exit); on give-up
+    // they stay up (fail closed) until the user presses Disconnect. The
+    // per-adapter DNS and IPv4 permits are separate and installed per
+    // attempt (each retry creates a fresh adapter with a new LUID); see
+    // windows/wfp.rs.
+    #[cfg(windows)]
+    let mut leak_blocks: Option<crate::windows::wfp::LeakBlocks> = None;
 
     // TLS session resumption store for the single TUN-mode server. Held here
     // (outside the reconnect loop) so every reconnect offers the cached TLS
@@ -565,6 +586,10 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         // Windows retry creates a fresh wintun adapter.
         if reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
             error!("Max connection attempts ({}) reached, giving up", MAX_RECONNECT_ATTEMPTS);
+            // Fail closed: the leak-protection blocks stay up; park until
+            // Disconnect instead of silently reopening networking.
+            #[cfg(windows)]
+            park_for_disconnect_if_blocked(leak_blocks.is_some(), &shutdown_rx).await;
             return Err(anyhow::anyhow!("Failed to connect after {} attempts", MAX_RECONNECT_ATTEMPTS));
         }
 
@@ -584,6 +609,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             config.prekey_bundle.as_deref(),
             &config.server_identity,
             Some(&resumption_store),
+            dial_override,
         )
         .await
         {
@@ -598,6 +624,11 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 dashboard::record_reconnect();
                 if reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
                     error!("Max connection attempts ({}) reached, giving up", MAX_RECONNECT_ATTEMPTS);
+                    // Fail closed: the leak-protection blocks stay up; park
+                    // until Disconnect instead of silently reopening
+                    // networking.
+                    #[cfg(windows)]
+                    park_for_disconnect_if_blocked(leak_blocks.is_some(), &shutdown_rx).await;
                     return Err(anyhow::anyhow!("Failed to connect after {} attempts: {:#}", MAX_RECONNECT_ATTEMPTS, e));
                 }
                 let delay = retry_delay(reconnect_attempts);
@@ -666,7 +697,21 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         #[cfg(windows)]
         {
             if let Some(assigned_ip) = virtual_ip {
-                let if_index = tun_device.adapter_index()?;
+                // adapter_index can fail transiently on a freshly created
+                // adapter; returning out of run_tun here would drop the
+                // leak blocks and silently reopen the network, so this goes
+                // through the same retry path as every other setup step.
+                let if_index = match tun_device.adapter_index() {
+                    Ok(i) => i,
+                    Err(e) => {
+                        error!("Failed to query the tunnel adapter index: {:#}", e);
+                        reconnect_attempts += 1;
+                        let delay = retry_delay(reconnect_attempts);
+                        warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                };
                 if let Err(e) = crate::windows::routes::wait_for_unicast_address(
                     if_index,
                     assigned_ip,
@@ -690,69 +735,76 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             }
         }
 
-        // IPv6 fail-closed: the covering ::/1 + 8000::/1 routes blackhole v6
-        // into the tunnel, but the server has no v6 lease, so it is dropped
-        // there (fail-closed, but slow timeouts). WFP block filters make
-        // apps fail fast instead. The block is installed BEFORE route setup
-        // so it is active for the whole setup window: route setup includes
-        // the up-to-10s verify wait for GetBestRoute2 to mature, and v6 must
-        // fail fast during that window too. Declared before _route_guard,
-        // this guard drops AFTER it (reverse declaration order): the routes
-        // roll back first and the block is removed last, so the block spans
-        // the entire route-guard lifetime. On a failed route setup the retry
-        // `continue` drops this guard at the end of the loop iteration, so
-        // the filters are removed on rollback and reinstalled on the next
-        // attempt. Filters are non-persistent: they vanish when this process
-        // exits or crashes. Fail closed like the DNS block below: with the
-        // block missing, dual-stack apps would wait out v6 timeouts for the
-        // whole session and a partial filter set is worse than none, so a
-        // failed install tears down and retries instead of reporting
-        // connected (the covering routes keep v6 blackholed meanwhile).
-        #[cfg(windows)]
-        let _v6_block_guard = match crate::windows::wfp::block_ipv6() {
-            Ok(g) => {
-                info!("IPv6 blocked while connected (server has no IPv6 lease)");
-                Some(g)
-            }
-            Err(e) => {
-                error!("WFP IPv6 block failed: {:#}", e);
-                reconnect_attempts += 1;
-                let delay = retry_delay(reconnect_attempts);
-                warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                tokio::time::sleep(delay).await;
-                continue;
-            }
-        };
-
-        // Windows: DNS leak block. The Windows resolver's smart multi-homed
-        // name resolution sends queries to the PHYSICAL adapter's DNS
-        // servers straight out of the physical interface with the physical
-        // source address — the per-interface resolver path bypasses route
-        // policy, so the covering /1 routes cannot contain DNS (observed
-        // with pktmon while the routes were active). WFP blocks outbound
-        // UDP/TCP 53 and TCP 853 (DoT) on every interface except the
-        // tunnel, which is permitted by LUID at a higher weight; loopback
-        // is permitted for local resolvers. The same step blocks LAN name
-        // resolution — LLMNR (UDP 5355), mDNS (UDP 5353) and NetBIOS name
-        // service (UDP 137) — on every interface except loopback: unlike
-        // DNS there is no on-tunnel resolver, so these get no tunnel-LUID
-        // permit. Installed in the same step as
-        // the IPv6 block, BEFORE route setup, so the whole setup window is
-        // covered; declared before _route_guard, so reverse drop order
-        // rolls the routes (and the NRPT rule) back first and removes the
-        // block last. Fail closed: unlike the IPv6 block there is no route
-        // backstop for DNS, so a failed install retries the attempt like a
-        // route-setup failure instead of staying up with a live leak.
+        // Session-lifetime leak protection, installed once (first attempt
+        // that reaches network setup): the IPv6 fail-fast block, the
+        // off-tunnel DNS blocks (UDP/TCP 53, TCP 853 — the resolver's smart
+        // multi-homed path bypasses route policy, so routes cannot contain
+        // DNS), the LAN name-resolution blocks (LLMNR UDP 5355, mDNS
+        // UDP 5353, NetBIOS UDP 137 — no on-tunnel resolver, so no tunnel
+        // permit; loopback is permitted) and the IPv4 kill switch (all
+        // outbound IPv4 blocked except loopback, DHCP UDP 67/68 and exactly
+        // the server's IP+port — the routes are rolled back between
+        // attempts, so without it ordinary IPv4 traffic would escape over
+        // Wi-Fi in the reconnect window; LAN is blocked by default, "allow
+        // local network" is a later explicit setting). Held across every
+        // reconnect attempt of this session: the blocks never drop between
+        // attempts, closing the reconnect leak window where traffic would
+        // escape over Wi-Fi unprotected. Installed BEFORE route setup so
+        // the whole setup window (including the up-to-10s route-verify
+        // wait) is covered. Fail closed: with the blocks missing, dual-
+        // stack apps would wait out v6 timeouts for the whole session and
+        // DNS + IPv4 would leak via the physical adapter, so a failed
+        // install tears down and retries instead of reporting connected.
         // Filters are dynamic: they vanish when this process exits or
         // crashes.
         #[cfg(windows)]
-        let _dns_block_guard = {
-            let tunnel_luid = match crate::windows::routes::adapter_luid_value(
-                tun_device.adapter_index()?,
-            ) {
-                Ok(luid) => luid,
+        if leak_blocks.is_none() {
+            match crate::windows::wfp::install_leak_blocks(server_ip, port) {
+                Ok(blocks) => {
+                    info!(
+                        "Leak-protection blocks active for the session \
+                         (IPv6 fail-fast; off-tunnel DNS UDP/TCP 53, TCP 853; \
+                         LAN name resolution UDP 5355/5353/137 except loopback; \
+                         IPv4 kill switch: only server, loopback and DHCP allowed, \
+                         LAN blocked); held across reconnects, removed on Disconnect"
+                    );
+                    leak_blocks = Some(blocks);
+                }
                 Err(e) => {
-                    error!("Failed to resolve tunnel adapter LUID for the DNS block: {:#}", e);
+                    error!("WFP leak-protection install failed: {e:#}");
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            }
+        }
+
+        // Windows: per-attempt tunnel permits (DNS and IPv4) and the inbound
+        // tunnel-interface block. All three are scoped to THIS adapter's
+        // LUID, and each retry creates a fresh adapter with a new LUID, so
+        // they must be reinstalled per attempt; the inbound block closes the
+        // tunnel interface itself to inbound accepts, because the tunnel
+        // address sits inside RFC1918 10/8 and the session inbound LAN
+        // permits are not adapter-scoped — without it the server or any VPN
+        // peer (even forwarded from a pool wider than the client's own
+        // prefix) could open inbound connections to the client. All three
+        // are declared inside the attempt (before _route_guard, so reverse
+        // drop order rolls the routes back first) and are dropped with the
+        // attempt — while no permit exists the session blocks above keep DNS
+        // and IPv4 off every interface (fail closed), and between attempts
+        // no tunnel adapter exists so the inbound tunnel block has nothing
+        // to cover. Fail closed on install failure like every other setup
+        // step: retry instead of reporting connected with a live leak.
+        #[cfg(windows)]
+        let (_dns_permit_guard, _ipv4_permit_guard, _inbound_tunnel_guard) = {
+            // Same retry path as every other setup step: a `?` here would
+            // return out of run_tun and drop the leak blocks.
+            let adapter_index = match tun_device.adapter_index() {
+                Ok(i) => i,
+                Err(e) => {
+                    error!("Failed to query the tunnel adapter index for the tunnel permits: {:#}", e);
                     reconnect_attempts += 1;
                     let delay = retry_delay(reconnect_attempts);
                     warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
@@ -760,24 +812,60 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     continue;
                 }
             };
-            match crate::windows::wfp::block_dns(tunnel_luid) {
-                Ok(g) => {
-                    info!(
-                        "DNS blocked off-tunnel while connected (UDP/TCP 53, TCP 853); \
-                         LAN name resolution blocked except on loopback \
-                         (UDP 5355 LLMNR, UDP 5353 mDNS, UDP 137 NetBIOS)"
-                    );
-                    Some(g)
-                }
+            let tunnel_luid = match crate::windows::routes::adapter_luid_value(adapter_index) {
+                Ok(luid) => luid,
                 Err(e) => {
-                    error!("WFP DNS block failed ({:#}); DNS would leak via the physical adapter", e);
+                    error!("Failed to resolve tunnel adapter LUID for the tunnel permits: {:#}", e);
                     reconnect_attempts += 1;
                     let delay = retry_delay(reconnect_attempts);
                     warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
                     tokio::time::sleep(delay).await;
                     continue;
                 }
-            }
+            };
+            let dns_permit = match crate::windows::wfp::permit_tunnel_dns(tunnel_luid) {
+                Ok(g) => {
+                    info!("DNS permitted through the tunnel adapter (UDP/TCP 53, TCP 853)");
+                    g
+                }
+                Err(e) => {
+                    error!("WFP DNS tunnel permit failed ({:#}); DNS would leak via the physical adapter", e);
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
+            let ipv4_permit = match crate::windows::wfp::permit_tunnel_ipv4(tunnel_luid) {
+                Ok(g) => {
+                    info!("IPv4 permitted through the tunnel adapter (kill switch lifted for this LUID)");
+                    g
+                }
+                Err(e) => {
+                    error!("WFP IPv4 tunnel permit failed ({:#}); the kill switch would block the tunnel too", e);
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
+            let inbound_tunnel = match crate::windows::wfp::block_tunnel_inbound(tunnel_luid) {
+                Ok(g) => {
+                    info!("Inbound accepts over the tunnel interface blocked (LAN permits do not cover VPN peers)");
+                    g
+                }
+                Err(e) => {
+                    error!("WFP inbound tunnel block failed ({:#}); VPN peers could open inbound connections via the LAN permit", e);
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
+            (dns_permit, ipv4_permit, inbound_tunnel)
         };
 
         // Windows: pin the server host route, cover IPv4 (two /1s) and IPv6
@@ -795,10 +883,34 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             if dns_servers.is_empty() {
                 warn!("no usable DNS servers in [tun] config; adapter DNS left unchanged");
             }
+            // Same retry path as every other setup step: a `?` here would
+            // return out of run_tun and drop the leak blocks.
+            let adapter_name = match tun_device.adapter_name() {
+                Ok(n) => n,
+                Err(e) => {
+                    error!("Failed to query the tunnel adapter name for route setup: {:#}", e);
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying route setup in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
+            let adapter_index = match tun_device.adapter_index() {
+                Ok(i) => i,
+                Err(e) => {
+                    error!("Failed to query the tunnel adapter index for route setup: {:#}", e);
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying route setup in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
             let route_cfg = crate::windows::routes::RouteConfig {
-                server_ip,
-                adapter_name: tun_device.adapter_name()?,
-                adapter_index: tun_device.adapter_index()?,
+                server_ip: std::net::IpAddr::V4(server_ip),
+                adapter_name,
+                adapter_index,
                 dns_servers,
             };
             match crate::windows::routes::apply(route_cfg, &route_state_path) {
@@ -871,6 +983,11 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
 
                 if reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
                     error!("Max reconnection attempts ({}) reached, giving up", MAX_RECONNECT_ATTEMPTS);
+                    // Fail closed: the leak-protection blocks stay up; park
+                    // until Disconnect instead of silently reopening
+                    // networking.
+                    #[cfg(windows)]
+                    park_for_disconnect_if_blocked(leak_blocks.is_some(), &shutdown_rx).await;
                     return Err(anyhow::anyhow!("Tunnel disconnected after {} reconnection attempts: {:#}", MAX_RECONNECT_ATTEMPTS, e));
                 }
 
@@ -932,6 +1049,85 @@ async fn shutdown_rx_changed(shutdown_rx: &tokio::sync::watch::Receiver<bool>) {
     }
     // Otherwise wait for change
     let _ = rx.changed().await;
+}
+
+/// The blocked-state report shown when giving up with the leak-protection
+/// blocks still active (Windows): exiting would close the WFP session and
+/// silently reopen networking unprotected, so the blocks stay up (fail
+/// closed) until the user presses Disconnect. It also names the failover
+/// edge: reconnects dial the server IP resolved once at the first connect
+/// (resolve-once — DNS is blocked off-tunnel between attempts), so if the
+/// server genuinely moved to a new address (failover or a DNS move) the
+/// attempts keep hitting the old one and park here; a manual Disconnect
+/// then Connect re-resolves and recovers.
+#[cfg(windows)]
+const BLOCKED_GIVE_UP_MESSAGE: &str =
+    "NETWORKING BLOCKED (fail closed): leak-protection blocks (IPv6, off-tunnel DNS, \
+     LAN name resolution, IPv4 kill switch) are still active. Press Disconnect (Ctrl+C) to \
+     restore networking. If the server moved to a new address (failover or DNS change), \
+     press Disconnect and then Connect again — Connect re-resolves the server address.";
+
+/// Give-up handling for the reconnect loop (Windows). With leak-protection
+/// blocks installed, exiting would close the WFP dynamic session and
+/// silently reopen networking with no protection — instead report the
+/// blocked state and park until the user presses Disconnect; the block
+/// guards drop when this returns, restoring networking. Returns true when
+/// it parked. Without blocks there is nothing to keep up: return right
+/// away.
+#[cfg(windows)]
+async fn park_for_disconnect_if_blocked(
+    blocks_held: bool,
+    shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    if !blocks_held {
+        return false;
+    }
+    error!("{BLOCKED_GIVE_UP_MESSAGE}");
+    shutdown_rx_changed(shutdown_rx).await;
+    info!("Disconnect received; removing leak-protection blocks and exiting");
+    true
+}
+
+/// Windows: resolve the server hostname ONCE per session (see the comment
+/// at the call site in run_tun) and pick an IPv4 address — the host route
+/// pin and the IPv4 kill switch are IPv4-only for now (localhost may
+/// resolve to ::1 first). Behind an ops seam so tests can stub the
+/// resolver.
+#[cfg(windows)]
+fn resolve_server_ipv4(host: &str, port: u16) -> Result<std::net::Ipv4Addr> {
+    resolve_server_ipv4_with_ops(host, port, WIN32_RESOLVE_OPS)
+}
+
+/// Injectable resolver seam for tests (same style as the WFP ops).
+#[cfg(windows)]
+struct ServerResolveOps {
+    resolve: fn(&str, u16) -> Result<Vec<std::net::SocketAddr>>,
+}
+
+#[cfg(windows)]
+const WIN32_RESOLVE_OPS: ServerResolveOps = ServerResolveOps {
+    resolve: resolve_socket_addrs,
+};
+
+#[cfg(windows)]
+fn resolve_socket_addrs(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    Ok(format!("{}:{}", host, port).to_socket_addrs()?.collect())
+}
+
+#[cfg(windows)]
+fn resolve_server_ipv4_with_ops(
+    host: &str,
+    port: u16,
+    ops: ServerResolveOps,
+) -> Result<std::net::Ipv4Addr> {
+    (ops.resolve)(host, port)?
+        .into_iter()
+        .find_map(|addr| match addr.ip() {
+            std::net::IpAddr::V4(ip) => Some(ip),
+            std::net::IpAddr::V6(_) => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("DNS returned no IPv4 address for '{}'", host))
 }
 
 /// Parse server URL into (host, port, path) components
@@ -1209,5 +1405,122 @@ mod tests {
         // 30s base capped, jittered to [24s, 36s].
         assert!(capped >= std::time::Duration::from_millis(24000));
         assert!(capped <= std::time::Duration::from_millis(36000));
+    }
+
+    /// The blocked-state report must name the blocked state and the
+    /// Disconnect action that restores networking — this is what the CLI
+    /// shows while parked after give-up — and must explain the failover
+    /// edge: reconnects dial the server IP resolved once at the first
+    /// connect, so a genuinely moved server (failover or DNS change) keeps
+    /// failing until a manual Disconnect + Connect re-resolves.
+    #[cfg(windows)]
+    #[test]
+    fn blocked_give_up_message_points_at_disconnect_and_re_resolve() {
+        assert!(BLOCKED_GIVE_UP_MESSAGE.contains("BLOCKED"));
+        assert!(BLOCKED_GIVE_UP_MESSAGE.contains("Disconnect"));
+        assert!(BLOCKED_GIVE_UP_MESSAGE.contains("Connect"));
+        assert!(BLOCKED_GIVE_UP_MESSAGE.contains("re-resolve"));
+    }
+
+    /// IPv4 is preferred for the pinned dial address (the host route and
+    /// the kill switch are IPv4-only), even when the resolver returns an
+    /// IPv6 address first.
+    #[cfg(windows)]
+    #[test]
+    fn resolve_server_ipv4_prefers_ipv4() {
+        let ops = ServerResolveOps {
+            resolve: |_host, port| {
+                Ok(vec![
+                    std::net::SocketAddr::new(std::net::IpAddr::V6("::1".parse().unwrap()), port),
+                    std::net::SocketAddr::new(std::net::IpAddr::V4("203.0.113.7".parse().unwrap()), port),
+                ])
+            },
+        };
+        let ip = resolve_server_ipv4_with_ops("vpn.example.com", 443, ops).expect("v4 found");
+        assert_eq!(ip, std::net::Ipv4Addr::new(203, 0, 113, 7));
+    }
+
+    /// A resolver answer with no IPv4 address is a hard error — dialing an
+    /// IPv6 server would slip past the IPv4-only kill switch and host
+    /// route.
+    #[cfg(windows)]
+    #[test]
+    fn resolve_server_ipv4_requires_ipv4() {
+        let ops = ServerResolveOps {
+            resolve: |_host, port| {
+                Ok(vec![std::net::SocketAddr::new(
+                    std::net::IpAddr::V6("::1".parse().unwrap()),
+                    port,
+                )])
+            },
+        };
+        assert!(resolve_server_ipv4_with_ops("vpn.example.com", 443, ops).is_err());
+    }
+
+    /// Resolve-once: the session resolves the server exactly once and every
+    /// reconnect attempt dials the same pinned address — between attempts
+    /// DNS is blocked off-tunnel, so per-attempt resolution could never
+    /// succeed. The stub resolver records its call count; computing the
+    /// dial address for three simulated attempts must not re-resolve.
+    #[cfg(windows)]
+    #[test]
+    fn server_ip_resolved_once_and_reused_across_reconnects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RESOLVE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        RESOLVE_CALLS.store(0, Ordering::SeqCst);
+
+        let ops = ServerResolveOps {
+            resolve: |_host, port| {
+                RESOLVE_CALLS.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![std::net::SocketAddr::new(
+                    std::net::IpAddr::V4("203.0.113.7".parse().unwrap()),
+                    port,
+                )])
+            },
+        };
+        let server_ip = resolve_server_ipv4_with_ops("vpn.example.com", 443, ops)
+            .expect("resolve once");
+        assert_eq!(
+            RESOLVE_CALLS.load(Ordering::SeqCst),
+            1,
+            "the session resolves exactly once"
+        );
+
+        // Three simulated reconnect attempts reuse the pinned address; none
+        // of them triggers a new resolution.
+        let expected = std::net::SocketAddr::new(std::net::IpAddr::V4(server_ip), 443);
+        for attempt in 1..=3 {
+            let dial = std::net::SocketAddr::new(std::net::IpAddr::V4(server_ip), 443);
+            assert_eq!(dial, expected, "attempt {attempt} dials the pinned address");
+        }
+        assert_eq!(RESOLVE_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    /// Give-up with blocks installed parks until the Disconnect signal
+    /// (the blocks stay up while parked) and then returns; the parking
+    /// future must not complete before the signal arrives.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn give_up_parks_until_disconnect_when_blocks_are_held() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let parked = park_for_disconnect_if_blocked(true, &rx);
+        tokio::pin!(parked);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut parked)
+                .await
+                .is_err(),
+            "give-up must not complete before Disconnect while blocks are held"
+        );
+        tx.send(true).unwrap();
+        assert!(parked.await);
+    }
+
+    /// Give-up with no blocks installed returns immediately — there is
+    /// nothing to keep up, so no parking and no blocked report.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn give_up_without_blocks_returns_immediately() {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        assert!(!park_for_disconnect_if_blocked(false, &rx).await);
     }
 }

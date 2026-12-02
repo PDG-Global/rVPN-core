@@ -81,9 +81,17 @@ impl StreamRelay {
         let probe = crate::dashboard::HandshakeProbe::start();
 
         // Step 1: Establish WebSocket connection
-        let ws_stream = connect_websocket(host, port, path, fingerprint, sni_hostname, resumption)
-            .await
-            .context("Failed to establish WebSocket connection")?;
+        let ws_stream = connect_websocket(
+            host,
+            port,
+            path,
+            fingerprint,
+            sni_hostname,
+            resumption,
+            None,
+        )
+        .await
+        .context("Failed to establish WebSocket connection")?;
 
         debug!("WebSocket connection established");
 

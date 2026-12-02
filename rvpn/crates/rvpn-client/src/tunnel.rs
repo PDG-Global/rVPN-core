@@ -73,6 +73,11 @@ impl VpnTunnel {
     /// * `resumption` - TLS session resumption store held by the caller across
     ///   reconnects, so a reconnect resumes the cached TLS 1.3 ticket instead
     ///   of paying a full handshake
+    /// * `dial_override` - when set, TCP connects to this pinned address
+    ///   instead of resolving `host` (resolve-once: Windows reconnects dial
+    ///   the server IP resolved at the first connect because DNS is blocked
+    ///   off-tunnel between attempts). `host` is still used for SNI, the
+    ///   WebSocket Host header and identity verification.
     ///
     /// # Returns
     /// Arc<RwLock<VpnTunnel>> which can be used to send/receive data
@@ -87,6 +92,7 @@ impl VpnTunnel {
         prekey_bundle_file: Option<&Path>,
         server_identity_config: &ServerIdentityConfig,
         resumption: Option<&ResumptionStore>,
+        dial_override: Option<std::net::SocketAddr>,
     ) -> Result<Arc<RwLock<VpnTunnel>>> {
         info!("Connecting VPN tunnel to {}:{}{}", host, port, path);
 
@@ -118,9 +124,17 @@ impl VpnTunnel {
         debug!("Loaded server prekey bundle");
 
         // Step 1: Establish WebSocket connection
-        let ws_stream = connect_websocket(host, port, path, fingerprint, sni_hostname, resumption)
-            .await
-            .context("Failed to establish WebSocket connection")?;
+        let ws_stream = connect_websocket(
+            host,
+            port,
+            path,
+            fingerprint,
+            sni_hostname,
+            resumption,
+            dial_override,
+        )
+        .await
+        .context("Failed to establish WebSocket connection")?;
 
         info!("WebSocket connection established");
 

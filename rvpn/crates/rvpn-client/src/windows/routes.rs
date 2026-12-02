@@ -835,7 +835,13 @@ fn wipe_state_dir(dir: &Path) -> Result<()> {
     for entry in entries {
         let entry = entry.with_context(|| format!("Failed to enumerate {}", dir.display()))?;
         let path = entry.path();
-        let result = if path.is_dir() {
+        // file_type() comes from the directory entry and does NOT follow
+        // reparse points (path.is_dir() would): a symlink/junction to a
+        // directory is removed as the link itself, never traversed into.
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("Failed to inspect leftover {}", path.display()))?;
+        let result = if file_type.is_dir() {
             std::fs::remove_dir_all(&path)
         } else {
             std::fs::remove_file(&path)

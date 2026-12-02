@@ -473,6 +473,7 @@ impl DnsProxy {
                 self.tls_fingerprint,
                 None, // SNI hostname not needed for DNS proxy (connects to same server)
                 Some(&self.resumption),
+                None, // no dial override: the DNS proxy resolves per connect
             ),
         )
         .await
