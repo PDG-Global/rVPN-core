@@ -697,7 +697,21 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         #[cfg(windows)]
         {
             if let Some(assigned_ip) = virtual_ip {
-                let if_index = tun_device.adapter_index()?;
+                // adapter_index can fail transiently on a freshly created
+                // adapter; returning out of run_tun here would drop the
+                // leak blocks and silently reopen the network, so this goes
+                // through the same retry path as every other setup step.
+                let if_index = match tun_device.adapter_index() {
+                    Ok(i) => i,
+                    Err(e) => {
+                        error!("Failed to query the tunnel adapter index: {:#}", e);
+                        reconnect_attempts += 1;
+                        let delay = retry_delay(reconnect_attempts);
+                        warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                };
                 if let Err(e) = crate::windows::routes::wait_for_unicast_address(
                     if_index,
                     assigned_ip,
@@ -768,24 +782,37 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         }
 
         // Windows: per-attempt tunnel permits (DNS and IPv4) and the inbound
-        // tunnel-range block. The permits are scoped to THIS adapter's LUID,
-        // and each retry creates a fresh adapter with a new LUID, so they must
-        // be reinstalled per attempt; the inbound block needs the tunnel net,
-        // derived from this attempt's server-assigned address (the range sits
-        // inside RFC1918 10/8, so without it the session inbound LAN permit
-        // would let VPN peers open inbound connections to the client). All
-        // three are declared inside the attempt (before _route_guard, so
-        // reverse drop order rolls the routes back first) and are dropped
-        // with the attempt — while no permit exists the session blocks above
-        // keep DNS and IPv4 off every interface (fail closed), and between
-        // attempts no tunnel adapter exists so the tunnel-range block has
-        // nothing to cover. Fail closed on install failure like every other
-        // setup step: retry instead of reporting connected with a live leak.
+        // tunnel-interface block. All three are scoped to THIS adapter's
+        // LUID, and each retry creates a fresh adapter with a new LUID, so
+        // they must be reinstalled per attempt; the inbound block closes the
+        // tunnel interface itself to inbound accepts, because the tunnel
+        // address sits inside RFC1918 10/8 and the session inbound LAN
+        // permits are not adapter-scoped — without it the server or any VPN
+        // peer (even forwarded from a pool wider than the client's own
+        // prefix) could open inbound connections to the client. All three
+        // are declared inside the attempt (before _route_guard, so reverse
+        // drop order rolls the routes back first) and are dropped with the
+        // attempt — while no permit exists the session blocks above keep DNS
+        // and IPv4 off every interface (fail closed), and between attempts
+        // no tunnel adapter exists so the inbound tunnel block has nothing
+        // to cover. Fail closed on install failure like every other setup
+        // step: retry instead of reporting connected with a live leak.
         #[cfg(windows)]
         let (_dns_permit_guard, _ipv4_permit_guard, _inbound_tunnel_guard) = {
-            let tunnel_luid = match crate::windows::routes::adapter_luid_value(
-                tun_device.adapter_index()?,
-            ) {
+            // Same retry path as every other setup step: a `?` here would
+            // return out of run_tun and drop the leak blocks.
+            let adapter_index = match tun_device.adapter_index() {
+                Ok(i) => i,
+                Err(e) => {
+                    error!("Failed to query the tunnel adapter index for the tunnel permits: {:#}", e);
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
+            let tunnel_luid = match crate::windows::routes::adapter_luid_value(adapter_index) {
                 Ok(luid) => luid,
                 Err(e) => {
                     error!("Failed to resolve tunnel adapter LUID for the tunnel permits: {:#}", e);
@@ -824,28 +851,21 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     continue;
                 }
             };
-            // virtual_ip is known to be Some here: ip_cidr above was built
-            // from it and the attempt would have continued otherwise.
-            let inbound_tunnel = match virtual_ip {
-                Some(tunnel_ip) => match crate::windows::wfp::block_tunnel_range_inbound(
-                    tunnel_ip, 24,
-                ) {
-                    Ok(g) => {
-                        info!("Inbound accepts from the tunnel range blocked (LAN permit does not cover VPN peers)");
-                        Some(g)
-                    }
-                    Err(e) => {
-                        error!("WFP inbound tunnel-range block failed ({:#}); VPN peers could open inbound connections via the LAN permit", e);
-                        reconnect_attempts += 1;
-                        let delay = retry_delay(reconnect_attempts);
-                        warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                        tokio::time::sleep(delay).await;
-                        continue;
-                    }
-                },
-                None => None,
+            let inbound_tunnel = match crate::windows::wfp::block_tunnel_inbound(tunnel_luid) {
+                Ok(g) => {
+                    info!("Inbound accepts over the tunnel interface blocked (LAN permits do not cover VPN peers)");
+                    g
+                }
+                Err(e) => {
+                    error!("WFP inbound tunnel block failed ({:#}); VPN peers could open inbound connections via the LAN permit", e);
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
             };
-            (Some(dns_permit), Some(ipv4_permit), inbound_tunnel)
+            (dns_permit, ipv4_permit, inbound_tunnel)
         };
 
         // Windows: pin the server host route, cover IPv4 (two /1s) and IPv6
@@ -863,10 +883,34 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             if dns_servers.is_empty() {
                 warn!("no usable DNS servers in [tun] config; adapter DNS left unchanged");
             }
+            // Same retry path as every other setup step: a `?` here would
+            // return out of run_tun and drop the leak blocks.
+            let adapter_name = match tun_device.adapter_name() {
+                Ok(n) => n,
+                Err(e) => {
+                    error!("Failed to query the tunnel adapter name for route setup: {:#}", e);
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying route setup in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
+            let adapter_index = match tun_device.adapter_index() {
+                Ok(i) => i,
+                Err(e) => {
+                    error!("Failed to query the tunnel adapter index for route setup: {:#}", e);
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying route setup in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
             let route_cfg = crate::windows::routes::RouteConfig {
                 server_ip: std::net::IpAddr::V4(server_ip),
-                adapter_name: tun_device.adapter_name()?,
-                adapter_index: tun_device.adapter_index()?,
+                adapter_name,
+                adapter_index,
                 dns_servers,
             };
             match crate::windows::routes::apply(route_cfg, &route_state_path) {

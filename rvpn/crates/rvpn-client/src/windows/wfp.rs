@@ -24,9 +24,13 @@
 //! connection session and held across every reconnect attempt — dropping
 //! them between attempts would open a leak window where traffic escapes
 //! over the physical adapter unprotected — and removed only when the
-//! session is torn down (explicit Disconnect); see [`LeakBlocks`]. The
-//! tunnel-LUID PERMITS are per-adapter instead: each retry creates a
-//! fresh wintun adapter with a new LUID, so they are installed per attempt
+//! session is torn down (explicit Disconnect); see [`LeakBlocks`]. "Held"
+//! means until this process exits or crashes: the dynamic session (plus
+//! panic=abort) means a crash drops the engine handle and reopens the
+//! network, so true crash safety needs the service-owned persistent
+//! filters planned for the service split (a follow-up). The tunnel-LUID
+//! PERMITS are per-adapter instead: each retry creates a fresh wintun
+//! adapter with a new LUID, so they are installed per attempt
 //! ([`permit_tunnel_dns`], [`permit_tunnel_ipv4`]) and dropped with the
 //! attempt. While no permit exists the blocks keep traffic off every
 //! interface — fail closed across the reconnect.
@@ -42,7 +46,8 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_MATCH_FLAGS_ALL_SET, FWP_MATCH_EQUAL, FWP_UINT8, FWP_UINT16, FWP_UINT32, FWP_UINT64,
     FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0,
     FWPM_ACTION0, FWPM_CONDITION_FLAGS,
-    FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
+    FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL,
+    FWPM_CONDITION_IP_REMOTE_ADDRESS,
     FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER0,
     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0,
@@ -60,12 +65,13 @@ use windows::core::GUID;
 const PERMIT_WEIGHT: u64 = u64::MAX;
 const BLOCK_WEIGHT: u64 = u64::MAX - 1;
 
-/// Inbound-plan weights (RECV_ACCEPT_V4): the per-attempt tunnel-range block
-/// must outrank the LAN permits — the tunnel range sits inside RFC1918 10/8
-/// (server default dhcp_range 10.200.0.0/24), so without a higher weight the
-/// LAN permit would let VPN peers open inbound connections — and the permits
-/// must outrank the catch-all. Plan-local so the shared constants above stay
-/// untouched for the other plans.
+/// Inbound-plan weights (RECV_ACCEPT_V4): the per-attempt tunnel-interface
+/// block must outrank the LAN permits — inbound accepts arrive on the tunnel
+/// adapter's LUID, and the LAN permits are not adapter-scoped, so without a
+/// higher weight the LAN permit would let the server or any VPN peer (even
+/// forwarded from a pool wider than the client's own prefix) open inbound
+/// connections — and the permits must outrank the catch-all. Plan-local so
+/// the shared constants above stay untouched for the other plans.
 const INBOUND_TUNNEL_BLOCK_WEIGHT: u64 = u64::MAX;
 const INBOUND_PERMIT_WEIGHT: u64 = u64::MAX - 1;
 const INBOUND_BLOCK_WEIGHT: u64 = u64::MAX - 2;
@@ -325,6 +331,8 @@ enum Condition {
     Protocol(u8),
     /// FWPM_CONDITION_IP_REMOTE_PORT == value.
     RemotePort(u16),
+    /// FWPM_CONDITION_IP_LOCAL_PORT == value.
+    LocalPort(u16),
     /// FWPM_CONDITION_IP_LOCAL_INTERFACE == the tunnel adapter's LUID.
     LocalInterface(u64),
     /// FWPM_CONDITION_IP_REMOTE_ADDRESS == the IPv4 address (host + /32
@@ -516,7 +524,10 @@ fn install_leak_blocks_with_ops(
     // partial install never stays behind.
     let v6 = block_ipv6_with_ops(ops.v6)?;
     let dns = block_off_tunnel_dns_with_ops(ops.dns)?;
-    if std::env::var_os("RVPN_WFP_WATCH_IDS").is_some() {
+    // Debug builds only: the wfp-watch diagnostic poll is compiled out of
+    // release builds, like RVPN_ROUTE_DEBUG in routes.rs.
+    #[cfg(debug_assertions)]
+    if std::env::var_os(WFP_WATCH_IDS_ENV).is_some() {
         spawn_dns_filter_watch(&dns.filter_ids);
     }
     let v4 = block_ipv4_kill_switch_with_ops(server_ip, server_port, ops.v4)?;
@@ -529,6 +540,14 @@ fn install_leak_blocks_with_ops(
     })
 }
 
+/// Gate for the wfp-watch diagnostic poll (see spawn_dns_filter_watch):
+/// when set, the DNS session plan's filter ids are polled via
+/// FwpmFilterGetById0 every 500 ms for 120 s. Debug builds only — the poll
+/// opens its own WFP engine handle, so it is compiled out of release builds
+/// (same pattern as RVPN_ROUTE_DEBUG in routes.rs).
+#[cfg(debug_assertions)]
+const WFP_WATCH_IDS_ENV: &str = "RVPN_WFP_WATCH_IDS";
+
 /// Diagnostic for the vanishing-filter investigation (2026-11-29 smoke
 /// evidence, RVPN_WFP_WATCH_IDS): poll FwpmFilterGetById0 for every id of
 /// the DNS session plan every 500 ms for 120 s and log each
@@ -539,7 +558,9 @@ fn install_leak_blocks_with_ops(
 /// never-committed vs deleted-later vs present-but-unenumerable, and pin the
 /// death to the client's own logged activity (adapter create, DAD, routes,
 /// NRPT). The poll runs on its own dynamic session holding no filters; it
-/// dies with the process. Temporary diagnostic for this investigation.
+/// dies with the process. Temporary diagnostic for this investigation;
+/// debug builds only (gated by [`WFP_WATCH_IDS_ENV`]).
+#[cfg(debug_assertions)]
 fn spawn_dns_filter_watch(ids: &[u64]) {
     let ids = ids.to_vec();
     info!("wfp-watch: polling ids {:?} every 500 ms for 120 s", ids);
@@ -602,11 +623,15 @@ fn spawn_dns_filter_watch(ids: &[u64]) {
 /// layer by descending weight and the first match with a terminating action
 /// (PERMIT/BLOCK) decides, so the permits always win their traffic and
 /// everything else to port 53/853 is blocked. The LAN name-resolution
-/// blocks carry no LocalInterface condition, so they match on the tunnel
-/// too — there is no on-tunnel resolver for them — and only the loopback
-/// permit outranks them. This is the union of [`dns_block_filter_plan`] and
-/// [`dns_tunnel_permit_plan`]; install order between the two parts is
-/// irrelevant because WFP decides by weight, not insertion order.
+/// blocks carry no LocalInterface condition, so they match on every
+/// interface; off the tunnel only the loopback permit outranks them. On the
+/// tunnel the blanket IPv4 tunnel permit (PERMIT_WEIGHT, any port — see
+/// [`ipv4_tunnel_permit_plan`]) outranks them instead, so LLMNR/mDNS/
+/// NetBIOS through the tunnel is permitted and dies at the server: there is
+/// no on-tunnel resolver for them. This is the union of
+/// [`dns_block_filter_plan`] and [`dns_tunnel_permit_plan`]; install order
+/// between the two parts is irrelevant because WFP decides by weight, not
+/// insertion order.
 fn dns_filter_plan(tunnel_luid: u64) -> Vec<FilterSpec> {
     let mut plan = dns_block_filter_plan();
     plan.extend(dns_tunnel_permit_plan(tunnel_luid));
@@ -683,10 +708,12 @@ fn dns_ports() -> [(u8, u16); 3] {
     ]
 }
 
-/// (protocol, remote port) pairs for LAN name resolution, blocked on every
-/// interface except loopback: LLMNR, mDNS and NetBIOS name service. Unlike
-/// DNS there is no on-tunnel resolver for these, so they get no tunnel
-/// permit — the loopback permit above is their only carve-out.
+/// (protocol, remote port) pairs for LAN name resolution, blocked off the
+/// tunnel except loopback: LLMNR, mDNS and NetBIOS name service. Unlike DNS
+/// there is no on-tunnel resolver for these, so they get no DNS-style tunnel
+/// permit — on the tunnel the blanket IPv4 tunnel permit carries them (they
+/// die at the server); off the tunnel the loopback permit above is their
+/// only carve-out.
 fn lan_name_resolution_ports() -> [(u8, u16); 3] {
     [
         (IPPROTO_UDP.0 as u8, 5355),
@@ -736,8 +763,10 @@ pub const WIN32_DNS_PERMIT_OPS: FilterEngineOps = FilterEngineOps {
 //       through the physical adapter while nothing else can leave;
 //   (c) loopback, so local services and the localhost smoke server keep
 //       working;
-//   (d) DHCP (UDP remote ports 67 and 68), so the machine keeps its
-//       leased address.
+//   (d) DHCP only in the client's own shape (UDP, local port 68, remote
+//       port 67, remote broadcast or RFC1918), so the machine keeps its
+//       leased address while nothing else can abuse the port pair
+//       off-tunnel.
 //
 // LAN access (private ranges — printers, NAS, the LAN DNS server) is
 // BLOCKED by default: there is deliberately no LAN permit here. "Allow
@@ -799,6 +828,19 @@ fn block_ipv4_kill_switch_with_ops(
     install_plan(ipv4_kill_switch_filter_plan(server_ip, server_port), ops)
 }
 
+/// (net, prefix) pairs the DHCP permit covers as the remote address: the
+/// limited broadcast address (DHCPDISCOVER/REQUEST before the lease exists)
+/// and the RFC1918 ranges (unicast renewal to the on-LAN DHCP server).
+/// Anything beyond these is blocked by the kill switch.
+fn dhcp_v4_nets() -> [(Ipv4Addr, u8); 4] {
+    [
+        (Ipv4Addr::new(255, 255, 255, 255), 32),
+        (Ipv4Addr::new(10, 0, 0, 0), 8),
+        (Ipv4Addr::new(172, 16, 0, 0), 12),
+        (Ipv4Addr::new(192, 168, 0, 0), 16),
+    ]
+}
+
 /// The session-lifetime IPv4 kill-switch plan: the loopback permit, the
 /// DHCP permits, the server permit (exactly `server_ip`:`server_port` over
 /// TCP) and the catch-all block. Nothing here depends on the per-adapter
@@ -815,19 +857,24 @@ fn ipv4_kill_switch_filter_plan(server_ip: Ipv4Addr, server_port: u16) -> Vec<Fi
         weight: PERMIT_WEIGHT,
         conditions: vec![Condition::Loopback],
     }];
-    // (d) DHCP: the client sends from local port 68 to remote port 67; both
-    // port permits keep lease renewal working while the block is up.
-    for port in [67u16, 68u16] {
+    // (d) DHCP: exactly the client's own shape — UDP, local port 68, remote
+    // port 67, and only to the broadcast address or an on-LAN (RFC1918)
+    // server. Anything narrower breaks lease renewal; anything wider (any
+    // remote port 67/68 at any address) would let any unprivileged process
+    // send UDP to `<internet host>:67` off-tunnel during a reconnect.
+    for (net, prefix) in dhcp_v4_nets() {
         plan.push(FilterSpec {
             name: "rVPN DHCP permit",
             description:
-                "Allow DHCP (UDP 67/68) while IPv4 is blocked, so the machine keeps its lease",
+                "Allow DHCP (local UDP 68 to remote 67) to broadcast/LAN only, so the machine keeps its lease",
             layer: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             action: FWP_ACTION_PERMIT,
             weight: PERMIT_WEIGHT,
             conditions: vec![
                 Condition::Protocol(IPPROTO_UDP.0 as u8),
-                Condition::RemotePort(port),
+                Condition::LocalPort(68),
+                Condition::RemotePort(67),
+                Condition::RemoteV4Net(net, prefix),
             ],
         });
     }
@@ -886,17 +933,17 @@ fn ipv4_tunnel_permit_plan(tunnel_luid: u64) -> Vec<FilterSpec> {
 // same treatment inside the IPv6 block (a fe80::/10 permit above the block
 // on RECV_ACCEPT_V6, see install_filters).
 //
-// Tunnel-range exclusion (Thomas): the LAN permits are not adapter-scoped,
-// and the tunnel range (server default dhcp_range 10.200.0.0/24) sits inside
-// RFC1918 10/8, so an unscoped 10/8 permit would also let VPN peers and the
-// server's tunnel address open inbound connections to the client. Instead of
-// binding the permits to the physical adapter (the plan is session-lifetime
-// and the physical adapter can change mid-session), a per-attempt block for
-// the tunnel range is installed at the top weight — see
-// [`block_tunnel_range_inbound`]. The client accepts no inbound connections
-// over the tunnel (its SOCKS5 listener is loopback-only), so blocking the
-// range costs nothing; return traffic of the client's own outbound flows is
-// flow-established and never consults RECV_ACCEPT.
+// Tunnel-interface exclusion (Thomas): the LAN permits are not adapter-scoped,
+// and the tunnel address sits inside RFC1918 10/8 by default, so an inbound
+// connection arriving OVER the tunnel from the server or a VPN peer would
+// match the 10/8 LAN permit. Blocking the tunnel RANGE by address would
+// depend on the client's assumed /24 and would miss peers forwarded from a
+// wider pool, so instead inbound accepts arriving on the tunnel adapter
+// itself are blocked by LUID at the top weight — see
+// [`block_tunnel_inbound`]. The client accepts no inbound connections over
+// the tunnel (its SOCKS5 listener is loopback-only), so blocking the
+// interface costs nothing; return traffic of the client's own outbound
+// flows is flow-established and never consults RECV_ACCEPT.
 fn open_inbound_v4_engine() -> Result<HANDLE> {
     open_dynamic_session(
         "rVPN IPv4 inbound LAN-only",
@@ -927,9 +974,9 @@ fn lan_v4_nets() -> [(Ipv4Addr, u8); 4] {
 /// link-local permits at INBOUND_PERMIT_WEIGHT, then the catch-all block
 /// below them. Nothing here depends on the per-adapter LUID, so it is
 /// installed once and held across reconnects, like the kill switch (see
-/// [`LeakBlocks`]). The tunnel-range exclusion above these permits is a
-/// separate per-attempt plan ([`block_tunnel_range_inbound`]): it needs the
-/// tunnel net, which is only known once the server assigns the address.
+/// [`LeakBlocks`]). The tunnel-interface exclusion above these permits is a
+/// separate per-attempt plan ([`block_tunnel_inbound`]): it is pinned to the
+/// attempt's adapter LUID, which is only known once the adapter exists.
 fn inbound_v4_filter_plan() -> Vec<FilterSpec> {
     let mut plan = vec![FilterSpec {
         name: "rVPN IPv4 inbound loopback permit",
@@ -962,25 +1009,27 @@ fn inbound_v4_filter_plan() -> Vec<FilterSpec> {
     plan
 }
 
-// ---- per-attempt inbound tunnel-range block ---------------------------------
+// ---- per-attempt inbound tunnel-interface block -----------------------------
 //
-// The tunnel range (10.200.0.0/24 by default) is inside the 10/8 LAN permit
-// above, so inbound accepts from the server or other VPN peers over the
-// tunnel would otherwise be permitted. This block outranks the LAN permits
-// (INBOUND_TUNNEL_BLOCK_WEIGHT) and reinstates the block for exactly the
-// tunnel range. It is installed per attempt (with the tunnel permits,
-// because the tunnel net is derived from the server-assigned address) and
-// dropped with the attempt — between attempts no tunnel adapter exists, so
-// nothing can arrive from the range and no hole opens.
+// The tunnel address sits inside the 10/8 LAN permit above by default, so
+// inbound accepts arriving over the tunnel from the server or other VPN
+// peers would otherwise be permitted. This block outranks the LAN permits
+// (INBOUND_TUNNEL_BLOCK_WEIGHT) and closes the tunnel interface itself to
+// inbound accepts, conditioned on the adapter LUID — independent of the
+// pool's address range, so a server or peer forwarded from a pool wider
+// than the client's own prefix is covered too. It is installed per attempt
+// (with the tunnel permits, because it is pinned to the attempt's adapter
+// LUID) and dropped with the attempt — between attempts no tunnel adapter
+// exists, so nothing can arrive over it and no hole opens.
 
 fn open_inbound_tunnel_engine() -> Result<HANDLE> {
     open_dynamic_session(
-        "rVPN IPv4 inbound tunnel-range block",
-        "Dynamic session: per-attempt inbound tunnel-range block dies with the connection attempt",
+        "rVPN IPv4 inbound tunnel block",
+        "Dynamic session: per-attempt inbound tunnel-interface block dies with the connection attempt",
     )
 }
 
-/// Production operations for the per-attempt inbound tunnel-range block
+/// Production operations for the per-attempt inbound tunnel-interface block
 /// (mirrors [`WIN32_IPV4_PERMIT_OPS`]).
 pub const WIN32_INBOUND_TUNNEL_OPS: FilterEngineOps = FilterEngineOps {
     open: open_inbound_tunnel_engine,
@@ -988,45 +1037,30 @@ pub const WIN32_INBOUND_TUNNEL_OPS: FilterEngineOps = FilterEngineOps {
     close: close_engine,
 };
 
-/// Install the per-attempt inbound tunnel-range block: inbound accepts whose
-/// source is inside the tunnel net (`tunnel_ip`/`prefix`, the
-/// server-assigned address and its prefix) are blocked at a weight above
-/// the LAN permits. Installed per attempt and dropped with it, mirroring
-/// [`permit_tunnel_ipv4`].
-///
-/// Prefix caveat (Thomas): the VirtualIp handshake carries no prefix, so the
-/// caller passes the client's assumed /24, which equals the pool by server
-/// config (default dhcp_range 10.200.0.0/24). If a server ever hands out a
-/// wider pool, only the assigned /24 is blocked here.
-pub fn block_tunnel_range_inbound(tunnel_ip: Ipv4Addr, prefix: u8) -> Result<FilterGuard> {
-    block_tunnel_range_inbound_with_ops(tunnel_ip, prefix, WIN32_INBOUND_TUNNEL_OPS)
+/// Install the per-attempt inbound tunnel-interface block: inbound accepts
+/// arriving on the wintun adapter identified by `tunnel_luid` are blocked at
+/// a weight above the LAN permits. Installed per attempt and dropped with
+/// it, mirroring [`permit_tunnel_ipv4`].
+pub fn block_tunnel_inbound(tunnel_luid: u64) -> Result<FilterGuard> {
+    block_tunnel_inbound_with_ops(tunnel_luid, WIN32_INBOUND_TUNNEL_OPS)
 }
 
-fn block_tunnel_range_inbound_with_ops(
-    tunnel_ip: Ipv4Addr,
-    prefix: u8,
-    ops: FilterEngineOps,
-) -> Result<FilterGuard> {
-    install_plan(inbound_tunnel_block_plan(tunnel_ip, prefix), ops)
+fn block_tunnel_inbound_with_ops(tunnel_luid: u64, ops: FilterEngineOps) -> Result<FilterGuard> {
+    install_plan(inbound_tunnel_block_plan(tunnel_luid), ops)
 }
 
 /// The per-attempt plan: exactly one block at the top weight, conditioned on
-/// the masked tunnel net derived from the assigned address (10.200.0.3/24 ->
-/// 10.200.0.0/24, covering the whole pool, not just the client).
-fn inbound_tunnel_block_plan(tunnel_ip: Ipv4Addr, prefix: u8) -> Vec<FilterSpec> {
+/// the attempt's adapter LUID — every inbound accept arriving over the
+/// tunnel interface, whatever its source address, is blocked.
+fn inbound_tunnel_block_plan(tunnel_luid: u64) -> Vec<FilterSpec> {
     vec![FilterSpec {
-        name: "rVPN IPv4 inbound tunnel-range block",
-        description: "Block inbound from the tunnel range: the LAN permits must not cover VPN peers",
+        name: "rVPN IPv4 inbound tunnel block",
+        description: "Block inbound accepts arriving over the tunnel: the LAN permits must not cover VPN peers",
         layer: FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
         action: FWP_ACTION_BLOCK,
         weight: INBOUND_TUNNEL_BLOCK_WEIGHT,
-        conditions: vec![Condition::RemoteV4Net(v4_net(tunnel_ip, prefix), prefix)],
+        conditions: vec![Condition::LocalInterface(tunnel_luid)],
     }]
-}
-
-/// The network address of `ip`/`prefix` (host byte order, like [`v4_mask`]).
-fn v4_net(ip: Ipv4Addr, prefix: u8) -> Ipv4Addr {
-    Ipv4Addr::from(u32::from(ip) & v4_mask(prefix))
 }
 
 /// Contiguous IPv4 prefix mask in host byte order (/0 -> 0, /32 -> MAX).
@@ -1108,6 +1142,18 @@ fn to_fwpm_conditions(conditions: &[Condition]) -> (Vec<FWPM_FILTER_CONDITION0>,
             },
             Condition::RemotePort(port) => FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: {
+                    let mut v = FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT16,
+                        ..Default::default()
+                    };
+                    v.Anonymous.uint16 = *port;
+                    v
+                },
+            },
+            Condition::LocalPort(port) => FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_LOCAL_PORT,
                 matchType: FWP_MATCH_EQUAL,
                 conditionValue: {
                     let mut v = FWP_CONDITION_VALUE0 {
@@ -1616,9 +1662,11 @@ mod tests {
     /// The IPv4 kill switch blocks ALL outbound IPv4 (one catch-all block
     /// with no conditions) and permits exactly four classes: (a) the
     /// per-attempt tunnel LUID permit (a separate plan, tested below), (b)
-    /// the VPN server's IP+port, (c) loopback, (d) DHCP UDP 67/68. LAN is
-    /// deliberately blocked: no permit may carry a private-range address —
-    /// "allow local network" is a later, explicit setting.
+    /// the VPN server's IP+port, (c) loopback, (d) DHCP in the client's own
+    /// shape (local UDP 68 to remote 67 at broadcast/RFC1918). LAN is
+    /// deliberately blocked: no permit may carry a private-range address
+    /// beyond DHCP's on-LAN server — "allow local network" is a later,
+    /// explicit setting.
     #[test]
     fn ipv4_plan_blocks_all_and_permits_exactly_four_classes() {
         let plan = ipv4_kill_switch_filter_plan(TEST_SERVER_IP, TEST_SERVER_PORT);
@@ -1637,8 +1685,8 @@ mod tests {
             .collect();
         assert_eq!(
             permits.len(),
-            4,
-            "exactly loopback, DHCP 67, DHCP 68 and the server permit"
+            6,
+            "exactly loopback, one DHCP permit per remote net and the server permit"
         );
         for permit in &permits {
             assert_eq!(permit.weight, PERMIT_WEIGHT);
@@ -1663,7 +1711,10 @@ mod tests {
             "exactly one loopback permit"
         );
 
-        // (d) DHCP: UDP, remote ports 67 and 68.
+        // (d) DHCP: one permit per remote net, each pinned to the client's
+        // own DHCP shape — UDP, local port 68, remote port 67, remote
+        // broadcast/RFC1918 — so the port pair cannot be abused for
+        // arbitrary off-tunnel UDP.
         let dhcp: Vec<&FilterSpec> = permits
             .iter()
             .filter(|f| {
@@ -1672,22 +1723,46 @@ mod tests {
             })
             .copied()
             .collect();
-        assert_eq!(dhcp.len(), 2, "exactly the two DHCP permits");
-        let mut dhcp_ports: Vec<u16> = dhcp
+        assert_eq!(
+            dhcp.len(),
+            dhcp_v4_nets().len(),
+            "exactly one DHCP permit per remote net"
+        );
+        let mut dhcp_nets: Vec<(Ipv4Addr, u8)> = dhcp
             .iter()
-            .filter_map(|f| {
-                f.conditions.iter().find_map(|c| match c {
-                    Condition::RemotePort(p) => Some(*p),
-                    _ => None,
-                })
+            .map(|f| {
+                assert!(
+                    f.conditions.contains(&Condition::LocalPort(68)),
+                    "DHCP permit pins local port 68"
+                );
+                assert!(
+                    f.conditions.contains(&Condition::RemotePort(67)),
+                    "DHCP permit pins remote port 67"
+                );
+                let nets: Vec<(Ipv4Addr, u8)> = f
+                    .conditions
+                    .iter()
+                    .filter_map(|c| match c {
+                        Condition::RemoteV4Net(net, prefix) => Some((*net, *prefix)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(nets.len(), 1, "DHCP permit pins exactly one remote net");
+                nets[0]
             })
             .collect();
-        dhcp_ports.sort();
-        assert_eq!(dhcp_ports, vec![67, 68]);
+        dhcp_nets.sort();
+        let mut expected_nets = dhcp_v4_nets().to_vec();
+        expected_nets.sort();
+        assert_eq!(
+            dhcp_nets, expected_nets,
+            "DHCP permits cover exactly broadcast and the RFC1918 ranges"
+        );
 
         // (b) the server permit pins exactly the server's IP and port over
-        // TCP, and it is the ONLY address-scoped permit: no LAN/private-range
-        // permit may exist (blocked by default).
+        // TCP, and it is the ONLY host-scoped (RemoteAddrV4) permit: the
+        // DHCP permits are net-scoped (RemoteV4Net) instead. No other
+        // host-scoped permit may exist.
         let addr_permits: Vec<&FilterSpec> = permits
             .iter()
             .filter(|f| {
@@ -1811,14 +1886,15 @@ mod tests {
         assert_eq!(v4_mask(32), u32::MAX);
     }
 
-    /// The per-attempt tunnel-range block: exactly one block on
-    /// RECV_ACCEPT_V4 at the top weight, conditioned on the masked tunnel
-    /// net derived from the assigned address — the tunnel range (default
-    /// 10.200.0.0/24) sits inside the 10/8 LAN permit, so without the higher
-    /// weight VPN peers could open inbound connections to the client.
+    /// The per-attempt tunnel-interface block: exactly one block on
+    /// RECV_ACCEPT_V4 at the top weight, conditioned only on the attempt's
+    /// adapter LUID — every inbound accept arriving over the tunnel is
+    /// blocked, whatever its source, so VPN peers (and peers forwarded from
+    /// a pool wider than the client's own prefix) cannot reach the client
+    /// through the LAN permits.
     #[test]
-    fn tunnel_range_block_plan_blocks_the_masked_net() {
-        let plan = inbound_tunnel_block_plan(Ipv4Addr::new(10, 200, 0, 3), 24);
+    fn tunnel_block_plan_blocks_the_tunnel_interface() {
+        let plan = inbound_tunnel_block_plan(TEST_TUNNEL_LUID);
         assert_eq!(plan.len(), 1);
         let block = &plan[0];
         assert_eq!(block.layer, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4);
@@ -1826,8 +1902,8 @@ mod tests {
         assert_eq!(block.weight, INBOUND_TUNNEL_BLOCK_WEIGHT);
         assert_eq!(
             block.conditions,
-            vec![Condition::RemoteV4Net(Ipv4Addr::new(10, 200, 0, 0), 24)],
-            "the block covers exactly the masked tunnel net"
+            vec![Condition::LocalInterface(TEST_TUNNEL_LUID)],
+            "the block is pinned to exactly the attempt's adapter LUID"
         );
         // Ordering: the tunnel block above the LAN permits, the permits
         // above the catch-all.
@@ -1835,39 +1911,17 @@ mod tests {
         assert!(INBOUND_PERMIT_WEIGHT > INBOUND_BLOCK_WEIGHT);
     }
 
-    /// v4_net masks the assigned address down to its prefix, so the block
-    /// covers the whole pool, not just the client's own address.
-    #[test]
-    fn v4_net_masks_to_prefix() {
-        assert_eq!(
-            v4_net(Ipv4Addr::new(10, 200, 0, 3), 24),
-            Ipv4Addr::new(10, 200, 0, 0)
-        );
-        assert_eq!(
-            v4_net(Ipv4Addr::new(10, 200, 0, 3), 8),
-            Ipv4Addr::new(10, 0, 0, 0)
-        );
-        assert_eq!(
-            v4_net(Ipv4Addr::new(10, 200, 0, 3), 32),
-            Ipv4Addr::new(10, 200, 0, 3)
-        );
-    }
-
     /// The per-attempt guard installs the block once and closes its engine
     /// exactly once on drop (the dynamic session removes the filter),
     /// mirroring the tunnel permits' attempt lifetime.
     #[test]
-    fn tunnel_range_block_guard_drop_closes_engine() {
+    fn tunnel_block_guard_drop_closes_engine() {
         let _lock = TEST_LOCK.lock().unwrap();
         DNS_ADDED.lock().unwrap().clear();
         DNS_CLOSED.store(0, Ordering::SeqCst);
         {
-            let guard = block_tunnel_range_inbound_with_ops(
-                Ipv4Addr::new(10, 200, 0, 3),
-                24,
-                dns_test_ops(stub_add),
-            )
-            .expect("tunnel-range block installs");
+            let guard = block_tunnel_inbound_with_ops(TEST_TUNNEL_LUID, dns_test_ops(stub_add))
+                .expect("tunnel-interface block installs");
             assert_eq!(DNS_ADDED.lock().unwrap().len(), 1);
             drop(guard);
         }
