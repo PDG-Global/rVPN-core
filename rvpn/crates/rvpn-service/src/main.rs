@@ -9,10 +9,18 @@
 //! design goal, not the current state.
 
 #[cfg(windows)]
+mod boot;
+#[cfg(windows)]
 mod pipe;
 mod protocol;
 #[cfg(windows)]
 mod service;
+// The WFP filter API is exercised by unit tests and wired to pipe commands
+// in a later PR of the service split; --reset-filters and the boot wipe use
+// wipe_all_rvpn_filters today.
+#[cfg(windows)]
+#[allow(dead_code)]
+mod wfp;
 
 #[cfg(windows)]
 use anyhow::Result;
@@ -27,20 +35,21 @@ fn main() -> Result<()> {
         )
         .init();
 
-    let console = std::env::args().any(|arg| arg == "--console");
-    if console {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--reset-filters") {
+        // Admin recovery hatch: delete every rVPN WFP filter and exit.
+        // Works without the service running (see wfp.rs).
+        let deleted = wfp::wipe_all_rvpn_filters()?;
+        println!("deleted {deleted} rVPN WFP filter(s)");
+        return Ok(());
+    }
+    if args.iter().any(|arg| arg == "--console") {
         // Dev mode: run as a plain console process without installing the
         // service. Exit with Ctrl+C.
-        #[cfg(windows)]
         pipe::serve("console")?;
-        #[cfg(not(windows))]
-        unreachable!();
         Ok(())
     } else {
-        #[cfg(windows)]
-        return service::run();
-        #[cfg(not(windows))]
-        unreachable!();
+        service::run()
     }
 }
 

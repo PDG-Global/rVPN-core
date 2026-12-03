@@ -96,6 +96,24 @@ extern "system" fn service_main(_num_args: u32, _args: *mut windows_sys::core::P
     }
     STATUS_HANDLE.store(handle, Ordering::SeqCst);
 
+    // Boot wipe, before serving: on the first service start after a reboot
+    // (the volatile boot marker is gone) every rVPN WFP filter left by the
+    // previous boot is deleted, so a reboot always starts with an open
+    // network. A failure is logged, not fatal: on a new boot stale blocks
+    // failing closed is survivable (and --reset-filters is the hatch), and
+    // a marker error must not wedge the service.
+    match crate::boot::check() {
+        Ok(state) if crate::boot::should_wipe_filters(state) => {
+            info!("new boot detected: wiping the previous boot's rVPN WFP filters");
+            match crate::wfp::wipe_all_rvpn_filters() {
+                Ok(deleted) => info!("boot wipe: deleted {deleted} rVPN WFP filter(s)"),
+                Err(e) => error!("boot wipe failed, previous boot's filters remain: {e:#}"),
+            }
+        }
+        Ok(_) => info!("same boot: keeping the rVPN WFP filters"),
+        Err(e) => error!("boot marker check failed, keeping any existing filters: {e:#}"),
+    }
+
     // Create the control pipe BEFORE reporting SERVICE_RUNNING: if someone
     // is squatting on the pipe name or creation otherwise fails, the
     // service must stop with an error instead of staying RUNNING with no
