@@ -31,7 +31,8 @@
 //! filters planned for the service split (a follow-up). The tunnel-LUID
 //! PERMITS are per-adapter instead: each retry creates a fresh wintun
 //! adapter with a new LUID, so they are installed per attempt
-//! ([`permit_tunnel_dns`], [`permit_tunnel_ipv4`]) and dropped with the
+//! ([`permit_tunnel_dns`], [`permit_tunnel_dns_transport`],
+//! [`permit_tunnel_ipv4`]) and dropped with the
 //! attempt. While no permit exists the blocks keep traffic off every
 //! interface — fail closed across the reconnect.
 
@@ -50,7 +51,8 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWPM_CONDITION_IP_REMOTE_ADDRESS,
     FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER0,
     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+    FWPM_LAYER_OUTBOUND_TRANSPORT_V4, FWPM_LAYER_OUTBOUND_TRANSPORT_V6, FWPM_SESSION0,
     FWPM_SESSION_FLAG_DYNAMIC,
     FWPM_SUBLAYER_UNIVERSAL, FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0,
     FwpmFilterGetById0, FwpmFreeMemory0,
@@ -468,19 +470,21 @@ fn install_plan(plan: Vec<FilterSpec>, ops: FilterEngineOps) -> Result<FilterGua
 }
 
 /// Session-lifetime leak-protection blocks: the IPv6 fail-fast block, the
-/// off-tunnel DNS / LAN name-resolution blocks, the IPv4 kill switch and
-/// the inbound LAN-only accepts, held across every reconnect attempt of a
-/// connection session. Installed on the first attempt that reaches network
-/// setup and removed only when the session is torn down (explicit
-/// Disconnect); dropping them between attempts would open a leak window
-/// where traffic escapes over the physical adapter unprotected. The
-/// per-adapter permits are separate ([`permit_tunnel_dns`],
+/// off-tunnel DNS / LAN name-resolution blocks, the per-packet transport
+/// DNS block, the IPv4 kill switch and the inbound LAN-only accepts, held
+/// across every reconnect attempt of a connection session. Installed on
+/// the first attempt that reaches network setup and removed only when the
+/// session is torn down (explicit Disconnect); dropping them between
+/// attempts would open a leak window where traffic escapes over the
+/// physical adapter unprotected. The per-adapter permits are separate
+/// ([`permit_tunnel_dns`], [`permit_tunnel_dns_transport`],
 /// [`permit_tunnel_ipv4`]): each retry creates a fresh adapter with a new
 /// LUID, so they are reinstalled per attempt and dropped with the attempt —
 /// traffic fails closed while no tunnel exists.
 pub struct LeakBlocks {
     _v6: Ipv6BlockGuard,
     _dns: FilterGuard,
+    _dns_transport: FilterGuard,
     _v4: FilterGuard,
     _inbound: FilterGuard,
 }
@@ -491,15 +495,17 @@ pub struct LeakBlocks {
 pub struct LeakBlockOps {
     pub v6: Ipv6BlockOps,
     pub dns: FilterEngineOps,
+    pub dns_transport: FilterEngineOps,
     pub v4: FilterEngineOps,
     pub inbound: FilterEngineOps,
 }
 
-/// Production operations: the dynamic-session IPv6, DNS, IPv4 block and
-/// inbound accept engines.
+/// Production operations: the dynamic-session IPv6, DNS, transport DNS,
+/// IPv4 block and inbound accept engines.
 pub const WIN32_LEAK_OPS: LeakBlockOps = LeakBlockOps {
     v6: WIN32_IPV6_OPS,
     dns: WIN32_DNS_OPS,
+    dns_transport: WIN32_DNS_TRANSPORT_OPS,
     v4: WIN32_IPV4_OPS,
     inbound: WIN32_INBOUND_V4_OPS,
 };
@@ -518,10 +524,10 @@ fn install_leak_blocks_with_ops(
     server_port: u16,
     ops: LeakBlockOps,
 ) -> Result<LeakBlocks> {
-    // Install order: v6 first, then the DNS/LAN blocks, then the IPv4 kill
-    // switch, then the inbound LAN-only accepts. On a failure the earlier
-    // guards drop, closing their engines and removing their filters, so a
-    // partial install never stays behind.
+    // Install order: v6 first, then the DNS/LAN blocks, then the transport
+    // DNS block, then the IPv4 kill switch, then the inbound LAN-only
+    // accepts. On a failure the earlier guards drop, closing their engines
+    // and removing their filters, so a partial install never stays behind.
     let v6 = block_ipv6_with_ops(ops.v6)?;
     let dns = block_off_tunnel_dns_with_ops(ops.dns)?;
     // Debug builds only: the wfp-watch diagnostic poll is compiled out of
@@ -530,11 +536,13 @@ fn install_leak_blocks_with_ops(
     if std::env::var_os(WFP_WATCH_IDS_ENV).is_some() {
         spawn_dns_filter_watch(&dns.filter_ids);
     }
+    let dns_transport = block_off_tunnel_dns_transport_with_ops(ops.dns_transport)?;
     let v4 = block_ipv4_kill_switch_with_ops(server_ip, server_port, ops.v4)?;
     let inbound = install_plan(inbound_v4_filter_plan(), ops.inbound)?;
     Ok(LeakBlocks {
         _v6: v6,
         _dns: dns,
+        _dns_transport: dns_transport,
         _v4: v4,
         _inbound: inbound,
     })
@@ -744,6 +752,156 @@ pub const WIN32_DNS_PERMIT_OPS: FilterEngineOps = FilterEngineOps {
     add: add_filter_from_spec,
     close: close_engine,
 };
+
+// ---- Transport-layer DNS block (per-packet, OUTBOUND_TRANSPORT_V4/V6) ------
+//
+// The ALE connect layer authorizes FLOWS, not packets: once a flow is
+// authorized it never consults ALE again, so when the wintun adapter
+// vanishes mid-session (adapter loss at a reconnect) the resolver's
+// already-established DNS flows to the tunnel DNS servers keep sending, and
+// with the adapter gone the packets leave over the physical adapter —
+// observed in the e743c42 smoke, where established queries escaped out
+// Wi-Fi to the tunnel DNS servers milliseconds after adapter loss, answers
+// included. The transport layer evaluates EVERY outbound packet regardless
+// of flow state, so a block here closes the escape: UDP/TCP 53 is blocked
+// per packet on every interface, with loopback permitted for local
+// resolvers and the per-attempt tunnel-LUID permit above the block — the
+// same permit-beats-block pattern as the ALE plan, one layer down.
+//
+// Scope is exactly DNS port 53: DoT 853 and the LAN name-resolution ports
+// stay ALE-only (no established-flow escape of those has been observed;
+// covering them here is a one-line extension of [`transport_dns_ports`]
+// if that changes). IPv6 gets the same treatment as IPv4: the ALE v6
+// blanket block has the identical established-flow gap.
+//
+// Like the ALE plans, the block half is session-lifetime (no LUID
+// dependency, held across reconnects via [`LeakBlocks`]) and the permit
+// half is per-attempt (pinned to the attempt's adapter LUID, dropped with
+// the attempt — while no permit exists the blocks keep DNS packets off
+// every interface, fail closed).
+
+/// The transport layers the per-packet DNS block is installed on: v4 and
+/// v6 outbound transport, where every packet is evaluated.
+const TRANSPORT_DNS_LAYERS: [GUID; 2] = [
+    FWPM_LAYER_OUTBOUND_TRANSPORT_V4,
+    FWPM_LAYER_OUTBOUND_TRANSPORT_V6,
+];
+
+fn open_dns_transport_engine() -> Result<HANDLE> {
+    open_dynamic_session(
+        "rVPN DNS transport block",
+        "Dynamic session: per-packet DNS leak filters die with the client process",
+    )
+}
+
+fn open_dns_transport_permit_engine() -> Result<HANDLE> {
+    open_dynamic_session(
+        "rVPN DNS transport tunnel permit",
+        "Dynamic session: per-adapter per-packet DNS permit filters die with the connection attempt",
+    )
+}
+
+/// Production operations for the session-lifetime transport DNS block.
+pub const WIN32_DNS_TRANSPORT_OPS: FilterEngineOps = FilterEngineOps {
+    open: open_dns_transport_engine,
+    add: add_filter_from_spec,
+    close: close_engine,
+};
+
+/// Production operations for the per-attempt transport DNS tunnel permit
+/// (mirrors [`WIN32_DNS_PERMIT_OPS`]).
+pub const WIN32_DNS_TRANSPORT_PERMIT_OPS: FilterEngineOps = FilterEngineOps {
+    open: open_dns_transport_permit_engine,
+    add: add_filter_from_spec,
+    close: close_engine,
+};
+
+/// Install the session-lifetime per-packet DNS block: outbound UDP/TCP 53
+/// is blocked on every interface at the transport layer, with only the
+/// loopback permit above it. Held across reconnects; see [`LeakBlocks`].
+pub fn block_off_tunnel_dns_transport() -> Result<FilterGuard> {
+    block_off_tunnel_dns_transport_with_ops(WIN32_DNS_TRANSPORT_OPS)
+}
+
+fn block_off_tunnel_dns_transport_with_ops(ops: FilterEngineOps) -> Result<FilterGuard> {
+    install_plan(transport_dns_block_plan(), ops)
+}
+
+/// Install the per-attempt transport-layer tunnel permit: DNS packets
+/// (UDP/TCP 53) through the wintun adapter identified by `tunnel_luid` are
+/// permitted at a weight above the session transport block. Mirrors
+/// [`permit_tunnel_dns`]: installed per attempt, dropped with it.
+pub fn permit_tunnel_dns_transport(tunnel_luid: u64) -> Result<FilterGuard> {
+    permit_tunnel_dns_transport_with_ops(tunnel_luid, WIN32_DNS_TRANSPORT_PERMIT_OPS)
+}
+
+fn permit_tunnel_dns_transport_with_ops(
+    tunnel_luid: u64,
+    ops: FilterEngineOps,
+) -> Result<FilterGuard> {
+    install_plan(transport_dns_permit_plan(tunnel_luid), ops)
+}
+
+/// (protocol, remote port) pairs the per-packet block covers: plain DNS
+/// over UDP and TCP. DoT 853 is deliberately not here — see the section
+/// comment.
+fn transport_dns_ports() -> [(u8, u16); 2] {
+    [(IPPROTO_UDP.0 as u8, 53), (IPPROTO_TCP.0 as u8, 53)]
+}
+
+/// The session-lifetime transport plan: on each transport layer, the
+/// loopback permit at PERMIT_WEIGHT and one block per DNS (protocol, port)
+/// pair at BLOCK_WEIGHT. No filter is adapter-scoped, so the plan can be
+/// installed once and held across reconnects.
+fn transport_dns_block_plan() -> Vec<FilterSpec> {
+    let mut plan = Vec::new();
+    for layer in TRANSPORT_DNS_LAYERS {
+        plan.push(FilterSpec {
+            name: "rVPN DNS transport loopback permit",
+            description: "Allow loopback DNS packets while off-tunnel DNS is blocked per packet",
+            layer,
+            action: FWP_ACTION_PERMIT,
+            weight: PERMIT_WEIGHT,
+            conditions: vec![Condition::Loopback],
+        });
+        for (proto, port) in transport_dns_ports() {
+            plan.push(FilterSpec {
+                name: "rVPN DNS transport block",
+                description:
+                    "Block DNS packets off the tunnel per packet: ALE authorizes flows, so established resolver flows outlive the adapter",
+                layer,
+                action: FWP_ACTION_BLOCK,
+                weight: BLOCK_WEIGHT,
+                conditions: vec![Condition::Protocol(proto), Condition::RemotePort(port)],
+            });
+        }
+    }
+    plan
+}
+
+/// The per-attempt transport plan: on each transport layer, one tunnel-LUID
+/// permit per DNS (protocol, port) pair, scoped to the adapter this attempt
+/// created. Installed per attempt, never held across attempts.
+fn transport_dns_permit_plan(tunnel_luid: u64) -> Vec<FilterSpec> {
+    let mut plan = Vec::new();
+    for layer in TRANSPORT_DNS_LAYERS {
+        for (proto, port) in transport_dns_ports() {
+            plan.push(FilterSpec {
+                name: "rVPN DNS transport tunnel permit",
+                description: "Allow DNS packets through the wintun tunnel adapter only (per packet)",
+                layer,
+                action: FWP_ACTION_PERMIT,
+                weight: PERMIT_WEIGHT,
+                conditions: vec![
+                    Condition::LocalInterface(tunnel_luid),
+                    Condition::Protocol(proto),
+                    Condition::RemotePort(port),
+                ],
+            });
+        }
+    }
+    plan
+}
 
 // ---- IPv4 kill switch (outbound IPv4 blocked except tunnel, server, -----
 // ---- loopback and DHCP) --------------------------------------------------
@@ -1563,6 +1721,95 @@ mod tests {
         );
     }
 
+    // ---- transport-layer per-packet DNS block --------------------------------
+
+    /// The transport block must sit on BOTH outbound transport layers (v4
+    /// and v6): it is the per-packet backstop for established flows, which
+    /// never re-hit the ALE layers.
+    #[test]
+    fn transport_block_covers_both_transport_layers() {
+        let plan = transport_dns_block_plan();
+        for layer in TRANSPORT_DNS_LAYERS {
+            let blocks: Vec<&FilterSpec> = plan
+                .iter()
+                .filter(|f| f.action == FWP_ACTION_BLOCK && f.layer == layer)
+                .collect();
+            assert_eq!(
+                blocks.len(),
+                transport_dns_ports().len(),
+                "one block per DNS (protocol, port) pair on each transport layer"
+            );
+            for block in blocks {
+                assert!(
+                    block.conditions.contains(&Condition::RemotePort(53)),
+                    "transport block is scoped to DNS port 53"
+                );
+                assert!(
+                    !block
+                        .conditions
+                        .iter()
+                        .any(|c| matches!(c, Condition::LocalInterface(_))),
+                    "session transport block must not be adapter-scoped"
+                );
+                assert_eq!(block.weight, BLOCK_WEIGHT);
+            }
+            // Loopback stays permitted per packet on each layer, above the
+            // blocks, so local resolvers keep working.
+            let loopback = plan
+                .iter()
+                .find(|f| {
+                    f.layer == layer
+                        && f.action == FWP_ACTION_PERMIT
+                        && f.conditions == vec![Condition::Loopback]
+                })
+                .expect("each transport layer has a loopback permit");
+            assert!(loopback.weight > BLOCK_WEIGHT);
+        }
+    }
+
+    /// The per-attempt transport permit mirrors the ALE permit: one permit
+    /// per transport layer per DNS (protocol, port) pair, pinned to the
+    /// attempt's adapter LUID, at a weight above the transport block.
+    #[test]
+    fn transport_permit_outranks_block_and_is_attempt_scoped() {
+        let permits = transport_dns_permit_plan(TEST_TUNNEL_LUID);
+        assert_eq!(
+            permits.len(),
+            TRANSPORT_DNS_LAYERS.len() * transport_dns_ports().len()
+        );
+        for permit in &permits {
+            assert_eq!(permit.action, FWP_ACTION_PERMIT);
+            assert!(permit.weight > BLOCK_WEIGHT);
+            assert!(permit
+                .conditions
+                .contains(&Condition::LocalInterface(TEST_TUNNEL_LUID)));
+            assert!(permit.conditions.contains(&Condition::RemotePort(53)));
+        }
+        // Every permit sits on a transport layer, never on an ALE layer:
+        // the per-packet block can only be outranked at its own layer.
+        for permit in &permits {
+            assert!(TRANSPORT_DNS_LAYERS.contains(&permit.layer));
+        }
+    }
+
+    /// The session transport block installs and drops through the seam like
+    /// every other plan: all filters install on one engine, and the guard's
+    /// drop closes it exactly once.
+    #[test]
+    fn transport_guard_drop_removes_all_filters() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        DNS_ADDED.lock().unwrap().clear();
+        DNS_CLOSED.store(0, Ordering::SeqCst);
+        let expected = transport_dns_block_plan().len();
+        {
+            let guard = block_off_tunnel_dns_transport_with_ops(dns_test_ops(stub_add))
+                .expect("transport dns block installs");
+            assert_eq!(DNS_ADDED.lock().unwrap().len(), expected);
+            drop(guard);
+        }
+        assert_eq!(DNS_CLOSED.load(Ordering::SeqCst), 1);
+    }
+
     static SESSION_IPV4_CLOSED: AtomicUsize = AtomicUsize::new(0);
     static PERMIT_IPV4_CLOSED: AtomicUsize = AtomicUsize::new(0);
     static INBOUND_CLOSED: AtomicUsize = AtomicUsize::new(0);
@@ -1577,6 +1824,12 @@ mod tests {
 
     fn stub_inbound_close(_engine: HANDLE) {
         INBOUND_CLOSED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    static SESSION_DNS_TRANSPORT_CLOSED: AtomicUsize = AtomicUsize::new(0);
+
+    fn stub_session_dns_transport_close(_engine: HANDLE) {
+        SESSION_DNS_TRANSPORT_CLOSED.fetch_add(1, Ordering::SeqCst);
     }
 
     const TEST_SERVER_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
@@ -1594,6 +1847,7 @@ mod tests {
         IPV6_INSTALLED.store(0, Ordering::SeqCst);
         IPV6_CLOSED.store(0, Ordering::SeqCst);
         SESSION_DNS_CLOSED.store(0, Ordering::SeqCst);
+        SESSION_DNS_TRANSPORT_CLOSED.store(0, Ordering::SeqCst);
         PERMIT_DNS_CLOSED.store(0, Ordering::SeqCst);
         SESSION_IPV4_CLOSED.store(0, Ordering::SeqCst);
         PERMIT_IPV4_CLOSED.store(0, Ordering::SeqCst);
@@ -1603,6 +1857,7 @@ mod tests {
         let leak_ops = LeakBlockOps {
             v6: ipv6_test_ops(stub_ipv6_install_ok),
             dns: dns_test_ops_with_close(stub_add, stub_session_close),
+            dns_transport: dns_test_ops_with_close(stub_add, stub_session_dns_transport_close),
             v4: dns_test_ops_with_close(stub_add, stub_session_ipv4_close),
             inbound: dns_test_ops_with_close(stub_add, stub_inbound_close),
         };
@@ -1630,6 +1885,7 @@ mod tests {
         // ...but the session blocks must be untouched across the reconnect.
         assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 0);
         assert_eq!(SESSION_DNS_CLOSED.load(Ordering::SeqCst), 0);
+        assert_eq!(SESSION_DNS_TRANSPORT_CLOSED.load(Ordering::SeqCst), 0);
         assert_eq!(SESSION_IPV4_CLOSED.load(Ordering::SeqCst), 0);
 
         // Attempt 2: a fresh adapter with a new LUID gets its own permits;
@@ -1645,6 +1901,7 @@ mod tests {
         assert_eq!(IPV6_INSTALLED.load(Ordering::SeqCst), 1);
         assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 0);
         assert_eq!(SESSION_DNS_CLOSED.load(Ordering::SeqCst), 0);
+        assert_eq!(SESSION_DNS_TRANSPORT_CLOSED.load(Ordering::SeqCst), 0);
         assert_eq!(SESSION_IPV4_CLOSED.load(Ordering::SeqCst), 0);
         assert_eq!(INBOUND_CLOSED.load(Ordering::SeqCst), 0);
 
@@ -1653,6 +1910,7 @@ mod tests {
         drop(blocks);
         assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 1);
         assert_eq!(SESSION_DNS_CLOSED.load(Ordering::SeqCst), 1);
+        assert_eq!(SESSION_DNS_TRANSPORT_CLOSED.load(Ordering::SeqCst), 1);
         assert_eq!(SESSION_IPV4_CLOSED.load(Ordering::SeqCst), 1);
         assert_eq!(INBOUND_CLOSED.load(Ordering::SeqCst), 1);
     }
