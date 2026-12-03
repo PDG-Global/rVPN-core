@@ -34,8 +34,10 @@ impl zeroize::Zeroize for IdentityKey {
     fn zeroize(&mut self) {
         // ed25519-dalek's SigningKey does not implement Zeroize.
         // Replace with a freshly generated random key to overwrite memory.
-        let mut rng = rand::rngs::OsRng;
-        self.signing_key = SigningKey::generate(&mut rng);
+        let mut bytes = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+        self.signing_key = SigningKey::from_bytes(&bytes);
+        bytes.zeroize();
         self.verifying_key = self.signing_key.verifying_key();
     }
 }
@@ -48,7 +50,10 @@ impl IdentityKey {
         // Use from_entropy instead of thread_rng for better compatibility
         // thread_rng uses OsRng which may have initialization issues on some platforms
         let mut rng = rand::rngs::StdRng::from_entropy();
-        let signing_key = SigningKey::generate(&mut rng);
+        let mut bytes = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rng, &mut bytes);
+        let signing_key = SigningKey::from_bytes(&bytes);
+        bytes.zeroize();
         let verifying_key = signing_key.verifying_key();
         Self {
             signing_key,
@@ -143,19 +148,31 @@ impl IdentityKey {
 }
 
 /// X25519 key pair for key exchange
-#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct EphemeralKey {
     /// Private key
     pub private_key: X25519StaticSecret,
     /// Public key
-    #[zeroize(skip)]
     pub public_key: X25519PublicKey,
 }
+
+impl zeroize::Zeroize for EphemeralKey {
+    fn zeroize(&mut self) {
+        // x25519-dalek 3.x no longer implements Zeroize for StaticSecret;
+        // overwrite the key material by assignment instead.
+        self.private_key = X25519StaticSecret::from([0u8; 32]);
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for EphemeralKey {}
 
 impl EphemeralKey {
     /// Generate a new ephemeral key pair
     pub fn generate() -> Self {
-        let private_key = X25519StaticSecret::random_from_rng(rand::rngs::StdRng::from_entropy());
+        let mut rng = rand::rngs::StdRng::from_entropy();
+        let mut bytes = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rng, &mut bytes);
+        let private_key = X25519StaticSecret::from(bytes);
+        bytes.zeroize();
         let public_key = X25519PublicKey::from(&private_key);
         Self {
             private_key,
