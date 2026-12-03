@@ -4,6 +4,59 @@ All notable changes to rVPN are documented in this file.
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-12-03
+
+### Added
+
+- **Windows command-line client (beta).** The first Windows build of the
+  client: wintun TUN mode with the full encrypted tunnel, crash-safe route
+  and DNS cleanup, an IPv6 block, and a service skeleton for the coming
+  background-service split. (#40)
+- **Windows leak protection held across reconnects and against inbound
+  access.** The WFP block filters persist across reconnects instead of
+  reopening between attempts, and inbound traffic is restricted to the
+  local network while connected. (#47)
+- **Per-packet transport-layer block for off-tunnel DNS on Windows.**
+  During a reconnect, a DNS lookup already in progress can no longer leave
+  the tunnel: UDP/TCP port 53 is blocked at the transport layer for the
+  reconnect window. (#49)
+- **Server-side client admission control.** A deny-by-default allow-list
+  with a learn-then-enforce mode: the server can first observe which
+  client identities connect, then enforce the list. (#37, task #rVPN:#32)
+- **Ratchet v2 wire format.** Headers authenticate as additional
+  authenticated data and the ratchet commits only after verification. The
+  v2 format is negotiated per session, so mixed old/new client-server
+  pairs keep working; v1 is sunset in code. (docs: #38)
+- **The client verifies the server's signed identity-X25519 proof** from
+  the ServerHello, binding the encryption key to the server identity.
+  (#30)
+- **The configuration file refuses unknown keys and sections** at startup
+  instead of silently ignoring typos. (#43)
+
+### Fixed
+
+- **TLS on Windows uses the system root store** for certificate
+  verification. (#42)
+- **An identity mismatch never connects silently**: the strict-mode flags
+  are renamed for clarity, and a failure to persist the trust-on-first-use
+  pin fails the connection rather than continuing unpinned. (#34)
+- **Mobile DNS replies are verified**: UDP-forward replies are checked for
+  source, transaction ID and question before being accepted. (#33)
+- **The DNS UDP listener survives peer errors** instead of exiting after
+  the first malformed packet. (#15)
+
+### Changed
+
+- **The TLS stack is consolidated on rustls 0.23** and the rustls-acme
+  fork is retired. (#31)
+- **hickory-proto 0.24 → 0.26** (with the yanked spin 0.9.9 replaced).
+  (#32)
+- Dependency cleanup: the unused rustls-platform-verifier is removed.
+  (#35)
+- CI now gates Windows release builds: no `SSL_CERT_FILE` in the
+  environment, the WFP code compiles and tests in release mode, and debug
+  strings must not survive into the release binary. (#48)
+
 ## [1.3.9] — 2026-11-18
 
 ### Added
