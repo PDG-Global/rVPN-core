@@ -13,6 +13,13 @@ name: build
 #           via rustls-acme). Runs on Ubuntu, which also gives the
 #           Linux-side code paths a compile pass. Bump the floor and the
 #           workspace rust-version together.
+#   windows-release — the Windows gate: the cfg(windows) WFP/leak-block
+#           code never compiles on the macOS job, so this builds and tests
+#           rvpn-client --release on windows-latest with SSL_CERT_FILE
+#           provably unset (the release TLS path must stand on the Windows
+#           root store alone, PR #43) and fails if debug-only watch strings
+#           survive into the release binary (Thomas's manual zip check for
+#           the v0.1.0-beta.1 Windows beta, made permanent).
 #
 # Toolchain and cache actions match rvault CI.
 
@@ -54,3 +61,39 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: cargo check at MSRV
         run: cargo +1.88.0 check
+
+  windows-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rvpn
+    env:
+      # bindgen (via boring) needs libclang; the runner image carries LLVM.
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: SSL_CERT_FILE must be unset (release TLS uses the Windows root store)
+        shell: pwsh
+        run: |
+          if (Test-Path env:SSL_CERT_FILE) {
+            Write-Error "SSL_CERT_FILE is set ($env:SSL_CERT_FILE); the release build must not see it"
+            exit 1
+          }
+      - name: release tests (compiles the cfg(windows) WFP code the macOS job skips)
+        run: cargo test -p rvpn-client --lib --release
+      - name: release binary carries no debug-only watch strings
+        shell: pwsh
+        run: |
+          cargo build -p rvpn-client --release
+          $bytes = [System.IO.File]::ReadAllBytes("target\release\rvpn.exe")
+          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          foreach ($needle in @("RVPN_WFP_WATCH_IDS", "RVPN_ROUTE_DEBUG")) {
+            if ($text.Contains($needle)) {
+              Write-Error "debug-only string $needle found in release rvpn.exe"
+              exit 1
+            }
+          }
