@@ -350,8 +350,9 @@ enum Condition {
 struct FilterSpec {
     name: &'static str,
     description: &'static str,
-    /// ALE layer the filter is installed on (CONNECT_V4 for the outbound
-    /// plans, RECV_ACCEPT_V4 for the inbound LAN-only plan).
+    /// WFP layer the filter is installed on (ALE CONNECT_V4 / RECV_ACCEPT_V4
+    /// for the ALE plans, OUTBOUND_TRANSPORT_V4/V6 for the per-packet
+    /// transport plan).
     layer: GUID,
     action: FWP_ACTION_TYPE,
     weight: u64,
@@ -1739,11 +1740,38 @@ mod tests {
                 transport_dns_ports().len(),
                 "one block per DNS (protocol, port) pair on each transport layer"
             );
+            // Exactly {UDP 53, TCP 53}: a regression to UDP twice (or a
+            // missing protocol condition) must fail here, not pass on a
+            // port-only count.
+            let mut covered: Vec<(u8, u16)> = blocks
+                .iter()
+                .map(|f| {
+                    let proto = f
+                        .conditions
+                        .iter()
+                        .find_map(|c| match c {
+                            Condition::Protocol(p) => Some(*p),
+                            _ => None,
+                        })
+                        .expect("transport block has a protocol condition");
+                    let port = f
+                        .conditions
+                        .iter()
+                        .find_map(|c| match c {
+                            Condition::RemotePort(p) => Some(*p),
+                            _ => None,
+                        })
+                        .expect("transport block has a remote-port condition");
+                    (proto, port)
+                })
+                .collect();
+            covered.sort();
+            assert_eq!(
+                covered,
+                vec![(IPPROTO_TCP.0 as u8, 53), (IPPROTO_UDP.0 as u8, 53)],
+                "transport blocks cover exactly TCP 53 and UDP 53"
+            );
             for block in blocks {
-                assert!(
-                    block.conditions.contains(&Condition::RemotePort(53)),
-                    "transport block is scoped to DNS port 53"
-                );
                 assert!(
                     !block
                         .conditions
@@ -1812,6 +1840,7 @@ mod tests {
 
     static SESSION_IPV4_CLOSED: AtomicUsize = AtomicUsize::new(0);
     static PERMIT_IPV4_CLOSED: AtomicUsize = AtomicUsize::new(0);
+    static PERMIT_DNS_TRANSPORT_CLOSED: AtomicUsize = AtomicUsize::new(0);
     static INBOUND_CLOSED: AtomicUsize = AtomicUsize::new(0);
 
     fn stub_session_ipv4_close(_engine: HANDLE) {
@@ -1820,6 +1849,10 @@ mod tests {
 
     fn stub_permit_ipv4_close(_engine: HANDLE) {
         PERMIT_IPV4_CLOSED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn stub_permit_dns_transport_close(_engine: HANDLE) {
+        PERMIT_DNS_TRANSPORT_CLOSED.fetch_add(1, Ordering::SeqCst);
     }
 
     fn stub_inbound_close(_engine: HANDLE) {
@@ -1849,6 +1882,7 @@ mod tests {
         SESSION_DNS_CLOSED.store(0, Ordering::SeqCst);
         SESSION_DNS_TRANSPORT_CLOSED.store(0, Ordering::SeqCst);
         PERMIT_DNS_CLOSED.store(0, Ordering::SeqCst);
+        PERMIT_DNS_TRANSPORT_CLOSED.store(0, Ordering::SeqCst);
         SESSION_IPV4_CLOSED.store(0, Ordering::SeqCst);
         PERMIT_IPV4_CLOSED.store(0, Ordering::SeqCst);
         INBOUND_CLOSED.store(0, Ordering::SeqCst);
@@ -1862,6 +1896,8 @@ mod tests {
             inbound: dns_test_ops_with_close(stub_add, stub_inbound_close),
         };
         let dns_permit_ops = dns_test_ops_with_close(stub_add, stub_permit_close);
+        let dns_transport_permit_ops =
+            dns_test_ops_with_close(stub_add, stub_permit_dns_transport_close);
         let ipv4_permit_ops = dns_test_ops_with_close(stub_add, stub_permit_ipv4_close);
 
         let blocks = install_leak_blocks_with_ops(TEST_SERVER_IP, TEST_SERVER_PORT, leak_ops)
@@ -1876,11 +1912,16 @@ mod tests {
         // attempt ends they are dropped with it...
         let dns_permit1 =
             permit_tunnel_dns_with_ops(0xaaaa_aaaa, dns_permit_ops).expect("attempt-1 DNS permit");
+        let dns_transport_permit1 =
+            permit_tunnel_dns_transport_with_ops(0xaaaa_aaaa, dns_transport_permit_ops)
+                .expect("attempt-1 transport DNS permit");
         let ipv4_permit1 = permit_tunnel_ipv4_with_ops(0xaaaa_aaaa, ipv4_permit_ops)
             .expect("attempt-1 IPv4 permit");
         drop(ipv4_permit1);
+        drop(dns_transport_permit1);
         drop(dns_permit1);
         assert_eq!(PERMIT_DNS_CLOSED.load(Ordering::SeqCst), 1);
+        assert_eq!(PERMIT_DNS_TRANSPORT_CLOSED.load(Ordering::SeqCst), 1);
         assert_eq!(PERMIT_IPV4_CLOSED.load(Ordering::SeqCst), 1);
         // ...but the session blocks must be untouched across the reconnect.
         assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 0);
@@ -1892,11 +1933,16 @@ mod tests {
         // the session blocks are still not reinstalled or removed.
         let dns_permit2 =
             permit_tunnel_dns_with_ops(0xbbbb_bbbb, dns_permit_ops).expect("attempt-2 DNS permit");
+        let dns_transport_permit2 =
+            permit_tunnel_dns_transport_with_ops(0xbbbb_bbbb, dns_transport_permit_ops)
+                .expect("attempt-2 transport DNS permit");
         let ipv4_permit2 = permit_tunnel_ipv4_with_ops(0xbbbb_bbbb, ipv4_permit_ops)
             .expect("attempt-2 IPv4 permit");
         drop(ipv4_permit2);
+        drop(dns_transport_permit2);
         drop(dns_permit2);
         assert_eq!(PERMIT_DNS_CLOSED.load(Ordering::SeqCst), 2);
+        assert_eq!(PERMIT_DNS_TRANSPORT_CLOSED.load(Ordering::SeqCst), 2);
         assert_eq!(PERMIT_IPV4_CLOSED.load(Ordering::SeqCst), 2);
         assert_eq!(IPV6_INSTALLED.load(Ordering::SeqCst), 1);
         assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 0);
