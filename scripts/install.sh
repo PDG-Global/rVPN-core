@@ -35,7 +35,7 @@ RVPN_SIGN_NAMESPACE="rvpn-release"
 # Rollback floor: minimum acceptable release version. Bump at tag time
 # (same ceremony as CORE_VERSION). A genuinely signed OLD release served by bucket
 # write is refused because its signed manifest version is below this floor.
-RVPN_MIN_VERSION="1.3.9"
+RVPN_MIN_VERSION="1.4.0"
 VERIFIED_MANIFEST=""
 MANIFEST_DIR=""
 INSTALL_DIR="/usr/local/bin"
