@@ -739,7 +739,11 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         // that reaches network setup): the IPv6 fail-fast block, the
         // off-tunnel DNS blocks (UDP/TCP 53, TCP 853 — the resolver's smart
         // multi-homed path bypasses route policy, so routes cannot contain
-        // DNS), the LAN name-resolution blocks (LLMNR UDP 5355, mDNS
+        // DNS), the per-packet transport-layer DNS block (UDP/TCP 53 — ALE
+        // authorizes flows, not packets, so an established resolver flow
+        // would otherwise keep sending out the physical adapter for its
+        // whole lifetime after the tunnel adapter vanishes), the LAN
+        // name-resolution blocks (LLMNR UDP 5355, mDNS
         // UDP 5353, NetBIOS UDP 137 — no on-tunnel resolver, so no tunnel
         // permit; loopback is permitted) and the IPv4 kill switch (all
         // outbound IPv4 blocked except loopback, DHCP UDP 67/68 and exactly
@@ -764,6 +768,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     info!(
                         "Leak-protection blocks active for the session \
                          (IPv6 fail-fast; off-tunnel DNS UDP/TCP 53, TCP 853; \
+                         per-packet transport block for DNS UDP/TCP 53; \
                          LAN name resolution UDP 5355/5353/137 except loopback; \
                          IPv4 kill switch: only server, loopback and DHCP allowed, \
                          LAN blocked); held across reconnects, removed on Disconnect"
@@ -781,24 +786,28 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             }
         }
 
-        // Windows: per-attempt tunnel permits (DNS and IPv4) and the inbound
-        // tunnel-interface block. All three are scoped to THIS adapter's
-        // LUID, and each retry creates a fresh adapter with a new LUID, so
-        // they must be reinstalled per attempt; the inbound block closes the
-        // tunnel interface itself to inbound accepts, because the tunnel
-        // address sits inside RFC1918 10/8 and the session inbound LAN
-        // permits are not adapter-scoped — without it the server or any VPN
-        // peer (even forwarded from a pool wider than the client's own
-        // prefix) could open inbound connections to the client. All three
-        // are declared inside the attempt (before _route_guard, so reverse
-        // drop order rolls the routes back first) and are dropped with the
-        // attempt — while no permit exists the session blocks above keep DNS
-        // and IPv4 off every interface (fail closed), and between attempts
-        // no tunnel adapter exists so the inbound tunnel block has nothing
-        // to cover. Fail closed on install failure like every other setup
-        // step: retry instead of reporting connected with a live leak.
+        // Windows: per-attempt tunnel permits (DNS at the ALE layer, DNS at
+        // the transport layer, and IPv4) and the inbound tunnel-interface
+        // block. All four are scoped to THIS adapter's LUID, and each retry
+        // creates a fresh adapter with a new LUID, so they must be
+        // reinstalled per attempt; the inbound block closes the tunnel
+        // interface itself to inbound accepts, because the tunnel address
+        // sits inside RFC1918 10/8 and the session inbound LAN permits are
+        // not adapter-scoped — without it the server or any VPN peer (even
+        // forwarded from a pool wider than the client's own prefix) could
+        // open inbound connections to the client. The transport DNS permit
+        // is what keeps the tunnel's own DNS packets flowing under the
+        // per-packet transport block (the ALE permit alone does not cover
+        // that layer). All four are declared inside the attempt (before
+        // _route_guard, so reverse drop order rolls the routes back first)
+        // and are dropped with the attempt — while no permit exists the
+        // session blocks above keep DNS and IPv4 off every interface (fail
+        // closed), and between attempts no tunnel adapter exists so the
+        // inbound tunnel block has nothing to cover. Fail closed on install
+        // failure like every other setup step: retry instead of reporting
+        // connected with a live leak.
         #[cfg(windows)]
-        let (_dns_permit_guard, _ipv4_permit_guard, _inbound_tunnel_guard) = {
+        let (_dns_permit_guard, _dns_transport_permit_guard, _ipv4_permit_guard, _inbound_tunnel_guard) = {
             // Same retry path as every other setup step: a `?` here would
             // return out of run_tun and drop the leak blocks.
             let adapter_index = match tun_device.adapter_index() {
@@ -837,6 +846,20 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     continue;
                 }
             };
+            let dns_transport_permit = match crate::windows::wfp::permit_tunnel_dns_transport(tunnel_luid) {
+                Ok(g) => {
+                    info!("DNS packets permitted through the tunnel adapter per packet (transport layer, UDP/TCP 53)");
+                    g
+                }
+                Err(e) => {
+                    error!("WFP DNS transport tunnel permit failed ({:#}); the per-packet block would cut the tunnel's own DNS", e);
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
             let ipv4_permit = match crate::windows::wfp::permit_tunnel_ipv4(tunnel_luid) {
                 Ok(g) => {
                     info!("IPv4 permitted through the tunnel adapter (kill switch lifted for this LUID)");
@@ -865,7 +888,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     continue;
                 }
             };
-            (dns_permit, ipv4_permit, inbound_tunnel)
+            (dns_permit, dns_transport_permit, ipv4_permit, inbound_tunnel)
         };
 
         // Windows: pin the server host route, cover IPv4 (two /1s) and IPv6
