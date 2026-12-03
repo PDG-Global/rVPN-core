@@ -1,23 +1,43 @@
 //! WFP leak-protection filters owned by the rVPN service (slice 4 of the
 //! service split: the filters moved here from rvpn-client).
 //!
-//! The service runs as SYSTEM and installs every filter as **persistent**
-//! under rVPN's own WFP provider and sublayer: the filters survive the
-//! client process, the service process, and any crash of either — that is
+//! The service runs as SYSTEM and installs every filter as **non-dynamic**
+//! under rVPN's own WFP provider and sublayer (no FWPM session, so no
+//! FWPM_SESSION_FLAG_DYNAMIC): a non-dynamic filter survives the process
+//! that installed it and any crash of the client or the service — that is
 //! the point (fail closed: a crashed client no longer reopens the network,
 //! which the old client-owned dynamic sessions did). Nothing is fail-open:
-//! the blocks stay until an explicit `Disconnect` (delete by key) or a new
-//! boot (the volatile-registry boot marker in `boot.rs` is gone, so the
-//! service wipes every rVPN filter on its first start of the boot, before
-//! serving — a reboot always starts with an open network).
+//! a non-dynamic filter lives until an explicit delete (by key on
+//! `Disconnect` / attempt swap) or until the BFE service stops, which clears
+//! every non-dynamic filter — so a reboot always starts with an open
+//! network. The boot wipe (first service start of a boot, detected by the
+//! volatile-registry boot marker in `boot.rs`) is belt-and-braces on top of
+//! the BFE-stop semantics.
 //!
 //! Recovery hatch for a wedged machine: `rvpn-service --reset-filters`
-//! (admin) deletes every filter under the rVPN provider without touching
-//! anything else.
+//! (admin) deletes every filter carrying the rVPN provider key without
+//! touching anything else.
 //!
 //! The rVPN provider and sublayer are ensured at install time (idempotent):
 //! the sublayer sits at the top sublayer weight so no other product's
 //! filters in the shared universal sublayer can outrank rVPN's blocks.
+//!
+//! Filter keys are deterministic AND content-hashed ([`derive_key`]: a
+//! hash of the rVPN provider key, the plan name, the filter's index in its
+//! plan and a canonical serialization of the filter itself — layer, action,
+//! weight and every condition's value bytes, so the server IP+port and the
+//! tunnel LUID live in the key). Same content re-derives the same key
+//! (FwpmFilterAdd0's FWP_E_ALREADY_EXISTS is adopted, never duplicated);
+//! different content — a different server, a new attempt's LUID — is a
+//! different key.
+//!
+//! Because different content can never share a key, session start is
+//! wipe-then-install: [`install_leak_blocks`] first deletes every filter
+//! carrying the rVPN provider key (the same provider-enumeration wipe as
+//! the boot wipe), then installs. That covers the post-restart-in-same-boot
+//! case — the restarted service holds no keys while the old session's
+//! filters are still installed — and guarantees a new Connect to a
+//! different server never leaves the old server permitted.
 //!
 //! Lifetime within a connection session: the BLOCK plans (the IPv6 block,
 //! the DNS / LAN name-resolution blocks, the per-packet transport DNS
@@ -25,9 +45,9 @@
 //! once per `Connect` and held across every reconnect attempt — dropping
 //! them between attempts would open a leak window where traffic escapes
 //! over the physical adapter unprotected — and deleted only on
-//! `Disconnect` (or the boot wipe). The tunnel-LUID PERMITS are per-adapter
-//! instead: each retry creates a fresh wintun adapter with a new LUID, so
-//! they are installed per attempt ([`permit_tunnel_dns`],
+//! `Disconnect` (or the boot wipe / a BFE stop). The tunnel-LUID PERMITS
+//! are per-adapter instead: each retry creates a fresh wintun adapter with
+//! a new LUID, so they are installed per attempt ([`permit_tunnel_dns`],
 //! [`permit_tunnel_dns_transport`], [`permit_tunnel_ipv4`],
 //! [`block_tunnel_inbound`]) and the previous attempt's permits are deleted
 //! first (fail closed). While no permit exists the blocks keep traffic off
@@ -36,9 +56,9 @@
 use std::net::Ipv4Addr;
 use std::ptr;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use tracing::info;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{FWP_E_ALREADY_EXISTS, FWP_E_FILTER_NOT_FOUND, HANDLE};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_CONDITION_VALUE0,
     FWP_MATCH_FLAGS_ALL_SET, FWP_MATCH_EQUAL, FWP_UINT8, FWP_UINT16, FWP_UINT32, FWP_UINT64,
@@ -46,8 +66,7 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWPM_ACTION0, FWPM_CONDITION_FLAGS,
     FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL,
     FWPM_CONDITION_IP_REMOTE_ADDRESS,
-    FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0,
-    FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0,
+    FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
     FWPM_LAYER_OUTBOUND_TRANSPORT_V4, FWPM_LAYER_OUTBOUND_TRANSPORT_V6,
@@ -57,7 +76,6 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmProviderAdd0, FwpmSubLayerAdd0,
 };
 use windows::Win32::Networking::WinSock::{IPPROTO_TCP, IPPROTO_UDP};
-use windows::Win32::System::Com::CoCreateGuid;
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 use windows::core::GUID;
 
@@ -111,9 +129,10 @@ fn ensure_provider_and_sublayer(engine: HANDLE) -> Result<()> {
     };
     let err = unsafe { FwpmProviderAdd0(engine, &provider, None) };
     // FWP_E_ALREADY_EXISTS: the provider is already there — that is the
-    // steady state, not a failure.
-    if err != 0 && err != FWP_E_ALREADY_EXISTS {
-        bail!("FwpmProviderAdd0 failed: {}", windows::core::Error::from_win32());
+    // steady state, not a failure. Fwpm* calls return their status code
+    // directly, so report the code itself, never Error::from_win32().
+    if err != 0 && err != FWP_E_ALREADY_EXISTS.0 as u32 {
+        bail!("FwpmProviderAdd0 failed: 0x{err:08X}");
     }
 
     let sublayer_name = wide("rVPN blocks");
@@ -131,27 +150,120 @@ fn ensure_provider_and_sublayer(engine: HANDLE) -> Result<()> {
         ..Default::default()
     };
     let err = unsafe { FwpmSubLayerAdd0(engine, &sublayer, None) };
-    if err != 0 && err != FWP_E_ALREADY_EXISTS {
-        bail!("FwpmSubLayerAdd0 failed: {}", windows::core::Error::from_win32());
+    if err != 0 && err != FWP_E_ALREADY_EXISTS.0 as u32 {
+        bail!("FwpmSubLayerAdd0 failed: 0x{err:08X}");
     }
     Ok(())
 }
 
-/// FWP_E_ALREADY_EXISTS (0x80320009): provider/sublayer already installed.
-const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
-/// FWP_E_FILTER_NOT_FOUND (0x80320004): delete target already gone — the
-/// steady state for a repeated delete, tolerated by [`delete_filter_by_key`].
-const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0004;
-/// FWP_E_PROVIDER_NOT_FOUND (0x80320005): the rVPN provider does not exist,
-/// so there is nothing to enumerate — zero filters, not an error (tolerated
-/// by the wipe path).
-const FWP_E_PROVIDER_NOT_FOUND: u32 = 0x8032_0005;
+/// The provider key as a 'static target for FWPM_FILTER0.providerKey (the
+/// field is a pointer that must outlive FwpmFilterAdd0).
+static RVPN_PROVIDER_KEY_FOR_FILTER: GUID = RVPN_PROVIDER_KEY;
 
-/// Guard holding the WFP engine handle a plan was installed through. The
-/// filters are PERSISTENT: dropping the guard closes only the engine
-/// handle — the filters stay until an explicit [`FilterGuard::delete`]
-/// (Disconnect / attempt swap) or the boot wipe. Process death changes
-/// nothing, which is exactly the crash-safety this module exists for.
+/// Plan names fed to [`derive_key`]: stable per plan, so a service restart
+/// within a boot re-derives the same keys and adopts its own previous
+/// filters instead of piling up duplicates. The legacy full-DNS plan
+/// ("dns", [`block_dns`]) is never mixed with the split block/permit API in
+/// one session, so its keys cannot collide with "dns-block"/"dns-permit".
+const PLAN_IPV6_BLOCK: &str = "ipv6-block";
+const PLAN_DNS: &str = "dns";
+const PLAN_DNS_BLOCK: &str = "dns-block";
+const PLAN_DNS_PERMIT: &str = "dns-permit";
+const PLAN_DNS_TRANSPORT_BLOCK: &str = "dns-transport-block";
+const PLAN_DNS_TRANSPORT_PERMIT: &str = "dns-transport-permit";
+const PLAN_IPV4_BLOCK: &str = "ipv4-block";
+const PLAN_IPV4_PERMIT: &str = "ipv4-permit";
+const PLAN_INBOUND_V4: &str = "inbound-v4";
+const PLAN_INBOUND_TUNNEL_BLOCK: &str = "inbound-tunnel-block";
+
+/// Derive the stable key of filter `index` in plan `plan`: FNV-1a-128 over
+/// the rVPN provider key (the namespace), the plan name, the filter index
+/// and a canonical serialization of the filter's content — layer, action
+/// type, weight, and each condition's discriminant plus value bytes. The
+/// content matters: namespace+plan+index alone would give the kill-switch's
+/// server permit the same key for two different servers, and adopting the
+/// stale filter would keep permitting the OLD server while the new one
+/// stays blocked. With the content in the hash, identical re-installs
+/// re-derive the same key (adopted via FWP_E_ALREADY_EXISTS, never
+/// duplicated) and a different server or attempt LUID is a different key
+/// (cleared by the pre-install wipe, see the module doc). FNV-1a is no
+/// cryptographic hash, but the needs here are modest: a few dozen filters
+/// per boot and same-input reproducibility.
+fn derive_key(plan: &str, index: u32, spec: &FilterSpec) -> GUID {
+    const FNV_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const FNV_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u128;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+    mix(&RVPN_PROVIDER_KEY.to_u128().to_le_bytes());
+    mix(plan.as_bytes());
+    mix(&index.to_le_bytes());
+    mix(&spec.layer.to_u128().to_le_bytes());
+    mix(&spec.action.0.to_le_bytes());
+    mix(&spec.weight.to_le_bytes());
+    for condition in &spec.conditions {
+        match condition {
+            Condition::Loopback => mix(&[0]),
+            Condition::Protocol(proto) => {
+                mix(&[1]);
+                mix(&[*proto]);
+            }
+            Condition::RemotePort(port) => {
+                mix(&[2]);
+                mix(&port.to_le_bytes());
+            }
+            Condition::LocalPort(port) => {
+                mix(&[3]);
+                mix(&port.to_le_bytes());
+            }
+            Condition::LocalInterface(luid) => {
+                mix(&[4]);
+                mix(&luid.to_le_bytes());
+            }
+            Condition::RemoteAddrV4(ip) => {
+                mix(&[5]);
+                mix(&ip.octets());
+            }
+            Condition::RemoteV4Net(net, prefix) => {
+                mix(&[6]);
+                mix(&net.octets());
+                mix(&[*prefix]);
+            }
+            Condition::RemoteV6Net(addr, prefix) => {
+                mix(&[7]);
+                mix(addr);
+                mix(&[*prefix]);
+            }
+        }
+    }
+    GUID::from_u128(hash)
+}
+
+/// Interpret an FwpmFilterAdd0 result: Ok(false) = freshly installed,
+/// Ok(true) = FWP_E_ALREADY_EXISTS, i.e. a filter with this exact key —
+/// hence identical content — is already installed (a leftover that
+/// survived the pre-install wipe, or a repeated per-attempt install) and
+/// is adopted: it is still tracked for delete. Any other code is an error
+/// carrying the code itself (Fwpm* returns the status directly;
+/// Error::from_win32() would report an unrelated last-error).
+fn check_add_result(err: u32) -> Result<bool> {
+    match err {
+        0 => Ok(false),
+        e if e == FWP_E_ALREADY_EXISTS.0 as u32 => Ok(true),
+        e => bail!("FwpmFilterAdd0 failed: 0x{e:08X}"),
+    }
+}
+
+/// Guard holding the WFP engine handle the IPv6 block was installed
+/// through. The filters are NON-DYNAMIC: dropping the guard closes only the
+/// engine handle — the filters stay until an explicit
+/// [`Ipv6BlockGuard::delete`] (Disconnect / boot wipe) or a BFE stop.
+/// Process death changes nothing, which is exactly the crash-safety this
+/// module exists for.
 pub struct Ipv6BlockGuard {
     engine: HANDLE,
     ops: Ipv6BlockOps,
@@ -171,7 +283,7 @@ impl Drop for Ipv6BlockGuard {
     fn drop(&mut self) {
         (self.ops.close)(self.engine);
         info!(
-            "IPv6 block: engine handle closed; {} persistent filters remain until explicit delete",
+            "IPv6 block: engine handle closed; {} non-dynamic filters remain until explicit delete or BFE stop",
             self.filter_keys.len()
         );
     }
@@ -189,7 +301,7 @@ pub struct Ipv6BlockOps {
     close: fn(HANDLE),
 }
 
-/// Production operations: persistent-engine open, the permit+block filter
+/// Production operations: session-less engine open, the permit+block filter
 /// plan, delete-by-key, FwpmEngineClose0.
 pub const WIN32_IPV6_OPS: Ipv6BlockOps = Ipv6BlockOps {
     open: open_ipv6_engine,
@@ -219,15 +331,15 @@ fn block_ipv6_with_ops(ops: Ipv6BlockOps) -> Result<Ipv6BlockGuard> {
 }
 
 fn open_ipv6_engine() -> Result<HANDLE> {
-    open_persistent_engine("rVPN IPv6 block")
+    open_engine("rVPN IPv6 block")
 }
 
 /// Open a WFP engine handle with NO session (and in particular no
-/// FWPM_SESSION_FLAG_DYNAMIC): filters added through it are persistent and
-/// survive the handle, the process, and a crash of either the client or the
-/// service. Deletion is explicit (by key, or by provider enumeration in the
-/// boot wipe / `--reset-filters`).
-fn open_persistent_engine(name: &str) -> Result<HANDLE> {
+/// FWPM_SESSION_FLAG_DYNAMIC): filters added through it are non-dynamic —
+/// they survive the handle, the process, and a crash of either the client
+/// or the service. Deletion is explicit (by key, or by the boot wipe /
+/// `--reset-filters`); a BFE stop clears every non-dynamic filter.
+fn open_engine(name: &str) -> Result<HANDLE> {
     let engine = open_raw_engine(name)?;
     // Every install handle needs the provider and sublayer to exist; once
     // per engine open, never per filter.
@@ -253,94 +365,105 @@ fn open_raw_engine(name: &str) -> Result<HANDLE> {
     };
     check(err, "FwpmEngineOpen0")?;
     info!(
-        "WFP engine '{}' opened (handle {:?}); filters will be persistent",
+        "WFP engine '{}' opened (handle {:?}); filters added through it will be non-dynamic",
         name, engine
     );
     Ok(engine)
 }
 
-fn install_filters(engine: HANDLE) -> Result<Vec<GUID>> {
-    // Permit loopback v6 at the top weight on both layers, then block the
-    // rest just below it. Returns the generated key of every installed
-    // filter (persistent filters are deleted by key, never by engine close).
-    let mut keys = Vec::new();
+/// The session-lifetime IPv6 plan: on each BLOCK_LAYERS layer the loopback
+/// permit at PERMIT_WEIGHT and the catch-all block just below it, plus — on
+/// the inbound layer only — the fe80::/10 link-local permit. Expressed as
+/// FilterSpecs like every other plan, so the install path (deterministic
+/// keys, partial-install rollback) is shared.
+fn ipv6_block_plan() -> Vec<FilterSpec> {
+    let mut plan = Vec::new();
     for layer in BLOCK_LAYERS {
-        let mut conditions = [FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_FLAGS,
-            matchType: FWP_MATCH_FLAGS_ALL_SET,
-            conditionValue: {
-                let mut v = FWP_CONDITION_VALUE0 {
-                    r#type: FWP_UINT32,
-                    ..Default::default()
-                };
-                v.Anonymous.uint32 = windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_FLAG_IS_LOOPBACK;
-                v
-            },
-        }];
-        keys.push(add_filter(
-            engine,
+        plan.push(FilterSpec {
+            name: "rVPN IPv6 loopback permit",
+            description: "Allow ::1 traffic while IPv6 is blocked (local IPC)",
             layer,
-            "rVPN IPv6 loopback permit",
-            "Allow ::1 traffic while IPv6 is blocked (local IPC)",
-            FWP_ACTION_PERMIT,
-            PERMIT_WEIGHT,
-            conditions.as_mut_ptr(),
-            1,
-        )?);
-
+            action: FWP_ACTION_PERMIT,
+            weight: PERMIT_WEIGHT,
+            conditions: vec![Condition::Loopback],
+        });
         // Inbound link-local permit (Thomas's inbound LAN-only rule): LAN
         // services reachable over fe80::/10 keep working while the rest of
-        // inbound v6 is blocked below. The box keeps the condition value
-        // alive until FwpmFilterAdd0 has copied it (synchronous call).
+        // inbound v6 is blocked below.
         // Note (Thomas): duplicate-address checks from other devices source
         // from :: (the unspecified address), not fe80::/10, so they hit the
         // block below. Harmless — our own DAD is outbound — but a capture
         // shows them blocked; don't read them as a leak.
         if layer == FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6 {
-            let mut link_local = Box::new(FWP_V6_ADDR_AND_MASK {
-                addr: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                prefixLength: 10,
-            });
-            let mut link_conditions = [FWPM_FILTER_CONDITION0 {
-                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                matchType: FWP_MATCH_EQUAL,
-                conditionValue: {
-                    let mut v = FWP_CONDITION_VALUE0 {
-                        r#type: FWP_V6_ADDR_MASK,
-                        ..Default::default()
-                    };
-                    v.Anonymous.v6AddrMask = &mut *link_local;
-                    v
-                },
-            }];
-            keys.push(add_filter(
-                engine,
+            plan.push(FilterSpec {
+                name: "rVPN IPv6 link-local inbound permit",
+                description:
+                    "Allow inbound IPv6 from link-local sources while IPv6 is blocked (LAN services)",
                 layer,
-                "rVPN IPv6 link-local inbound permit",
-                "Allow inbound IPv6 from link-local sources while IPv6 is blocked (LAN services)",
-                FWP_ACTION_PERMIT,
-                PERMIT_WEIGHT,
-                link_conditions.as_mut_ptr(),
-                1,
-            )?);
+                action: FWP_ACTION_PERMIT,
+                weight: PERMIT_WEIGHT,
+                conditions: vec![Condition::RemoteV6Net(
+                    [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    10,
+                )],
+            });
         }
-
-        keys.push(add_filter(
-            engine,
+        plan.push(FilterSpec {
+            name: "rVPN IPv6 block",
+            description: "Fail-fast block: server assigned no IPv6 lease",
             layer,
-            "rVPN IPv6 block",
-            "Fail-fast block: server assigned no IPv6 lease",
-            FWP_ACTION_BLOCK,
-            BLOCK_WEIGHT,
-            ptr::null_mut(),
-            0,
-        )?);
+            action: FWP_ACTION_BLOCK,
+            weight: BLOCK_WEIGHT,
+            conditions: vec![],
+        });
+    }
+    plan
+}
+
+/// Install the IPv6 plan. Returns the key of every installed filter, in
+/// install order (non-dynamic filters are deleted by key, never by engine
+/// close).
+fn install_filters(engine: HANDLE) -> Result<Vec<GUID>> {
+    install_filters_with(engine, add_filter_from_spec, delete_filter_by_key)
+}
+
+/// Same contract as [`install_plan`]: deterministic keys, and a partial
+/// install is rolled back by key — non-dynamic filters survive the engine
+/// close, so a failure must not leave a half-installed block behind.
+fn install_filters_with(
+    engine: HANDLE,
+    add: fn(HANDLE, &FilterSpec, GUID) -> Result<GUID>,
+    delete: fn(HANDLE, GUID) -> Result<()>,
+) -> Result<Vec<GUID>> {
+    let plan = ipv6_block_plan();
+    let mut keys = Vec::with_capacity(plan.len());
+    for (index, filter) in plan.iter().enumerate() {
+        let key = derive_key(PLAN_IPV6_BLOCK, index as u32, filter);
+        match add(engine, filter, key) {
+            Ok(key) => keys.push(key),
+            Err(e) => {
+                let _ = delete_keys_with_ops(engine, &keys, delete);
+                return Err(e);
+            }
+        }
     }
     Ok(keys)
 }
 
-fn add_filter(
-    engine: HANDLE,
+/// A fully built FWPM_FILTER0 with the wide strings its displayData points
+/// at held alongside, so the struct is inspectable (tests assert every
+/// filter carries the rVPN provider and sublayer) and the pointers stay
+/// valid until FwpmFilterAdd0 has copied the filter (synchronous call).
+struct BuiltFilter {
+    filter: FWPM_FILTER0,
+    _name_w: Vec<u16>,
+    _desc_w: Vec<u16>,
+}
+
+/// Build the FWPM_FILTER0 for one filter: the caller's deterministic key,
+/// the rVPN provider (a 'static pointer) and sublayer. Pure — no FFI.
+fn build_fwpm_filter(
+    key: GUID,
     layer: GUID,
     name: &str,
     description: &str,
@@ -348,22 +471,18 @@ fn add_filter(
     weight: u64,
     conditions: *mut FWPM_FILTER_CONDITION0,
     num_conditions: u32,
-) -> Result<GUID> {
+) -> BuiltFilter {
     let name_w = wide(name);
     let desc_w = wide(description);
-    let key = unsafe { CoCreateGuid() }.context("CoCreateGuid failed")?;
-
     let filter = FWPM_FILTER0 {
         filterKey: key,
         displayData: FWPM_DISPLAY_DATA0 {
             name: windows::core::PWSTR(name_w.as_ptr() as *mut u16),
             description: windows::core::PWSTR(desc_w.as_ptr() as *mut u16),
         },
-        // providerKey is passed by pointer; the pointer must outlive
-        // FwpmFilterAdd0, so leak one small box per filter (same accepted
-        // pattern as uint64_weight). The provider key is what the boot wipe
-        // and --reset-filters enumerate by.
-        providerKey: Box::leak(Box::new(RVPN_PROVIDER_KEY)),
+        // The provider key is what the boot wipe and --reset-filters
+        // enumerate by; the pointer targets a 'static.
+        providerKey: std::ptr::from_ref(&RVPN_PROVIDER_KEY_FOR_FILTER).cast_mut(),
         layerKey: layer,
         subLayerKey: RVPN_SUBLAYER_KEY,
         weight: uint64_weight(weight),
@@ -375,14 +494,53 @@ fn add_filter(
         },
         ..Default::default()
     };
-    // The runtime id is not requested: persistent filters are addressed by
-    // their key.
-    let err = unsafe { FwpmFilterAdd0(engine, &filter, None, None) };
-    check(err, "FwpmFilterAdd0")?;
-    info!(
-        "WFP filter '{}' installed (key {:?}, engine {:?})",
-        name, key, engine
+    BuiltFilter {
+        filter,
+        _name_w: name_w,
+        _desc_w: desc_w,
+    }
+}
+
+/// Add one filter under the rVPN provider/sublayer with the given
+/// (deterministic) key. FWP_E_ALREADY_EXISTS — the key is already installed,
+/// the steady state after a service restart within a boot — is adopted, not
+/// an error: the existing filter is kept and the key is still returned for
+/// tracking.
+fn add_filter(
+    engine: HANDLE,
+    layer: GUID,
+    name: &str,
+    description: &str,
+    action_type: FWP_ACTION_TYPE,
+    weight: u64,
+    conditions: *mut FWPM_FILTER_CONDITION0,
+    num_conditions: u32,
+    key: GUID,
+) -> Result<GUID> {
+    let built = build_fwpm_filter(
+        key,
+        layer,
+        name,
+        description,
+        action_type,
+        weight,
+        conditions,
+        num_conditions,
     );
+    // The runtime id is not requested: non-dynamic filters are addressed by
+    // their key.
+    let err = unsafe { FwpmFilterAdd0(engine, &built.filter, None, None) };
+    if check_add_result(err)? {
+        info!(
+            "WFP filter '{}' already installed (key {:?}); adopting it",
+            name, key
+        );
+    } else {
+        info!(
+            "WFP filter '{}' installed (key {:?}, engine {:?})",
+            name, key, engine
+        );
+    }
     Ok(key)
 }
 
@@ -406,9 +564,10 @@ fn add_filter(
 // tunnel-LUID permit: the block applies on every interface and the shared
 // loopback permit is their only carve-out.
 //
-// Like every plan in this module, the filters are persistent: they survive
+// Like every plan in this module, the filters are non-dynamic: they survive
 // the engine handle and the process, and are removed only by an explicit
-// delete (by key on Disconnect, or by the boot wipe / --reset-filters).
+// delete (by key on Disconnect, or by the boot wipe / --reset-filters) or a
+// BFE stop.
 
 /// One WFP condition in a form unit tests can inspect without the FFI
 /// structs; converted to FWPM_FILTER_CONDITION0 at install time.
@@ -430,6 +589,10 @@ enum Condition {
     /// FWPM_CONDITION_IP_REMOTE_ADDRESS within the IPv4 net (addr + prefix
     /// mask; FWP_V4_ADDR_MASK). Used by the inbound LAN-only permits.
     RemoteV4Net(Ipv4Addr, u8),
+    /// FWPM_CONDITION_IP_REMOTE_ADDRESS within the IPv6 net (addr bytes +
+    /// prefix length; FWP_V6_ADDR_MASK). Used by the IPv6 link-local
+    /// inbound permit.
+    RemoteV6Net([u8; 16], u8),
 }
 
 /// One filter of a block plan, inspectable by tests.
@@ -454,15 +617,16 @@ struct FilterSpec {
 #[derive(Clone, Copy)]
 pub struct FilterEngineOps {
     open: fn() -> Result<HANDLE>,
-    /// Adds the filter and returns its generated key (persistent filters
-    /// are addressed by key; the runtime id is never used).
-    add: fn(HANDLE, &FilterSpec) -> Result<GUID>,
+    /// Adds the filter under the given deterministic, content-hashed key
+    /// ([`derive_key`]) and returns that key. FWP_E_ALREADY_EXISTS (the key
+    /// is already installed) is adopted, not an error.
+    add: fn(HANDLE, &FilterSpec, GUID) -> Result<GUID>,
     /// Deletes one filter by key; must tolerate the key being already gone.
     delete: fn(HANDLE, GUID) -> Result<()>,
     close: fn(HANDLE),
 }
 
-/// Production operations: persistent engine, FwpmFilterAdd0,
+/// Production operations: session-less engine, FwpmFilterAdd0,
 /// FwpmFilterDeleteByKey0, FwpmEngineClose0.
 pub const WIN32_DNS_OPS: FilterEngineOps = FilterEngineOps {
     open: open_dns_engine,
@@ -473,9 +637,9 @@ pub const WIN32_DNS_OPS: FilterEngineOps = FilterEngineOps {
 
 /// Guard holding a filter-engine handle (DNS block, IPv4 kill switch or a
 /// per-attempt permit) and the keys of the filters installed through it.
-/// The filters are PERSISTENT: dropping the guard closes only the engine
+/// The filters are NON-DYNAMIC: dropping the guard closes only the engine
 /// handle — the filters stay until an explicit [`FilterGuard::delete`]
-/// (Disconnect / attempt swap) or the boot wipe.
+/// (Disconnect / attempt swap), the boot wipe, or a BFE stop.
 pub struct FilterGuard {
     engine: HANDLE,
     ops: FilterEngineOps,
@@ -495,7 +659,7 @@ impl Drop for FilterGuard {
     fn drop(&mut self) {
         (self.ops.close)(self.engine);
         info!(
-            "WFP engine handle closed; {} persistent filters remain until explicit delete",
+            "WFP engine handle closed; {} non-dynamic filters remain until explicit delete or BFE stop",
             self.filter_keys.len()
         );
     }
@@ -515,7 +679,7 @@ pub fn block_dns(tunnel_luid: u64) -> Result<FilterGuard> {
 }
 
 fn block_dns_with_ops(tunnel_luid: u64, ops: FilterEngineOps) -> Result<FilterGuard> {
-    install_plan(dns_filter_plan(tunnel_luid), ops)
+    install_plan(PLAN_DNS, dns_filter_plan(tunnel_luid), ops)
 }
 
 /// Install the session-lifetime DNS leak blocks: the loopback permit, the
@@ -527,7 +691,7 @@ pub fn block_off_tunnel_dns() -> Result<FilterGuard> {
 }
 
 fn block_off_tunnel_dns_with_ops(ops: FilterEngineOps) -> Result<FilterGuard> {
-    install_plan(dns_block_filter_plan(), ops)
+    install_plan(PLAN_DNS_BLOCK, dns_block_filter_plan(), ops)
 }
 
 /// Install the per-attempt tunnel permit: DNS to port 53/853 through the
@@ -541,19 +705,26 @@ pub fn permit_tunnel_dns(tunnel_luid: u64) -> Result<FilterGuard> {
 }
 
 fn permit_tunnel_dns_with_ops(tunnel_luid: u64, ops: FilterEngineOps) -> Result<FilterGuard> {
-    install_plan(dns_tunnel_permit_plan(tunnel_luid), ops)
+    install_plan(PLAN_DNS_PERMIT, dns_tunnel_permit_plan(tunnel_luid), ops)
 }
 
-fn install_plan(plan: Vec<FilterSpec>, ops: FilterEngineOps) -> Result<FilterGuard> {
+/// Install a filter plan through one engine. `plan_name` scopes the
+/// content-hashed [`derive_key`] keys to the plan. On a failure the filters
+/// installed so far are deleted by key before the error is returned:
+/// non-dynamic filters survive the engine close, so a partial install must
+/// not stay behind.
+fn install_plan(
+    plan_name: &'static str,
+    plan: Vec<FilterSpec>,
+    ops: FilterEngineOps,
+) -> Result<FilterGuard> {
     let engine = (ops.open)()?;
     let mut filter_keys = Vec::with_capacity(plan.len());
-    for filter in &plan {
-        match (ops.add)(engine, filter) {
+    for (index, filter) in plan.iter().enumerate() {
+        let key = derive_key(plan_name, index as u32, filter);
+        match (ops.add)(engine, filter, key) {
             Ok(key) => filter_keys.push(key),
             Err(e) => {
-                // Partial install must not stay behind: the filters are
-                // persistent (closing the engine removes nothing), so the
-                // keys installed so far are deleted first, best effort.
                 let _ = delete_keys_with_ops(engine, &filter_keys, ops.delete);
                 (ops.close)(engine);
                 return Err(e);
@@ -614,8 +785,9 @@ impl LeakBlocks {
     }
 }
 
-/// Operations behind the four block engines, injectable for tests (same
-/// seam style as [`Ipv6BlockOps`]/[`FilterEngineOps`]).
+/// Operations behind the five block engines plus the pre-install wipe,
+/// injectable for tests (same seam style as [`Ipv6BlockOps`]/
+/// [`FilterEngineOps`]).
 #[derive(Clone, Copy)]
 pub struct LeakBlockOps {
     pub v6: Ipv6BlockOps,
@@ -623,23 +795,33 @@ pub struct LeakBlockOps {
     pub dns_transport: FilterEngineOps,
     pub v4: FilterEngineOps,
     pub inbound: FilterEngineOps,
+    /// Provider-enumeration wipe run BEFORE any install: with
+    /// content-hashed keys a previous session's filters (a different
+    /// server's permit, a dead attempt's LUID permits) have different keys
+    /// than their replacements, so installing over leftovers would keep the
+    /// old server permitted next to the new one. Wiping first starts every
+    /// Connect from a fresh slate — the post-restart-in-same-boot case,
+    /// where the service holds no keys but the old filters are still there.
+    pub wipe: WipeOps,
 }
 
-/// Production operations: the persistent IPv6, DNS, transport DNS, IPv4
-/// block and inbound accept engines.
+/// Production operations: the session-less IPv6, DNS, transport DNS, IPv4
+/// block and inbound accept engines, plus the provider-enumeration wipe.
 pub const WIN32_LEAK_OPS: LeakBlockOps = LeakBlockOps {
     v6: WIN32_IPV6_OPS,
     dns: WIN32_DNS_OPS,
     dns_transport: WIN32_DNS_TRANSPORT_OPS,
     v4: WIN32_IPV4_OPS,
     inbound: WIN32_INBOUND_V4_OPS,
+    wipe: WIN32_WIPE_OPS,
 };
 
 /// Install the session-lifetime leak-protection blocks. `server_ip` and
 /// `server_port` pin the IPv4 kill switch's server permit: exactly that
 /// address+port stays reachable off-tunnel so the tunnel can (re)connect
-/// while everything else is blocked. Runs as the service (SYSTEM), which is
-/// the level WFP filter add requires.
+/// while everything else is blocked. Any pre-existing rVPN filters are
+/// wiped first (fresh slate — see [`LeakBlockOps::wipe`]). Runs as the
+/// service (SYSTEM), which is the level WFP filter add requires.
 pub fn install_leak_blocks(server_ip: Ipv4Addr, server_port: u16) -> Result<LeakBlocks> {
     install_leak_blocks_with_ops(server_ip, server_port, WIN32_LEAK_OPS)
 }
@@ -649,9 +831,15 @@ fn install_leak_blocks_with_ops(
     server_port: u16,
     ops: LeakBlockOps,
 ) -> Result<LeakBlocks> {
+    // Fresh slate first: content-hashed keys mean a stale filter can never
+    // share its replacement's key, so leftovers from a previous session
+    // must be deleted, not adopted. A wipe failure aborts the Connect:
+    // installing over an unknown leftover set could leave the old server
+    // permitted.
+    wipe_all_rvpn_filters_with_ops(ops.wipe)?;
     // Install order: v6 first, then the DNS/LAN blocks, then the transport
     // DNS block, then the IPv4 kill switch, then the inbound LAN-only
-    // accepts. On a failure the earlier plans' persistent filters are
+    // accepts. On a failure the earlier plans' non-dynamic filters are
     // deleted by key (dropping a guard only closes its engine), so a
     // partial install never stays behind.
     let v6 = block_ipv6_with_ops(ops.v6)?;
@@ -679,7 +867,7 @@ fn install_leak_blocks_with_ops(
             return Err(e);
         }
     };
-    let inbound = match install_plan(inbound_v4_filter_plan(), ops.inbound) {
+    let inbound = match install_plan(PLAN_INBOUND_V4, inbound_v4_filter_plan(), ops.inbound) {
         Ok(guard) => guard,
         Err(e) => {
             let _ = v4.delete();
@@ -803,11 +991,11 @@ fn lan_name_resolution_ports() -> [(u8, u16); 3] {
 }
 
 fn open_dns_engine() -> Result<HANDLE> {
-    open_persistent_engine("rVPN DNS block")
+    open_engine("rVPN DNS block")
 }
 
 fn open_dns_permit_engine() -> Result<HANDLE> {
-    open_persistent_engine("rVPN DNS tunnel permit")
+    open_engine("rVPN DNS tunnel permit")
 }
 
 /// Production operations for the per-attempt tunnel permit: its own engine
@@ -855,11 +1043,11 @@ const TRANSPORT_DNS_LAYERS: [GUID; 2] = [
 ];
 
 fn open_dns_transport_engine() -> Result<HANDLE> {
-    open_persistent_engine("rVPN DNS transport block")
+    open_engine("rVPN DNS transport block")
 }
 
 fn open_dns_transport_permit_engine() -> Result<HANDLE> {
-    open_persistent_engine("rVPN DNS transport tunnel permit")
+    open_engine("rVPN DNS transport tunnel permit")
 }
 
 /// Production operations for the session-lifetime transport DNS block.
@@ -887,7 +1075,7 @@ pub fn block_off_tunnel_dns_transport() -> Result<FilterGuard> {
 }
 
 fn block_off_tunnel_dns_transport_with_ops(ops: FilterEngineOps) -> Result<FilterGuard> {
-    install_plan(transport_dns_block_plan(), ops)
+    install_plan(PLAN_DNS_TRANSPORT_BLOCK, transport_dns_block_plan(), ops)
 }
 
 /// Install the per-attempt transport-layer tunnel permit: DNS packets
@@ -902,7 +1090,11 @@ fn permit_tunnel_dns_transport_with_ops(
     tunnel_luid: u64,
     ops: FilterEngineOps,
 ) -> Result<FilterGuard> {
-    install_plan(transport_dns_permit_plan(tunnel_luid), ops)
+    install_plan(
+        PLAN_DNS_TRANSPORT_PERMIT,
+        transport_dns_permit_plan(tunnel_luid),
+        ops,
+    )
 }
 
 /// (protocol, remote port) pairs the per-packet block covers: plain DNS
@@ -993,11 +1185,12 @@ fn transport_dns_permit_plan(tunnel_luid: u64) -> Vec<FilterSpec> {
 // BLOCKED by default: there is deliberately no LAN permit here. "Allow
 // local network" is a later, explicit product setting, not an omission —
 // when it is added it belongs exactly here as a fifth permit class gated
-// by config. Like every other plan, the filters are persistent: they
+// by config. Like every other plan, the filters are non-dynamic: they
 // survive the engine handle and the process, and are removed only by an
-// explicit delete (by key on Disconnect, or by the boot wipe).
+// explicit delete (by key on Disconnect, or by the boot wipe) or a BFE
+// stop.
 
-/// Production operations: persistent engine, FwpmFilterAdd0,
+/// Production operations: session-less engine, FwpmFilterAdd0,
 /// FwpmFilterDeleteByKey0, FwpmEngineClose0.
 pub const WIN32_IPV4_OPS: FilterEngineOps = FilterEngineOps {
     open: open_ipv4_engine,
@@ -1016,11 +1209,11 @@ pub const WIN32_IPV4_PERMIT_OPS: FilterEngineOps = FilterEngineOps {
 };
 
 fn open_ipv4_engine() -> Result<HANDLE> {
-    open_persistent_engine("rVPN IPv4 kill switch")
+    open_engine("rVPN IPv4 kill switch")
 }
 
 fn open_ipv4_permit_engine() -> Result<HANDLE> {
-    open_persistent_engine("rVPN IPv4 tunnel permit")
+    open_engine("rVPN IPv4 tunnel permit")
 }
 
 /// Install the per-attempt IPv4 permit: ALL outbound IPv4 through the
@@ -1035,7 +1228,7 @@ pub fn permit_tunnel_ipv4(tunnel_luid: u64) -> Result<FilterGuard> {
 }
 
 fn permit_tunnel_ipv4_with_ops(tunnel_luid: u64, ops: FilterEngineOps) -> Result<FilterGuard> {
-    install_plan(ipv4_tunnel_permit_plan(tunnel_luid), ops)
+    install_plan(PLAN_IPV4_PERMIT, ipv4_tunnel_permit_plan(tunnel_luid), ops)
 }
 
 fn block_ipv4_kill_switch_with_ops(
@@ -1043,7 +1236,11 @@ fn block_ipv4_kill_switch_with_ops(
     server_port: u16,
     ops: FilterEngineOps,
 ) -> Result<FilterGuard> {
-    install_plan(ipv4_kill_switch_filter_plan(server_ip, server_port), ops)
+    install_plan(
+        PLAN_IPV4_BLOCK,
+        ipv4_kill_switch_filter_plan(server_ip, server_port),
+        ops,
+    )
 }
 
 /// (net, prefix) pairs the DHCP permit covers as the remote address: the
@@ -1163,11 +1360,11 @@ fn ipv4_tunnel_permit_plan(tunnel_luid: u64) -> Vec<FilterSpec> {
 // interface costs nothing; return traffic of the client's own outbound
 // flows is flow-established and never consults RECV_ACCEPT.
 fn open_inbound_v4_engine() -> Result<HANDLE> {
-    open_persistent_engine("rVPN IPv4 inbound LAN-only")
+    open_engine("rVPN IPv4 inbound LAN-only")
 }
 
-/// Production operations for the inbound LAN-only plan: persistent engine,
-/// FwpmFilterAdd0, FwpmFilterDeleteByKey0, FwpmEngineClose0.
+/// Production operations for the inbound LAN-only plan: session-less
+/// engine, FwpmFilterAdd0, FwpmFilterDeleteByKey0, FwpmEngineClose0.
 pub const WIN32_INBOUND_V4_OPS: FilterEngineOps = FilterEngineOps {
     open: open_inbound_v4_engine,
     add: add_filter_from_spec,
@@ -1239,7 +1436,7 @@ fn inbound_v4_filter_plan() -> Vec<FilterSpec> {
 // exists, so nothing can arrive over it and no hole opens.
 
 fn open_inbound_tunnel_engine() -> Result<HANDLE> {
-    open_persistent_engine("rVPN IPv4 inbound tunnel block")
+    open_engine("rVPN IPv4 inbound tunnel block")
 }
 
 /// Production operations for the per-attempt inbound tunnel-interface block
@@ -1260,7 +1457,11 @@ pub fn block_tunnel_inbound(tunnel_luid: u64) -> Result<FilterGuard> {
 }
 
 fn block_tunnel_inbound_with_ops(tunnel_luid: u64, ops: FilterEngineOps) -> Result<FilterGuard> {
-    install_plan(inbound_tunnel_block_plan(tunnel_luid), ops)
+    install_plan(
+        PLAN_INBOUND_TUNNEL_BLOCK,
+        inbound_tunnel_block_plan(tunnel_luid),
+        ops,
+    )
 }
 
 /// The per-attempt plan: exactly one block at the top weight, conditioned on
@@ -1288,26 +1489,25 @@ fn v4_mask(prefix: u8) -> u32 {
 
 fn close_engine(engine: HANDLE) {
     // Closing the handle removes NOTHING: every filter installed through it
-    // is persistent. Deletion is explicit — delete_filter_by_key per plan,
-    // or the provider enumeration in wipe_all_rvpn_filters.
+    // is non-dynamic. Deletion is explicit — delete_filter_by_key per plan,
+    // or the provider selection in wipe_all_rvpn_filters.
     info!("WFP engine close requested (handle {:?})", engine);
     unsafe {
         let _ = FwpmEngineClose0(engine);
     }
 }
 
-/// Delete one persistent filter by key. FWP_E_FILTER_NOT_FOUND is success:
+/// Delete one non-dynamic filter by key. FWP_E_FILTER_NOT_FOUND is success:
 /// the filter being already gone (a repeated delete, the boot wipe racing a
-/// Disconnect) is exactly the state the delete wanted.
+/// Disconnect) is exactly the state the delete wanted. Any other code is
+/// reported as itself (Fwpm* returns the status directly; the thread's
+/// last-error is unrelated).
 fn delete_filter_by_key(engine: HANDLE, key: GUID) -> Result<()> {
     let err = unsafe { FwpmFilterDeleteByKey0(engine, &key) };
-    if err == 0 || err == FWP_E_FILTER_NOT_FOUND {
+    if err == 0 || err == FWP_E_FILTER_NOT_FOUND.0 as u32 {
         Ok(())
     } else {
-        bail!(
-            "FwpmFilterDeleteByKey0 failed: {}",
-            windows::core::Error::from_win32()
-        )
+        bail!("FwpmFilterDeleteByKey0 failed: 0x{err:08X}")
     }
 }
 
@@ -1334,65 +1534,121 @@ fn delete_keys_with_ops(
     }
 }
 
-/// Delete EVERY filter under the rVPN provider and return how many were
-/// deleted. Backs the boot wipe (first service start of a boot, see
-/// boot.rs) and the `--reset-filters` admin recovery hatch. The provider
-/// not existing (never connected, or right after a previous wipe) is zero
-/// filters, not an error.
+/// WFP engine operations for the wipe, injectable for tests (same seam
+/// style as [`FilterEngineOps`]). Tests substitute stubs returning fake
+/// (key, provider) pairs so the provider-selection logic is exercised
+/// without a real engine.
+#[derive(Clone, Copy)]
+pub struct WipeOps {
+    open: fn() -> Result<HANDLE>,
+    /// Every filter in the engine as (filter key, provider key) pairs;
+    /// None for providerless filters. Enumerating everything (no template)
+    /// and selecting in code keeps the rVPN selection testable.
+    enumerate: fn(HANDLE) -> Result<Vec<(GUID, Option<GUID>)>>,
+    delete: fn(HANDLE, GUID) -> Result<()>,
+    close: fn(HANDLE),
+}
+
+/// Production operations: session-less engine open (no provider ensure —
+/// the wipe must tolerate the provider not existing at all), template-less
+/// enumeration, delete-by-key, FwpmEngineClose0.
+pub const WIN32_WIPE_OPS: WipeOps = WipeOps {
+    open: open_wipe_engine,
+    enumerate: enumerate_all_filters,
+    delete: delete_filter_by_key,
+    close: close_engine,
+};
+
+fn open_wipe_engine() -> Result<HANDLE> {
+    open_raw_engine("rVPN filter wipe")
+}
+
+/// Delete EVERY filter carrying the rVPN provider key and return how many
+/// were deleted. Backs the boot wipe (first service start of a boot, see
+/// boot.rs) and the `--reset-filters` admin recovery hatch. All filters are
+/// enumerated with NO template and the rVPN selection happens in code, so a
+/// machine where the rVPN provider (or any filter) does not exist is simply
+/// zero matches, not an error.
 pub fn wipe_all_rvpn_filters() -> Result<usize> {
-    let engine = open_raw_engine("rVPN filter wipe")?;
-    let result = wipe_all_rvpn_filters_on(engine);
-    close_engine(engine);
+    wipe_all_rvpn_filters_with_ops(WIN32_WIPE_OPS)
+}
+
+fn wipe_all_rvpn_filters_with_ops(ops: WipeOps) -> Result<usize> {
+    let engine = (ops.open)()?;
+    let result = wipe_with_engine(engine, ops.enumerate, ops.delete);
+    (ops.close)(engine);
     result
 }
 
-fn wipe_all_rvpn_filters_on(engine: HANDLE) -> Result<usize> {
-    let mut provider_key = RVPN_PROVIDER_KEY;
-    let template = FWPM_FILTER_ENUM_TEMPLATE0 {
-        providerKey: &mut provider_key,
-        ..Default::default()
-    };
-    let mut enum_handle = HANDLE::default();
-    let err = unsafe { FwpmFilterCreateEnumHandle0(engine, Some(&template), &mut enum_handle) };
-    if err == FWP_E_PROVIDER_NOT_FOUND {
-        return Ok(0);
-    }
-    check(err, "FwpmFilterCreateEnumHandle0")?;
+fn wipe_with_engine(
+    engine: HANDLE,
+    enumerate: fn(HANDLE) -> Result<Vec<(GUID, Option<GUID>)>>,
+    delete: fn(HANDLE, GUID) -> Result<()>,
+) -> Result<usize> {
     // Collect every key BEFORE deleting anything: deleting through an open
-    // enum handle disturbs its pagination.
-    let mut keys: Vec<GUID> = Vec::new();
+    // enumeration disturbs its pagination.
+    let keys: Vec<GUID> = enumerate(engine)?
+        .into_iter()
+        .filter(|(_, provider)| *provider == Some(RVPN_PROVIDER_KEY))
+        .map(|(key, _)| key)
+        .collect();
+    let count = keys.len();
+    delete_keys_with_ops(engine, &keys, delete)?;
+    info!("wiped {count} rVPN WFP filter(s)");
+    Ok(count)
+}
+
+/// Enumerate every filter in the engine (no template) as (key, provider)
+/// pairs. The providerKey pointer is dereferenced defensively: providerless
+/// filters carry a null pointer.
+fn enumerate_all_filters(engine: HANDLE) -> Result<Vec<(GUID, Option<GUID>)>> {
+    let mut enum_handle = HANDLE::default();
+    let err = unsafe { FwpmFilterCreateEnumHandle0(engine, None, &mut enum_handle) };
+    check(err, "FwpmFilterCreateEnumHandle0")?;
+    let result = enumerate_with_handle(engine, enum_handle);
+    unsafe {
+        let _ = FwpmFilterDestroyEnumHandle0(engine, enum_handle);
+    }
+    result
+}
+
+fn enumerate_with_handle(
+    engine: HANDLE,
+    enum_handle: HANDLE,
+) -> Result<Vec<(GUID, Option<GUID>)>> {
+    let mut filters = Vec::new();
     loop {
         let mut entries: *mut *mut FWPM_FILTER0 = ptr::null_mut();
         let mut num: u32 = 0;
         let err = unsafe { FwpmFilterEnum0(engine, enum_handle, 256, &mut entries, &mut num) };
-        if err == FWP_E_PROVIDER_NOT_FOUND {
-            break;
+        if err != 0 {
+            if !entries.is_null() {
+                let mut mem: *mut core::ffi::c_void = entries.cast();
+                unsafe { FwpmFreeMemory0(&mut mem) };
+            }
+            bail!("FwpmFilterEnum0 failed: 0x{err:08X}");
         }
-        check(err, "FwpmFilterEnum0")?;
         if num == 0 {
             break;
         }
         for i in 0..num as isize {
             let entry = unsafe { *entries.offset(i) };
-            keys.push(unsafe { (*entry).filterKey });
+            let key = unsafe { (*entry).filterKey };
+            let provider = unsafe { (*entry).providerKey.as_ref().copied() };
+            filters.push((key, provider));
         }
         let mut mem: *mut core::ffi::c_void = entries.cast();
         unsafe { FwpmFreeMemory0(&mut mem) };
     }
-    unsafe {
-        let _ = FwpmFilterDestroyEnumHandle0(engine, enum_handle);
-    }
-    let count = keys.len();
-    delete_keys_with_ops(engine, &keys, delete_filter_by_key)?;
-    info!("wiped {count} rVPN WFP filter(s)");
-    Ok(count)
+    Ok(filters)
 }
 
-/// Convert a plan filter to FWPM_FILTER0 and add it. The keepers returned
-/// by [`to_fwpm_conditions`] hold the values the condition pointers
-/// reference (LUID boxes, addr+mask boxes) alive until FwpmFilterAdd0 has
-/// copied them (FwpmFilterAdd0 is synchronous).
-fn add_filter_from_spec(engine: HANDLE, filter: &FilterSpec) -> Result<GUID> {
+/// Convert a plan filter to FWPM_FILTER0 and add it under the given
+/// (deterministic) key. The keepers returned by [`to_fwpm_conditions`] hold
+/// the values the condition pointers reference (LUID boxes, addr+mask
+/// boxes) alive until FwpmFilterAdd0 has copied them (FwpmFilterAdd0 is
+/// synchronous).
+fn add_filter_from_spec(engine: HANDLE, filter: &FilterSpec, key: GUID) -> Result<GUID> {
     let (mut conditions, _keepers) = to_fwpm_conditions(&filter.conditions);
     add_filter(
         engine,
@@ -1403,6 +1659,7 @@ fn add_filter_from_spec(engine: HANDLE, filter: &FilterSpec) -> Result<GUID> {
         filter.weight,
         conditions.as_mut_ptr(),
         conditions.len() as u32,
+        key,
     )
 }
 
@@ -1411,12 +1668,14 @@ fn add_filter_from_spec(engine: HANDLE, filter: &FilterSpec) -> Result<GUID> {
 struct ConditionKeepers {
     luid_boxes: Vec<Box<u64>>,
     addr_mask_boxes: Vec<Box<FWP_V4_ADDR_AND_MASK>>,
+    v6_addr_mask_boxes: Vec<Box<FWP_V6_ADDR_AND_MASK>>,
 }
 
 fn to_fwpm_conditions(conditions: &[Condition]) -> (Vec<FWPM_FILTER_CONDITION0>, ConditionKeepers) {
     let mut keepers = ConditionKeepers {
         luid_boxes: Vec::new(),
         addr_mask_boxes: Vec::new(),
+        v6_addr_mask_boxes: Vec::new(),
     };
     let converted = conditions
         .iter()
@@ -1508,6 +1767,23 @@ fn to_fwpm_conditions(conditions: &[Condition]) -> (Vec<FWPM_FILTER_CONDITION0>,
                     conditionValue: v,
                 }
             }
+            Condition::RemoteV6Net(addr, prefix) => {
+                let mut boxed = Box::new(FWP_V6_ADDR_AND_MASK {
+                    addr: *addr,
+                    prefixLength: *prefix,
+                });
+                let mut v = FWP_CONDITION_VALUE0 {
+                    r#type: FWP_V6_ADDR_MASK,
+                    ..Default::default()
+                };
+                v.Anonymous.v6AddrMask = &mut *boxed;
+                keepers.v6_addr_mask_boxes.push(boxed);
+                FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: v,
+                }
+            }
             Condition::LocalInterface(luid) => {
                 let mut boxed = Box::new(*luid);
                 let mut v = FWP_CONDITION_VALUE0 {
@@ -1542,11 +1818,14 @@ fn uint64_weight(v: u64) -> FWP_VALUE0 {
     value
 }
 
+/// Fwpm* calls return their status code DIRECTLY (an FWP_E_* HRESULT or a
+/// WIN32 error code); the thread's last-error is unrelated to it, so the
+/// code itself goes into the error, never Error::from_win32().
 fn check(err: u32, op: &str) -> Result<()> {
     if err == 0 {
         Ok(())
     } else {
-        bail!("{op} failed: {}", windows::core::Error::from_win32())
+        bail!("{op} failed: 0x{err:08X}")
     }
 }
 
@@ -1725,23 +2004,32 @@ mod tests {
     static DNS_CLOSED: AtomicUsize = AtomicUsize::new(0);
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    fn stub_engine() -> HANDLE {
+        HANDLE(0xdead_beefusize as *mut core::ffi::c_void)
+    }
+
     fn stub_open() -> Result<HANDLE> {
-        Ok(HANDLE(0xdead_beefusize as *mut core::ffi::c_void))
+        Ok(stub_engine())
     }
 
-    fn stub_add(_engine: HANDLE, filter: &FilterSpec) -> Result<GUID> {
-        let mut added = DNS_ADDED.lock().unwrap();
-        added.push(filter.name.to_string());
-        Ok(GUID::from_u128(added.len() as u128))
+    /// Returns the caller's deterministic key: with derived keys the add
+    /// seam never invents a key of its own.
+    fn stub_add(_engine: HANDLE, filter: &FilterSpec, key: GUID) -> Result<GUID> {
+        DNS_ADDED.lock().unwrap().push(filter.name.to_string());
+        Ok(key)
     }
 
-    fn stub_fail_on_third(_engine: HANDLE, filter: &FilterSpec) -> Result<GUID> {
+    fn stub_fail_on_third(_engine: HANDLE, filter: &FilterSpec, key: GUID) -> Result<GUID> {
         let mut added = DNS_ADDED.lock().unwrap();
         if added.len() == 2 {
             bail!("injected WFP failure");
         }
         added.push(filter.name.to_string());
-        Ok(GUID::from_u128(added.len() as u128))
+        Ok(key)
+    }
+
+    fn stub_fail_first(_engine: HANDLE, _filter: &FilterSpec, _key: GUID) -> Result<GUID> {
+        bail!("injected WFP failure")
     }
 
     fn stub_delete(_engine: HANDLE, key: GUID) -> Result<()> {
@@ -1753,7 +2041,7 @@ mod tests {
         DNS_CLOSED.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn dns_test_ops(add: fn(HANDLE, &FilterSpec) -> Result<GUID>) -> FilterEngineOps {
+    fn dns_test_ops(add: fn(HANDLE, &FilterSpec, GUID) -> Result<GUID>) -> FilterEngineOps {
         FilterEngineOps {
             open: stub_open,
             add,
@@ -1762,7 +2050,7 @@ mod tests {
         }
     }
 
-    /// Persistent filters: the guard's drop closes ONLY the engine handle —
+    /// Non-dynamic filters: the guard's drop closes ONLY the engine handle —
     /// the filters stay until an explicit `delete()` (Disconnect / attempt
     /// swap), which removes every installed key.
     #[test]
@@ -1795,7 +2083,7 @@ mod tests {
         assert_eq!(DNS_CLOSED.load(Ordering::SeqCst), 1);
         assert!(
             DNS_DELETED.lock().unwrap().is_empty(),
-            "dropping a guard never deletes its persistent filters"
+            "dropping a guard never deletes its non-dynamic filters"
         );
 
         // Explicit delete: every installed key is removed.
@@ -1813,9 +2101,11 @@ mod tests {
         assert_eq!(DNS_CLOSED.load(Ordering::SeqCst), 2);
     }
 
-    /// A failed filter add must leave nothing behind: with persistent
+    /// A failed filter add must leave nothing behind: with non-dynamic
     /// filters the engine close removes nothing, so the keys installed
-    /// before the failure are deleted explicitly and no guard is handed out.
+    /// before the failure are deleted explicitly and no guard is handed
+    /// out. The deleted keys are exactly the deterministic keys of the
+    /// filters installed before the failure.
     #[test]
     fn dns_install_failure_cleans_up() {
         let _lock = TEST_LOCK.lock().unwrap();
@@ -1824,10 +2114,14 @@ mod tests {
         DNS_CLOSED.store(0, Ordering::SeqCst);
         let result = block_dns_with_ops(TEST_TUNNEL_LUID, dns_test_ops(stub_fail_on_third));
         assert!(result.is_err());
+        let plan = dns_filter_plan(TEST_TUNNEL_LUID);
         assert_eq!(
-            DNS_DELETED.lock().unwrap().len(),
-            2,
-            "the two filters installed before the failure are deleted by key"
+            DNS_DELETED.lock().unwrap().as_slice(),
+            &[
+                derive_key(PLAN_DNS, 0, &plan[0]),
+                derive_key(PLAN_DNS, 1, &plan[1]),
+            ],
+            "the two filters installed before the failure are deleted by their derived keys"
         );
         assert_eq!(DNS_CLOSED.load(Ordering::SeqCst), 1);
     }
@@ -1846,7 +2140,7 @@ mod tests {
     }
 
     fn dns_test_ops_with_close(
-        add: fn(HANDLE, &FilterSpec) -> Result<GUID>,
+        add: fn(HANDLE, &FilterSpec, GUID) -> Result<GUID>,
         close: fn(HANDLE),
     ) -> FilterEngineOps {
         FilterEngineOps {
@@ -2005,7 +2299,7 @@ mod tests {
     }
 
     /// The session transport block installs through the seam like every
-    /// other plan: persistent filters are removed only by `delete()`; drop
+    /// other plan: non-dynamic filters are removed only by `delete()`; drop
     /// closes the engine exactly once.
     #[test]
     fn transport_guard_delete_removes_filters_drop_only_closes_engine() {
@@ -2063,7 +2357,7 @@ mod tests {
     /// Disconnect deletes the session blocks' keys, and the block engines
     /// close when the guards drop — exactly once each.
     #[test]
-    fn session_blocks_persist_across_reconnect_until_disconnect() {
+    fn session_blocks_held_across_reconnects_until_disconnect() {
         let _lock = TEST_LOCK.lock().unwrap();
         IPV6_INSTALLED.store(0, Ordering::SeqCst);
         IPV6_CLOSED.store(0, Ordering::SeqCst);
@@ -2083,6 +2377,7 @@ mod tests {
             dns_transport: dns_test_ops_with_close(stub_add, stub_session_dns_transport_close),
             v4: dns_test_ops_with_close(stub_add, stub_session_ipv4_close),
             inbound: dns_test_ops_with_close(stub_add, stub_inbound_close),
+            wipe: wipe_test_ops(stub_enumerate_empty),
         };
         let dns_permit_ops = dns_test_ops_with_close(stub_add, stub_permit_close);
         let dns_transport_permit_ops =
@@ -2148,7 +2443,7 @@ mod tests {
         assert_eq!(INBOUND_CLOSED.load(Ordering::SeqCst), 0);
 
         // Dropping the attempt-2 permits without delete closes only their
-        // engines: persistent filters are never removed by drop.
+        // engines: non-dynamic filters are never removed by drop.
         let deleted_before_drop = DNS_DELETED.lock().unwrap().len();
         drop(ipv4_permit2);
         drop(dns_transport_permit2);
@@ -2159,7 +2454,7 @@ mod tests {
         assert_eq!(
             DNS_DELETED.lock().unwrap().len(),
             deleted_before_drop,
-            "dropping a guard never deletes persistent filters"
+            "dropping a guard never deletes non-dynamic filters"
         );
 
         // Explicit Disconnect tears the session down: every session filter
@@ -2182,6 +2477,40 @@ mod tests {
         assert_eq!(SESSION_DNS_TRANSPORT_CLOSED.load(Ordering::SeqCst), 1);
         assert_eq!(SESSION_IPV4_CLOSED.load(Ordering::SeqCst), 1);
         assert_eq!(INBOUND_CLOSED.load(Ordering::SeqCst), 1);
+    }
+
+    /// A failure partway through install_leak_blocks must roll back every
+    /// plan installed before it: with non-dynamic filters a partial install
+    /// would otherwise stay behind forever. Here the IPv4 kill switch fails
+    /// on its first filter, so the v6, DNS and transport plans are all
+    /// deleted by key.
+    #[test]
+    fn leak_block_install_failure_rolls_back_every_earlier_plan() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        IPV6_INSTALLED.store(0, Ordering::SeqCst);
+        IPV6_CLOSED.store(0, Ordering::SeqCst);
+        DNS_ADDED.lock().unwrap().clear();
+        DNS_DELETED.lock().unwrap().clear();
+        let leak_ops = LeakBlockOps {
+            v6: ipv6_test_ops(stub_ipv6_install_ok),
+            dns: dns_test_ops(stub_add),
+            dns_transport: dns_test_ops(stub_add),
+            v4: dns_test_ops(stub_fail_first),
+            inbound: dns_test_ops(stub_add),
+            wipe: wipe_test_ops(stub_enumerate_empty),
+        };
+        let result = install_leak_blocks_with_ops(TEST_SERVER_IP, TEST_SERVER_PORT, leak_ops);
+        assert!(result.is_err(), "the v4 failure propagates");
+        let expected = STUB_IPV6_KEY_COUNT as usize
+            + dns_block_filter_plan().len()
+            + transport_dns_block_plan().len();
+        assert_eq!(
+            DNS_DELETED.lock().unwrap().len(),
+            expected,
+            "the v6, DNS and transport plans installed before the failure are all deleted by key"
+        );
+        // The v6 engine closes when its guard drops at the rollback.
+        assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 1);
     }
 
     // ---- IPv4 kill switch ----------------------------------------------------
@@ -2505,7 +2834,7 @@ mod tests {
         }
     }
 
-    /// Persistent filters: drop closes ONLY the engine handle; the keys are
+    /// Non-dynamic filters: drop closes ONLY the engine handle; the keys are
     /// removed by the explicit `delete()` (Disconnect / boot wipe).
     #[test]
     fn ipv6_guard_delete_removes_filters_drop_only_closes_engine() {
@@ -2538,5 +2867,454 @@ mod tests {
         let result = block_ipv6_with_ops(ipv6_test_ops(stub_ipv6_install_fail));
         assert!(result.is_err());
         assert_eq!(IPV6_CLOSED.load(Ordering::SeqCst), 1);
+    }
+
+    // ---- IPv6 plan shape and install rollback --------------------------------
+
+    /// The IPv6 plan: on each BLOCK_LAYERS layer the loopback permit and a
+    /// catch-all block below it; the fe80::/10 link-local permit exists only
+    /// on the inbound layer, above the block.
+    #[test]
+    fn ipv6_plan_permits_loopback_and_link_local_then_blocks() {
+        let plan = ipv6_block_plan();
+        assert_eq!(
+            plan.len(),
+            5,
+            "loopback permit + block per layer, plus the link-local inbound permit"
+        );
+        for layer in BLOCK_LAYERS {
+            let loopback = plan
+                .iter()
+                .find(|f| f.layer == layer && f.conditions == vec![Condition::Loopback])
+                .expect("each layer has a loopback permit");
+            assert!(loopback.weight > BLOCK_WEIGHT);
+            let blocks: Vec<&FilterSpec> = plan
+                .iter()
+                .filter(|f| f.layer == layer && f.action == FWP_ACTION_BLOCK)
+                .collect();
+            assert_eq!(blocks.len(), 1, "one catch-all block per layer");
+            assert!(blocks[0].conditions.is_empty(), "block matches everything");
+            assert_eq!(blocks[0].weight, BLOCK_WEIGHT);
+        }
+        let link_local: Vec<&FilterSpec> = plan
+            .iter()
+            .filter(|f| {
+                f.conditions.contains(&Condition::RemoteV6Net(
+                    [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    10,
+                ))
+            })
+            .collect();
+        assert_eq!(link_local.len(), 1, "exactly one link-local permit");
+        assert_eq!(
+            link_local[0].layer, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+            "the link-local permit is inbound-only"
+        );
+        assert_eq!(link_local[0].action, FWP_ACTION_PERMIT);
+        assert!(link_local[0].weight > BLOCK_WEIGHT);
+    }
+
+    /// A failed IPv6 filter add must roll back the filters installed before
+    /// it, by their derived keys — non-dynamic filters survive the engine
+    /// close, so a half-installed block must not stay behind.
+    #[test]
+    fn ipv6_partial_install_rolls_back() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        DNS_ADDED.lock().unwrap().clear();
+        DNS_DELETED.lock().unwrap().clear();
+        let result = install_filters_with(stub_engine(), stub_fail_on_third, stub_delete);
+        assert!(result.is_err());
+        let plan = ipv6_block_plan();
+        assert_eq!(
+            DNS_DELETED.lock().unwrap().as_slice(),
+            &[
+                derive_key(PLAN_IPV6_BLOCK, 0, &plan[0]),
+                derive_key(PLAN_IPV6_BLOCK, 1, &plan[1]),
+            ],
+            "the two filters installed before the failure are deleted by their derived keys"
+        );
+    }
+
+    // ---- deterministic keys ---------------------------------------------------
+
+    /// The key is a pure function of (plan, index, filter content):
+    /// reproducible across process restarts, distinct per plan and per
+    /// index, and — the point of the content hash — distinct when the
+    /// content differs: the kill-switch server permit keys differ between
+    /// two servers, and per-attempt permit keys differ between two tunnel
+    /// LUIDs.
+    #[test]
+    fn derive_key_is_deterministic_and_content_scoped() {
+        const OTHER_SERVER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
+        let plan_a = ipv4_kill_switch_filter_plan(TEST_SERVER_IP, TEST_SERVER_PORT);
+        let plan_b = ipv4_kill_switch_filter_plan(OTHER_SERVER, TEST_SERVER_PORT);
+        let server_permit = |plan: &[FilterSpec]| {
+            plan.iter()
+                .position(|f| f.name == "rVPN server permit")
+                .expect("the kill switch has a server permit")
+        };
+        let i = server_permit(&plan_a) as u32;
+
+        // Determinism: same plan, index and content -> same key.
+        assert_eq!(
+            derive_key(PLAN_IPV4_BLOCK, i, &plan_a[i as usize]),
+            derive_key(PLAN_IPV4_BLOCK, i, &plan_a[i as usize]),
+            "same inputs, same key"
+        );
+        // The index changes the key even for identical content.
+        assert_ne!(
+            derive_key(PLAN_IPV4_BLOCK, 0, &plan_a[0]),
+            derive_key(PLAN_IPV4_BLOCK, 1, &plan_a[0]),
+            "the filter index changes the key"
+        );
+        // The plan name scopes the key.
+        assert_ne!(
+            derive_key(PLAN_IPV4_BLOCK, 0, &plan_a[0]),
+            derive_key(PLAN_DNS_BLOCK, 0, &plan_a[0]),
+            "the plan name changes the key"
+        );
+        // The server IP lives in the content hash: a different server in
+        // the same plan slot is a different key (the reviewer's case).
+        assert_eq!(i as usize, server_permit(&plan_b), "same plan slot");
+        assert_ne!(
+            derive_key(PLAN_IPV4_BLOCK, i, &plan_a[i as usize]),
+            derive_key(PLAN_IPV4_BLOCK, i, &plan_b[i as usize]),
+            "a different server address is a different key"
+        );
+        // The tunnel LUID lives in the content hash too (per-attempt
+        // permits): two attempts' permits never share a key.
+        assert_ne!(
+            derive_key(PLAN_DNS_PERMIT, 0, &dns_tunnel_permit_plan(1)[0]),
+            derive_key(PLAN_DNS_PERMIT, 0, &dns_tunnel_permit_plan(2)[0]),
+            "a different tunnel LUID is a different key"
+        );
+        // A derived filter key must never collide with the provider or
+        // sublayer key (which live in the same GUID namespace).
+        assert_ne!(derive_key(PLAN_IPV4_BLOCK, i, &plan_a[i as usize]), RVPN_PROVIDER_KEY);
+        assert_ne!(derive_key(PLAN_IPV4_BLOCK, i, &plan_a[i as usize]), RVPN_SUBLAYER_KEY);
+    }
+
+    /// FwpmFilterAdd0 results: success is a fresh install, ALREADY_EXISTS is
+    /// adopted (not an error — the restart-within-a-boot steady state), any
+    /// other code is an error carrying the code itself.
+    #[test]
+    fn add_result_adopts_already_exists() {
+        assert!(!check_add_result(0).unwrap(), "fresh install");
+        assert!(
+            check_add_result(FWP_E_ALREADY_EXISTS.0 as u32).unwrap(),
+            "FWP_E_ALREADY_EXISTS is adopted, not an error"
+        );
+        let err = check_add_result(5).unwrap_err();
+        assert!(
+            err.to_string().contains("0x00000005"),
+            "the error carries the status code itself: {err}"
+        );
+    }
+
+    /// Every filter of every plan is built carrying the rVPN provider and
+    /// sublayer keys and the caller's deterministic filter key — the provider
+    /// key is what the boot wipe and --reset-filters select by, so a filter
+    /// missing it would be unwipeable.
+    #[test]
+    fn every_filter_carries_rvpn_provider_and_sublayer() {
+        let mut specs = ipv6_block_plan();
+        specs.extend(dns_filter_plan(TEST_TUNNEL_LUID));
+        specs.extend(dns_block_filter_plan());
+        specs.extend(dns_tunnel_permit_plan(TEST_TUNNEL_LUID));
+        specs.extend(transport_dns_block_plan());
+        specs.extend(transport_dns_permit_plan(TEST_TUNNEL_LUID));
+        specs.extend(ipv4_kill_switch_filter_plan(TEST_SERVER_IP, TEST_SERVER_PORT));
+        specs.extend(ipv4_tunnel_permit_plan(TEST_TUNNEL_LUID));
+        specs.extend(inbound_v4_filter_plan());
+        specs.extend(inbound_tunnel_block_plan(TEST_TUNNEL_LUID));
+        assert!(!specs.is_empty());
+        for (index, spec) in specs.iter().enumerate() {
+            let key = derive_key("provider-check", index as u32, spec);
+            let built = build_fwpm_filter(
+                key,
+                spec.layer,
+                spec.name,
+                spec.description,
+                spec.action,
+                spec.weight,
+                ptr::null_mut(),
+                0,
+            );
+            assert_eq!(
+                built.filter.filterKey, key,
+                "'{}' carries the caller's deterministic key",
+                spec.name
+            );
+            let provider = unsafe { *built.filter.providerKey };
+            assert_eq!(
+                provider, RVPN_PROVIDER_KEY,
+                "'{}' carries the rVPN provider key",
+                spec.name
+            );
+            assert_eq!(
+                built.filter.subLayerKey, RVPN_SUBLAYER_KEY,
+                "'{}' sits in the rVPN sublayer",
+                spec.name
+            );
+        }
+    }
+
+    // ---- boot wipe / --reset-filters (provider selection in code) -------------
+
+    fn stub_enumerate_mixed(_engine: HANDLE) -> Result<Vec<(GUID, Option<GUID>)>> {
+        Ok(vec![
+            (GUID::from_u128(1), Some(RVPN_PROVIDER_KEY)),
+            (GUID::from_u128(2), Some(GUID::from_u128(0xffff_ffff))), // foreign provider
+            (GUID::from_u128(3), Some(RVPN_PROVIDER_KEY)),
+            (GUID::from_u128(4), None), // providerless
+        ])
+    }
+
+    fn stub_enumerate_no_rvpn(_engine: HANDLE) -> Result<Vec<(GUID, Option<GUID>)>> {
+        Ok(vec![
+            (GUID::from_u128(2), Some(GUID::from_u128(0xffff_ffff))),
+            (GUID::from_u128(4), None),
+        ])
+    }
+
+    fn stub_enumerate_empty(_engine: HANDLE) -> Result<Vec<(GUID, Option<GUID>)>> {
+        Ok(Vec::new())
+    }
+
+    fn stub_enumerate_fail(_engine: HANDLE) -> Result<Vec<(GUID, Option<GUID>)>> {
+        bail!("injected WFP failure")
+    }
+
+    fn wipe_test_ops(enumerate: fn(HANDLE) -> Result<Vec<(GUID, Option<GUID>)>>) -> WipeOps {
+        WipeOps {
+            open: stub_open,
+            enumerate,
+            delete: stub_delete,
+            close: stub_close,
+        }
+    }
+
+    /// Only filters carrying the rVPN provider key are deleted — foreign
+    /// providers' and providerless filters are left alone — and the count
+    /// reports exactly the rVPN filters removed.
+    #[test]
+    fn wipe_deletes_only_rvpn_provider_filters() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        DNS_DELETED.lock().unwrap().clear();
+        DNS_CLOSED.store(0, Ordering::SeqCst);
+        let count = wipe_all_rvpn_filters_with_ops(wipe_test_ops(stub_enumerate_mixed))
+            .expect("wipe succeeds");
+        assert_eq!(count, 2);
+        assert_eq!(
+            DNS_DELETED.lock().unwrap().as_slice(),
+            &[GUID::from_u128(1), GUID::from_u128(3)],
+            "exactly the rVPN-provider filters are deleted"
+        );
+        assert_eq!(
+            DNS_CLOSED.load(Ordering::SeqCst),
+            1,
+            "the engine is closed after the wipe"
+        );
+    }
+
+    /// No rVPN filters (foreign-only / providerless entries, or an empty
+    /// engine) is zero deletions, not an error.
+    #[test]
+    fn wipe_without_rvpn_filters_deletes_nothing() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        DNS_DELETED.lock().unwrap().clear();
+        for enumerate in [stub_enumerate_no_rvpn, stub_enumerate_empty] {
+            let count = wipe_all_rvpn_filters_with_ops(wipe_test_ops(enumerate))
+                .expect("wipe succeeds");
+            assert_eq!(count, 0);
+        }
+        assert!(DNS_DELETED.lock().unwrap().is_empty());
+    }
+
+    /// An enumeration failure propagates, deletes nothing and still closes
+    /// the engine.
+    #[test]
+    fn wipe_enumerate_failure_closes_engine_and_deletes_nothing() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        DNS_DELETED.lock().unwrap().clear();
+        DNS_CLOSED.store(0, Ordering::SeqCst);
+        let result = wipe_all_rvpn_filters_with_ops(wipe_test_ops(stub_enumerate_fail));
+        assert!(result.is_err());
+        assert!(DNS_DELETED.lock().unwrap().is_empty());
+        assert_eq!(DNS_CLOSED.load(Ordering::SeqCst), 1);
+    }
+
+    // ---- fake engine: installed-set tracking (fresh-slate and adopt tests) ----
+    //
+    // Unlike the recording stubs above, these stubs keep a fake installed
+    // set, so the wipe's enumeration sees what a real engine would.
+
+    static INSTALLED: Mutex<Vec<(GUID, Option<GUID>)>> = Mutex::new(Vec::new());
+    static ADOPTED: AtomicUsize = AtomicUsize::new(0);
+
+    fn stub_add_installed(_engine: HANDLE, filter: &FilterSpec, key: GUID) -> Result<GUID> {
+        let mut installed = INSTALLED.lock().unwrap();
+        if installed.iter().any(|(k, _)| *k == key) {
+            // Same deterministic key == same content: adopted, not
+            // duplicated (the FWP_E_ALREADY_EXISTS path).
+            ADOPTED.fetch_add(1, Ordering::SeqCst);
+            return Ok(key);
+        }
+        installed.push((key, Some(RVPN_PROVIDER_KEY)));
+        DNS_ADDED.lock().unwrap().push(filter.name.to_string());
+        Ok(key)
+    }
+
+    fn stub_delete_installed(_engine: HANDLE, key: GUID) -> Result<()> {
+        INSTALLED.lock().unwrap().retain(|(k, _)| *k != key);
+        DNS_DELETED.lock().unwrap().push(key);
+        Ok(())
+    }
+
+    fn stub_enumerate_installed(_engine: HANDLE) -> Result<Vec<(GUID, Option<GUID>)>> {
+        Ok(INSTALLED.lock().unwrap().clone())
+    }
+
+    fn installed_filter_ops() -> FilterEngineOps {
+        FilterEngineOps {
+            open: stub_open,
+            add: stub_add_installed,
+            delete: stub_delete_installed,
+            close: stub_close,
+        }
+    }
+
+    /// The real IPv6 plan installed into the fake engine (the plain
+    /// recording v6 stub returns made-up keys the wipe could never see).
+    fn stub_ipv6_install_installed(engine: HANDLE) -> Result<Vec<GUID>> {
+        install_filters_with(engine, stub_add_installed, stub_delete_installed)
+    }
+
+    fn installed_leak_ops() -> LeakBlockOps {
+        LeakBlockOps {
+            v6: Ipv6BlockOps {
+                open: stub_open,
+                install: stub_ipv6_install_installed,
+                delete: stub_delete_installed,
+                close: stub_close,
+            },
+            dns: installed_filter_ops(),
+            dns_transport: installed_filter_ops(),
+            v4: installed_filter_ops(),
+            inbound: installed_filter_ops(),
+            wipe: WipeOps {
+                open: stub_open,
+                enumerate: stub_enumerate_installed,
+                delete: stub_delete_installed,
+                close: stub_close,
+            },
+        }
+    }
+
+    fn installed_keys() -> Vec<GUID> {
+        INSTALLED.lock().unwrap().iter().map(|(k, _)| *k).collect()
+    }
+
+    /// Connect to server A, then — simulating a service restart within the
+    /// same boot, where the restarted service holds no keys and the old
+    /// session's filters are still installed (guards dropped without
+    /// delete) — connect to server B. A's server permit has a different
+    /// content-hashed key than B's, so it can never be overwritten by B's
+    /// install: the pre-install wipe must delete exactly A's keys, and
+    /// afterwards exactly B's filter set is installed.
+    #[test]
+    fn reconnect_to_a_different_server_wipes_the_old_servers_filters() {
+        const SERVER_B: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
+        let _lock = TEST_LOCK.lock().unwrap();
+        INSTALLED.lock().unwrap().clear();
+        DNS_ADDED.lock().unwrap().clear();
+        DNS_DELETED.lock().unwrap().clear();
+        ADOPTED.store(0, Ordering::SeqCst);
+
+        let server_permit_key = |server: Ipv4Addr| {
+            let plan = ipv4_kill_switch_filter_plan(server, TEST_SERVER_PORT);
+            let index = plan
+                .iter()
+                .position(|f| f.name == "rVPN server permit")
+                .expect("the kill switch has a server permit");
+            derive_key(PLAN_IPV4_BLOCK, index as u32, &plan[index])
+        };
+        let a_permit = server_permit_key(TEST_SERVER_IP);
+        let b_permit = server_permit_key(SERVER_B);
+        assert_ne!(
+            a_permit, b_permit,
+            "different servers have different server-permit keys"
+        );
+
+        // Session A installs; a simulated restart drops the guards without
+        // deleting (non-dynamic filters stay installed).
+        let session_a =
+            install_leak_blocks_with_ops(TEST_SERVER_IP, TEST_SERVER_PORT, installed_leak_ops())
+                .expect("session A installs");
+        let a_keys = installed_keys();
+        let total = a_keys.len();
+        assert!(a_keys.contains(&a_permit));
+        drop(session_a);
+        assert_eq!(
+            installed_keys().len(),
+            total,
+            "restart: A's filters are still installed"
+        );
+
+        // Session B: the fresh-slate wipe deletes every A key, then B
+        // installs.
+        let session_b = install_leak_blocks_with_ops(SERVER_B, TEST_SERVER_PORT, installed_leak_ops())
+            .expect("session B installs");
+        assert_eq!(
+            DNS_DELETED.lock().unwrap().as_slice(),
+            a_keys.as_slice(),
+            "the pre-install wipe deleted exactly A's keys"
+        );
+        let b_keys = installed_keys();
+        assert_eq!(b_keys.len(), total, "exactly B's filter set is installed");
+        assert!(b_keys.contains(&b_permit), "B's server permit is installed");
+        assert!(!b_keys.contains(&a_permit), "A's server permit is gone");
+        assert_eq!(
+            ADOPTED.load(Ordering::SeqCst),
+            0,
+            "the wipe left nothing to adopt"
+        );
+        session_b.delete().expect("disconnect deletes B's filters");
+        assert!(installed_keys().is_empty());
+    }
+
+    /// Identical re-install of the SAME plan in the same boot (a leftover
+    /// that survived the wipe, or a repeated plan-level install) adopts the
+    /// existing filters by key instead of duplicating them.
+    #[test]
+    fn reinstall_of_identical_plan_adopts_instead_of_duplicating() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        INSTALLED.lock().unwrap().clear();
+        DNS_ADDED.lock().unwrap().clear();
+        ADOPTED.store(0, Ordering::SeqCst);
+        let plan_len = dns_block_filter_plan().len();
+
+        let first = block_off_tunnel_dns_with_ops(installed_filter_ops()).expect("installs");
+        assert_eq!(INSTALLED.lock().unwrap().len(), plan_len);
+        assert_eq!(
+            ADOPTED.load(Ordering::SeqCst),
+            0,
+            "fresh engine: nothing to adopt"
+        );
+        drop(first); // engine closes; the non-dynamic filters stay
+
+        let second = block_off_tunnel_dns_with_ops(installed_filter_ops()).expect("reinstalls");
+        assert_eq!(
+            INSTALLED.lock().unwrap().len(),
+            plan_len,
+            "identical re-install adds no duplicates"
+        );
+        assert_eq!(
+            ADOPTED.load(Ordering::SeqCst),
+            plan_len,
+            "every filter was adopted by its content-hashed key"
+        );
+        second.delete().expect("delete removes the adopted filters");
+        assert!(INSTALLED.lock().unwrap().is_empty());
     }
 }
