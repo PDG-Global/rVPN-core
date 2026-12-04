@@ -229,15 +229,17 @@ impl ServiceFilters {
         // whose guards were lost when the service restarted within the same
         // boot (the boot marker exists, so the boot wipe did not run). A
         // guard-only Disconnect would report success while deleting nothing
-        // in that state.
+        // in that state. If the wipe's ENUMERATION fails, fall through to
+        // the guard deletes as best effort instead of giving up — but the
+        // reply is then an Error, because only the wipe can prove nothing
+        // is left behind.
         let wiped = match (ops.wipe)() {
-            Ok(count) => count,
+            Ok(count) => Some(count),
             Err(e) => {
-                return Reply::Error {
-                    message: format!(
-                        "Disconnect: the filter wipe failed; filters may remain installed: {e:#}"
-                    ),
-                };
+                warn!(
+                    "Disconnect: the filter wipe failed ({e:#}); falling through to the in-memory guard deletes as best effort"
+                );
+                None
             }
         };
         // The guards' own deletes close out their bookkeeping (already-gone
@@ -261,10 +263,18 @@ impl ServiceFilters {
             Some(e) => Reply::Error {
                 message: format!("Disconnect: some filters could not be deleted: {e:#}"),
             },
-            None => {
-                info!("Disconnect: deleted {wiped} rVPN WFP filter(s)");
-                Reply::Disconnected { deleted: wiped }
-            }
+            None => match wiped {
+                Some(wiped) => {
+                    info!("Disconnect: deleted {wiped} rVPN WFP filter(s)");
+                    Reply::Disconnected { deleted: wiped }
+                }
+                None => Reply::Error {
+                    message: "Disconnect: the enumeration wipe failed, so orphaned filters may \
+                              remain; the in-memory guards' filters were deleted. Re-run \
+                              Disconnect or use --reset-filters to verify."
+                        .to_string(),
+                },
+            },
         }
     }
 }
@@ -810,6 +820,49 @@ mod tests {
             recorded(),
             vec!["wipe".to_string()],
             "an empty state still runs the enumeration wipe"
+        );
+    }
+
+    /// When the wipe's enumeration fails, Disconnect falls through to the
+    /// in-memory guard deletes as best effort instead of giving up — but
+    /// the reply is an Error, because only the enumeration can prove
+    /// nothing is left behind (Disconnected would claim a verified count
+    /// the service does not have).
+    #[test]
+    fn disconnect_wipe_failure_falls_through_to_guard_deletes() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        EVENTS.lock().unwrap().clear();
+        let mut filters = ServiceFilters::new();
+        let ok_ops = test_ops(stub_connect_ok, stub_validate_ok);
+        filters.handle_with_ops(&connect_req(), "test", ok_ops);
+        filters.handle_with_ops(&permit_req(LUID_1), "test", ok_ops);
+        EVENTS.lock().unwrap().clear();
+
+        fn stub_wipe_fail() -> Result<usize> {
+            EVENTS.lock().unwrap().push("wipe:fail".to_string());
+            anyhow::bail!("injected enumeration failure")
+        }
+        let ops = VerbOps {
+            wipe: stub_wipe_fail,
+            ..test_ops(stub_connect_ok, stub_validate_ok)
+        };
+        match filters.handle_with_ops(&Request::Disconnect, "test", ops) {
+            Reply::Error { message } => assert!(
+                message.contains("enumeration wipe failed"),
+                "the reply admits the unverified state: {message}"
+            ),
+            other => panic!("Error reply expected, got {other:?}"),
+        }
+        let events = recorded();
+        assert_eq!(
+            events.first().map(String::as_str),
+            Some("wipe:fail"),
+            "the wipe was attempted first: {events:?}"
+        );
+        assert_eq!(
+            events.iter().filter(|e| e.starts_with("delete:")).count(),
+            4 + 5,
+            "the guard deletes still ran as best effort: {events:?}"
         );
     }
 
