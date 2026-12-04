@@ -3,37 +3,44 @@
 //! The service must not install permit filters scoped to an arbitrary LUID
 //! a pipe client hands it, so TunnelPermit proves the LUID belongs to the
 //! adapter THIS session created: an adapter with that LUID must exist, it
-//! must be a Wintun adapter (its description is the Wintun driver's), and
-//! its friendly name must equal the adapter name the client sent in its
-//! Connect verb. The name binding is what ties permits to the session's
-//! own adapter — without it any client that can reach the pipe could get
-//! permits scoped to a Wintun adapter a different session owns.
+//! must be a virtual tunnel adapter (IfType IF_TYPE_PROP_VIRTUAL) carrying
+//! the Wintun driver's description, and its friendly name must equal the
+//! adapter name the client sent in its Connect verb. The name binding is
+//! what ties permits to the session's own adapter — without it any client
+//! that can reach the pipe could get permits scoped to a Wintun adapter a
+//! different session owns.
 
 use anyhow::{Result, bail};
 use tracing::info;
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
-    GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    GetAdaptersAddresses, IF_TYPE_PROP_VIRTUAL, IP_ADAPTER_ADDRESSES_LH,
 };
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
+
+use rvpn_core::WINTUN_TUNNEL_TYPE;
 
 /// What the LUID check needs to know about one adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterInfo {
     /// NET_LUID.Value of the adapter.
     pub luid: u64,
-    /// Adapter description (the driver name; a Wintun adapter's is
-    /// "Wintun Userspace Tunnel").
+    /// Adapter description (the driver name; the shipped wintun renders it
+    /// as "{tunnel_type} Tunnel", older builds as "Wintun Userspace
+    /// Tunnel").
     pub description: String,
     /// Adapter friendly name (the client-visible name, e.g. "rvpn0").
     pub friendly_name: String,
+    /// MIB_IF_ROW2 interface type (IF_TYPE_PROP_VIRTUAL for Wintun).
+    pub if_type: u32,
 }
 
 /// Validate the LUID a TunnelPermit request carries: an adapter with that
-/// LUID must exist, be a Wintun tunnel adapter, and carry exactly the
-/// friendly name this session's Connect declared. Production entry point
-/// behind the verbs seam.
+/// LUID must exist, be a virtual tunnel adapter carrying the Wintun
+/// driver's description, and carry exactly the friendly name this
+/// session's Connect declared. Production entry point behind the verbs
+/// seam.
 pub fn validate_tunnel_luid(tunnel_luid: u64, expected_name: &str) -> Result<()> {
     let adapters = enumerate_adapters()?;
     validate_tunnel_luid_in(tunnel_luid, expected_name, &adapters)?;
@@ -50,7 +57,21 @@ fn validate_tunnel_luid_in(
     let Some(adapter) = adapters.iter().find(|a| a.luid == tunnel_luid) else {
         bail!("no network adapter has LUID {tunnel_luid:#x}");
     };
-    if !adapter.description.contains("Wintun") {
+    // Wintun adapters are IfType 53 (IF_TYPE_PROP_VIRTUAL); requiring it
+    // stops a non-tunnel adapter from passing on description text alone.
+    if adapter.if_type != IF_TYPE_PROP_VIRTUAL {
+        bail!(
+            "adapter with LUID {tunnel_luid:#x} is not a virtual tunnel adapter (IfType: {}, description: '{}')",
+            adapter.if_type,
+            adapter.description
+        );
+    }
+    // The description must be the Wintun driver's: the pinned rendering of
+    // the shared tunnel-type const (built here, NEVER from the
+    // client-supplied adapter name — a client request must not move the
+    // target), or any "Wintun" rendering for older drivers.
+    let wintun_description = format!("{WINTUN_TUNNEL_TYPE} Tunnel");
+    if adapter.description != wintun_description && !adapter.description.contains("Wintun") {
         bail!(
             "adapter with LUID {tunnel_luid:#x} is not a Wintun tunnel adapter (description: '{}')",
             adapter.description
@@ -66,7 +87,9 @@ fn validate_tunnel_luid_in(
     Ok(())
 }
 
-/// Every adapter on the machine as (LUID, description, friendly name).
+/// Every adapter on the machine as (LUID, description, friendly name,
+/// IfType) — one enumeration, so the check's fields can never disagree
+/// about which adapter they describe.
 fn enumerate_adapters() -> Result<Vec<AdapterInfo>> {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     // Two-call sizing: a null buffer reports the needed size as
@@ -99,6 +122,7 @@ fn enumerate_adapters() -> Result<Vec<AdapterInfo>> {
             luid,
             description: wide_string(adapter.Description.0),
             friendly_name: wide_string(adapter.FriendlyName.0),
+            if_type: adapter.IfType,
         });
         current = adapter.Next;
     }
@@ -127,27 +151,66 @@ mod tests {
     const WINTUN_LUID: u64 = 0x5eed_0001;
     const PHYSICAL_LUID: u64 = 0x5eed_0002;
     const SESSION_NAME: &str = "rvpn-test0";
+    /// IF_TYPE_ETHERNET_CSMACD, the IfType of a physical NIC.
+    const ETHERNET_IF_TYPE: u32 = 6;
+
+    fn adapter(
+        luid: u64,
+        description: &str,
+        friendly_name: &str,
+        if_type: u32,
+    ) -> AdapterInfo {
+        AdapterInfo {
+            luid,
+            description: description.to_string(),
+            friendly_name: friendly_name.to_string(),
+            if_type,
+        }
+    }
+
+    /// This session's Wintun adapter as the SHIPPED driver describes it:
+    /// the pinned tunnel type rendered as "{type} Tunnel", IfType 53.
+    fn session_wintun() -> AdapterInfo {
+        adapter(
+            WINTUN_LUID,
+            &format!("{WINTUN_TUNNEL_TYPE} Tunnel"),
+            SESSION_NAME,
+            IF_TYPE_PROP_VIRTUAL,
+        )
+    }
 
     fn adapters() -> Vec<AdapterInfo> {
         vec![
-            AdapterInfo {
-                luid: PHYSICAL_LUID,
-                description: "Intel(R) Ethernet Controller".to_string(),
-                friendly_name: "Ethernet".to_string(),
-            },
-            AdapterInfo {
-                luid: WINTUN_LUID,
-                description: "Wintun Userspace Tunnel".to_string(),
-                friendly_name: SESSION_NAME.to_string(),
-            },
+            adapter(
+                PHYSICAL_LUID,
+                "Intel(R) Ethernet Controller",
+                "Ethernet",
+                ETHERNET_IF_TYPE,
+            ),
+            session_wintun(),
         ]
     }
 
-    /// A LUID that belongs to this session's Wintun adapter validates.
+    /// A LUID that belongs to this session's Wintun adapter validates:
+    /// pinned "rVPN Tunnel" description, IfType 53, matching name.
     #[test]
     fn wintun_luid_validates() {
         validate_tunnel_luid_in(WINTUN_LUID, SESSION_NAME, &adapters())
             .expect("the session's wintun adapter validates");
+    }
+
+    /// An older driver's "Wintun Userspace Tunnel" description also
+    /// validates — under the same IfType 53 requirement.
+    #[test]
+    fn legacy_wintun_description_validates() {
+        let adapters = vec![adapter(
+            WINTUN_LUID,
+            "Wintun Userspace Tunnel",
+            SESSION_NAME,
+            IF_TYPE_PROP_VIRTUAL,
+        )];
+        validate_tunnel_luid_in(WINTUN_LUID, SESSION_NAME, &adapters)
+            .expect("an older wintun rendering validates under the type check");
     }
 
     /// A LUID no adapter has is rejected.
@@ -160,14 +223,49 @@ mod tests {
         );
     }
 
-    /// A LUID belonging to a physical (non-Wintun) adapter is rejected:
+    /// A LUID belonging to a physical (non-virtual) adapter is rejected:
     /// permits scoped to it would carve the physical interface out of the
     /// kill switch.
     #[test]
-    fn non_wintun_luid_is_rejected() {
+    fn non_virtual_luid_is_rejected() {
         let err = validate_tunnel_luid_in(PHYSICAL_LUID, SESSION_NAME, &adapters()).unwrap_err();
         assert!(
-            err.to_string().contains("not a Wintun"),
+            err.to_string().contains("not a virtual tunnel adapter"),
+            "the error says the adapter has the wrong IfType: {err}"
+        );
+    }
+
+    /// The pinned description alone is not enough: a non-virtual adapter
+    /// named to look like ours is still rejected on IfType.
+    #[test]
+    fn rvpn_description_with_a_physical_iftype_is_rejected() {
+        let adapters = vec![adapter(
+            WINTUN_LUID,
+            &format!("{WINTUN_TUNNEL_TYPE} Tunnel"),
+            SESSION_NAME,
+            ETHERNET_IF_TYPE,
+        )];
+        let err = validate_tunnel_luid_in(WINTUN_LUID, SESSION_NAME, &adapters).unwrap_err();
+        assert!(
+            err.to_string().contains("not a virtual tunnel adapter"),
+            "the error says the adapter has the wrong IfType: {err}"
+        );
+    }
+
+    /// A virtual adapter with a matching friendly name but a non-Wintun
+    /// description is rejected: the name binding must not let another
+    /// virtual driver (a VPN filter, a vSwitch) pass as the tunnel.
+    #[test]
+    fn non_wintun_description_is_rejected() {
+        let adapters = vec![adapter(
+            WINTUN_LUID,
+            "Intel(R) Ethernet Controller",
+            SESSION_NAME,
+            IF_TYPE_PROP_VIRTUAL,
+        )];
+        let err = validate_tunnel_luid_in(WINTUN_LUID, SESSION_NAME, &adapters).unwrap_err();
+        assert!(
+            err.to_string().contains("not a Wintun tunnel adapter"),
             "the error says the adapter is not Wintun: {err}"
         );
     }

@@ -12,6 +12,9 @@ description = "Privileged Windows helper service: owns wintun adapter creation a
 # Windows-only by design; the crate compiles only under cfg(windows).
 
 [dependencies]
+# WINTUN_TUNNEL_TYPE: the adapter-description constant adapter.rs's
+# TunnelPermit LUID check shares with the client.
+rvpn-core = { path = "../rvpn-core" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
