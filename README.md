@@ -185,6 +185,30 @@ This starts a SOCKS5 proxy on `127.0.0.1:1080`. Configure your browser or system
 sudo cargo run --release --package rvpn-client -- --config client.toml --tun
 ```
 
+### Windows: recovering after a client crash
+
+On Windows the kill switch (leak-protection WFP filters) is owned by the
+`rvpn-service` Windows service and installed as **non-dynamic**: it
+survives the process that installed it. That is the fail-closed design —
+but it means **a client crash leaves the machine offline**: the IPv4 kill
+switch, the IPv6 block and the DNS blocks keep blocking all non-tunnel
+traffic until someone removes them.
+
+Recovery, either of:
+
+- reconnect (a new Connect swaps the filters for the new session), or
+- `rvpn.exe --disconnect` — asks the service to delete every rVPN WFP
+  filter (verified by provider enumeration, not just the service's
+  in-memory state, so filters orphaned by a service restart are covered)
+  and prints how many were deleted. It fails closed: if the service is
+  unreachable it errors out and changes nothing locally.
+
+If the filters are ever wedged beyond that, an elevated
+`rvpn-service.exe --reset-filters` deletes every filter carrying the rVPN
+provider key. A reboot always starts with an open network (the filters
+die with the Base Filtering Engine, and the service wipes leftovers on
+its first start of a boot).
+
 ## Releases
 
 Pre-built binaries for all platforms are published as GitHub releases on this repository. The native apps (macOS, iOS, Android) are distributed through their respective app stores.

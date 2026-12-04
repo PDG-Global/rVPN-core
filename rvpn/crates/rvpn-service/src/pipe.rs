@@ -4,22 +4,23 @@
 //! security descriptor is the access-control boundary of the whole
 //! privileged surface:
 //!
-//!   D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)
+//!   D:(A;;GA;;;SY)(A;;GA;;;BA)
 //!
 //!   - `SY` (LocalSystem): the service itself, so it can always reach its
 //!     own pipe even if other ACEs change later.
-//!   - `BA` (built-in Administrators): admin troubleshooting / management.
-//!   - `IU` (INTERACTIVE), explicit mask 0x0012019b: the signed-in desktop
-//!     user's access token contains the INTERACTIVE SID (S-1-5-4), so the
-//!     client process can connect — while service accounts, network logons
-//!     and other accounts on the machine cannot. The mask grants
-//!     SYNCHRONIZE, READ_CONTROL, FILE_READ_DATA, FILE_WRITE_DATA,
-//!     FILE_READ_EA, FILE_WRITE_EA, FILE_READ_ATTRIBUTES and
-//!     FILE_WRITE_ATTRIBUTES — and deliberately NOT FILE_APPEND_DATA
-//!     (0x0004), which on a named pipe is FILE_CREATE_PIPE_INSTANCE: with
-//!     generic GRGW a logged-on user could have created their own server
-//!     instance of the service's pipe. This is Thomas's "only the signed-in
-//!     user drives the service" requirement.
+//!   - `BA` (built-in Administrators): the client itself still runs
+//!     elevated today (the service split is not complete), and admin
+//!     troubleshooting / management.
+//!
+//! There is deliberately no INTERACTIVE (IU) ACE: an earlier skeleton
+//! granted the signed-in user access (mask 0x0012019b), but with the
+//! Connect/TunnelPermit/Disconnect verbs implemented the pipe drives WFP
+//! filters for the whole machine, so only SYSTEM and Administrators may
+//! drive it. When the unelevated-client design lands it will need its own
+//! ACE — the signed-in user's SID with a carefully chosen mask, NOT
+//! generic GRGW (whose FILE_APPEND_DATA is FILE_CREATE_PIPE_INSTANCE on a
+//! named pipe and would let the user create their own server instance of
+//! this pipe) — and its own review.
 //!
 //! The descriptor is applied at pipe creation, and the pipe is created with
 //! FILE_FLAG_FIRST_PIPE_INSTANCE so a squatting user pipe can never
@@ -67,7 +68,7 @@ use crate::protocol::{MAX_FRAME_LEN, Reply, Request};
 pub const PIPE_NAME: &str = r"\\.\pipe\rvpn-service";
 
 /// See the module docs for the access-control rationale.
-const SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)";
+const SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)";
 
 const BUFFER_SIZE: u32 = 4096;
 
@@ -144,6 +145,10 @@ pub fn serve(service_state: &str) -> Result<()> {
 /// so the SCM path can fail the service start when creation fails.
 pub(crate) fn serve_loop(handle: HANDLE, service_state: &str) -> Result<()> {
     info!(pipe = PIPE_NAME, "control pipe listening");
+    // The filter state lives here, not per client session: it must survive
+    // individual client connections (a client connects per verb, and a
+    // crashed client's filters must stay installed — fail closed).
+    let mut filters = crate::verbs::ServiceFilters::new();
     loop {
         let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) };
         // ConnectNamedPipe reports ERROR_PIPE_CONNECTED when the client
@@ -174,7 +179,7 @@ pub(crate) fn serve_loop(handle: HANDLE, service_state: &str) -> Result<()> {
             }
         };
         info!(pid = identity.pid, image = %identity.image, "pipe client connected");
-        if let Err(e) = serve_client(handle, service_state) {
+        if let Err(e) = serve_client(handle, service_state, &mut filters) {
             warn!("pipe client session ended: {e:#}");
         }
         unsafe {
@@ -228,16 +233,32 @@ fn authenticate_client(handle: HANDLE) -> Result<ClientIdentity> {
     Ok(ClientIdentity { pid, image })
 }
 
-fn serve_client(handle: HANDLE, service_state: &str) -> Result<()> {
+fn serve_client(
+    handle: HANDLE,
+    service_state: &str,
+    filters: &mut crate::verbs::ServiceFilters,
+) -> Result<()> {
     // Wrap the raw handle for std IO, then hand ownership back so the pipe
     // handle survives for DisconnectNamedPipe and the next client.
     let mut file = unsafe { File::from_raw_handle(handle as _) };
-    let result = serve_client_io(&mut file, service_state);
+    let result = serve_client_io(&mut file, service_state, filters);
     let _ = file.into_raw_handle();
     result
 }
 
-fn serve_client_io(file: &mut File, service_state: &str) -> Result<()> {
+/// Framing note (message mode): the pipe is PIPE_TYPE_MESSAGE on both
+/// ends, so each client WriteFile is exactly one message and reads
+/// truncate at the buffer size — the 4-byte header read below consumes
+/// the header message only, and the payload must arrive as its own
+/// message. A client writing one combined header+payload message would
+/// silently lose the payload bytes past the 4-byte buffer. Byte mode
+/// would make reads a plain stream instead; the two-message layout is
+/// kept deliberately because it pins frame boundaries in the protocol.
+fn serve_client_io(
+    file: &mut File,
+    service_state: &str,
+    filters: &mut crate::verbs::ServiceFilters,
+) -> Result<()> {
     loop {
         // One deadline covers the header and its payload, so a partial
         // frame cannot extend the session either.
@@ -256,7 +277,7 @@ fn serve_client_io(file: &mut File, service_state: &str) -> Result<()> {
         let mut payload = vec![0u8; len];
         read_exact_timeout(file, &mut payload, deadline)?;
         let reply = match serde_json::from_slice::<Request>(&payload) {
-            Ok(req) => req.handle(service_state),
+            Ok(req) => filters.handle(&req, service_state),
             Err(e) => Reply::Error {
                 message: format!("malformed request: {e}"),
             },

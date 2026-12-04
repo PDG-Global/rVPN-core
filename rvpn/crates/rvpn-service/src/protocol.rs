@@ -5,7 +5,12 @@
 //! Each message on the pipe is a 4-byte little-endian length followed by
 //! that many bytes of JSON. Serde renders unit variants as plain strings
 //! (`"Ping"`) and struct variants as tagged objects
-//! (`{"Status": {...}}`).
+//! (`{"Connect": {...}}`).
+//!
+//! rvpn-client duplicates these enums (its `windows/service_pipe.rs`): the
+//! two crates share no library, so any change here must be mirrored there.
+
+use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
@@ -17,10 +22,16 @@ pub const MAX_FRAME_LEN: usize = 64 * 1024;
 pub enum Request {
     Ping,
     Status,
-    /// Will later carry the parameters needed to bring up the TUN session
-    /// and apply routes/DNS (the logic that today lives in
-    /// rvpn-client/src/windows/routes.rs).
-    Connect,
+    /// Install the session leak-protection blocks for a tunnel to
+    /// `server_ip`:`server_port`, swapping out any previous session's
+    /// filters without an unprotected window (see wfp.rs).
+    Connect { server_ip: Ipv4Addr, server_port: u16 },
+    /// Install the per-attempt permits scoped to the tunnel adapter whose
+    /// NET_LUID value is `tunnel_luid`, replacing the previous attempt's
+    /// permits. Requires a Connect first (fail closed otherwise).
+    TunnelPermit { tunnel_luid: u64 },
+    /// Tear the session down: delete every rVPN WFP filter (permits and
+    /// blocks), reopening the network.
     Disconnect,
 }
 
@@ -30,28 +41,66 @@ pub enum Reply {
     Status {
         /// SCM state the service last reported, e.g. "running".
         service_state: String,
-        /// Whether a TUN session is currently up. Always false until
-        /// Connect/Disconnect are implemented.
+        /// Whether tunnel permits are currently installed (a tunnel
+        /// attempt is live). Session blocks alone (between Connect and
+        /// TunnelPermit, or across a reconnect) do not count: the kill
+        /// switch is up but no tunnel is.
         tun_active: bool,
+    },
+    /// A verb (Connect / TunnelPermit) completed.
+    Ok,
+    /// Disconnect completed; `deleted` is the number of rVPN filters the
+    /// provider-enumeration wipe removed. The count is reported because a
+    /// service restart within the same boot leaves filters installed while
+    /// the in-memory state is empty — a Disconnect must prove it deleted
+    /// them, not just its own guards.
+    Disconnected {
+        deleted: usize,
     },
     Error {
         message: String,
     },
 }
 
-impl Request {
-    pub fn handle(&self, service_state: &str) -> Reply {
-        match self {
-            Request::Ping => Reply::Pong,
-            Request::Status => Reply::Status {
-                service_state: service_state.to_string(),
-                tun_active: false,
-            },
-            Request::Connect | Request::Disconnect => Reply::Error {
-                message: "not implemented: will host the TUN session and \
-                          route/DNS application in a later milestone"
-                    .to_string(),
-            },
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wire format must match the client's duplicated enums exactly
+    /// (its windows/service_pipe.rs has the same assertions): serde
+    /// renders unit variants as plain strings and struct variants as
+    /// tagged objects.
+    #[test]
+    fn wire_format_matches_the_client() {
+        assert_eq!(serde_json::to_string(&Request::Ping).unwrap(), "\"Ping\"");
+        assert_eq!(
+            serde_json::to_string(&Request::Disconnect).unwrap(),
+            "\"Disconnect\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::Connect {
+                server_ip: Ipv4Addr::new(203, 0, 113, 7),
+                server_port: 443,
+            })
+            .unwrap(),
+            "{\"Connect\":{\"server_ip\":\"203.0.113.7\",\"server_port\":443}}"
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::TunnelPermit { tunnel_luid: 42 }).unwrap(),
+            "{\"TunnelPermit\":{\"tunnel_luid\":42}}"
+        );
+        assert!(matches!(
+            serde_json::from_str::<Reply>("\"Ok\"").unwrap(),
+            Reply::Ok
+        ));
+        match serde_json::from_str::<Reply>("{\"Disconnected\":{\"deleted\":7}}").unwrap() {
+            Reply::Disconnected { deleted } => assert_eq!(deleted, 7),
+            other => panic!("Disconnected reply expected, got {other:?}"),
+        }
+        match serde_json::from_str::<Reply>("{\"Error\":{\"message\":\"x\"}}").unwrap() {
+            Reply::Error { message } => assert_eq!(message, "x"),
+            other => panic!("Error reply expected, got {other:?}"),
         }
     }
 }
