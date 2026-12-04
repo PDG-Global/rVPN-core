@@ -277,6 +277,11 @@ impl Ipv6BlockGuard {
     pub fn delete(&self) -> Result<()> {
         delete_keys_with_ops(self.engine, &self.filter_keys, self.ops.delete)
     }
+
+    /// Number of filters installed under this guard.
+    pub fn filter_count(&self) -> usize {
+        self.filter_keys.len()
+    }
 }
 
 impl Drop for Ipv6BlockGuard {
@@ -653,6 +658,11 @@ impl FilterGuard {
     pub fn delete(&self) -> Result<()> {
         delete_keys_with_ops(self.engine, &self.filter_keys, self.ops.delete)
     }
+
+    /// Number of filters installed under this guard.
+    pub fn filter_count(&self) -> usize {
+        self.filter_keys.len()
+    }
 }
 
 impl Drop for FilterGuard {
@@ -759,6 +769,15 @@ pub struct LeakBlocks {
 }
 
 impl LeakBlocks {
+    /// Total number of filters across the five session plans.
+    pub fn filter_count(&self) -> usize {
+        self._v6.filter_count()
+            + self._dns.filter_count()
+            + self._dns_transport.filter_count()
+            + self._v4.filter_count()
+            + self._inbound.filter_count()
+    }
+
     /// Delete every session filter by key (Disconnect). Best effort across
     /// the five plans: a failure on one does not skip the rest; the first
     /// error is reported after all plans were attempted. The engines close
