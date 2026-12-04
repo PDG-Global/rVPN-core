@@ -28,6 +28,16 @@ windows-sys = { version = "0.48", features = [
     "Win32_System_IO",
     "Win32_System_Memory",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_Services",
     "Win32_System_Threading",
+] }
+# The WFP filter engine bindings (same version the client pins).
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Rpc",
 ] }

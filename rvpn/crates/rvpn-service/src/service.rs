@@ -17,6 +17,9 @@ use windows_sys::Win32::System::Services::{
     SetServiceStatus, StartServiceCtrlDispatcherW,
 };
 
+// NOTE for the installer (later PR): register the service with
+// `depend= BFE` so the Base Filtering Engine is running before we
+// wipe/install WFP filters at service start.
 const SERVICE_NAME: &str = "rvpn-service";
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -95,6 +98,13 @@ extern "system" fn service_main(_num_args: u32, _args: *mut windows_sys::core::P
         return;
     }
     STATUS_HANDLE.store(handle, Ordering::SeqCst);
+
+    // Boot wipe, before serving: on the first service start after a reboot
+    // (the volatile boot marker is gone) every rVPN WFP filter left by the
+    // previous boot is deleted, so a reboot always starts with an open
+    // network. The marker is created only after a successful wipe; all
+    // failures are logged inside, never fatal.
+    crate::boot::maintain_filters_on_boot();
 
     // Create the control pipe BEFORE reporting SERVICE_RUNNING: if someone
     // is squatting on the pipe name or creation otherwise fails, the
