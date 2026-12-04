@@ -128,7 +128,9 @@ impl TunDevice {
             .map_err(|e| anyhow::anyhow!("Failed to get adapter index: {}", e))
     }
 
-    /// Windows: name of the wintun adapter (for DNS setup via netsh).
+    /// Windows: friendly name of the wintun adapter — sent to rvpn-service
+    /// in the Connect verb (it binds TunnelPermit to this name) and used
+    /// for DNS setup via netsh.
     #[cfg(windows)]
     pub fn adapter_name(&self) -> Result<String> {
         let device = self
