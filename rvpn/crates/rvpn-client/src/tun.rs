@@ -15,6 +15,7 @@ use crate::websocket::{Message, WebSocketWriter};
 use rvpn_core::crypto::DoubleRatchet;
 use rvpn_core::protocol::packet::parse_packet;
 use rvpn_core::protocol::{ControlMessage, MultiplexedFrame};
+#[cfg(windows)]
 use rvpn_core::WINTUN_TUNNEL_TYPE;
 
 /// Flow ID for TUN data frames (flow_id 0 is reserved for control messages)
@@ -62,10 +63,11 @@ impl TunDevice {
                 // TunnelPermit LUID check accepts only the pinned value.
                 let builder = tun_rs::DeviceBuilder::new()
                     .name(name)
-                    .description(WINTUN_TUNNEL_TYPE)
                     .mtu(config.mtu)
                     .layer(tun_rs::Layer::L3)
                     .ipv4(ip_addr, prefix_len, None);
+                #[cfg(windows)]
+                let builder = builder.description(WINTUN_TUNNEL_TYPE);
                 #[cfg(not(windows))]
                 let builder = builder.packet_information(false);
                 #[cfg(windows)]
@@ -82,10 +84,11 @@ impl TunDevice {
                 let wintun = crate::windows::wintun::resolve_and_verify()?;
                 // Same pinned wintun tunnel type as the named path above.
                 let builder = tun_rs::DeviceBuilder::new()
-                    .description(WINTUN_TUNNEL_TYPE)
                     .mtu(config.mtu)
                     .layer(tun_rs::Layer::L3)
                     .ipv4(ip_addr, prefix_len, None);
+                #[cfg(windows)]
+                let builder = builder.description(WINTUN_TUNNEL_TYPE);
                 #[cfg(not(windows))]
                 let builder = builder.packet_information(false);
                 #[cfg(windows)]
