@@ -55,11 +55,15 @@ impl TunnelPermits {
 }
 
 /// Everything the service currently has installed, behind the pipe verbs.
-/// Both halves are None again only after a successful Disconnect (or a
-/// wipe): while either is Some the machine is fail closed.
+/// `blocks` and `adapter_name` are Some/None together (set by Connect,
+/// cleared by Disconnect); `permits` is None again whenever no attempt is
+/// live. While any of them is Some the machine is fail closed.
 #[derive(Default)]
 pub struct ServiceFilters {
     blocks: Option<LeakBlocks>,
+    /// Friendly name of the tunnel adapter the session's Connect declared;
+    /// TunnelPermit binds its LUID check to exactly this name (adapter.rs).
+    adapter_name: Option<String>,
     permits: Option<TunnelPermits>,
 }
 
@@ -68,13 +72,17 @@ pub struct ServiceFilters {
 /// the adapter list.
 #[derive(Clone, Copy)]
 pub struct VerbOps {
-    install_leak_blocks: fn(Ipv4Addr, u16) -> Result<LeakBlocks>,
+    /// Installs the session blocks; the usize is the number of stale
+    /// filters the swap's sweep could NOT delete (surfaced in the
+    /// Connected reply).
+    install_leak_blocks: fn(Ipv4Addr, u16) -> Result<(LeakBlocks, usize)>,
     permit_dns: fn(u64) -> Result<FilterGuard>,
     permit_dns_transport: fn(u64) -> Result<FilterGuard>,
     permit_ipv4: fn(u64) -> Result<FilterGuard>,
     block_inbound: fn(u64) -> Result<FilterGuard>,
-    /// The LUID exists and belongs to a Wintun adapter (adapter.rs).
-    validate_luid: fn(u64) -> Result<()>,
+    /// The LUID exists, belongs to a Wintun adapter, and that adapter's
+    /// friendly name is the session's Connect name (adapter.rs).
+    validate_luid: fn(u64, &str) -> Result<()>,
     /// Delete EVERY filter carrying the rVPN provider key and return the
     /// count (wfp::wipe_all_rvpn_filters). Authoritative for Disconnect:
     /// it also removes filters whose guards were lost when the service
@@ -118,13 +126,27 @@ impl ServiceFilters {
             Request::Connect {
                 server_ip,
                 server_port,
-            } => self.connect(*server_ip, *server_port, ops),
+                adapter_name,
+            } => self.connect(*server_ip, *server_port, adapter_name, ops),
             Request::TunnelPermit { tunnel_luid } => self.tunnel_permit(*tunnel_luid, ops),
             Request::Disconnect => self.disconnect(ops),
         }
     }
 
-    fn connect(&mut self, server_ip: Ipv4Addr, server_port: u16, ops: VerbOps) -> Reply {
+    fn connect(
+        &mut self,
+        server_ip: Ipv4Addr,
+        server_port: u16,
+        adapter_name: &str,
+        ops: VerbOps,
+    ) -> Reply {
+        // An empty name could never match an adapter's friendly name, so
+        // every later TunnelPermit would fail — refuse it up front.
+        if adapter_name.is_empty() {
+            return Reply::Error {
+                message: "Connect refused: the tunnel adapter name is empty".to_string(),
+            };
+        }
         // install_leak_blocks is itself a swap: identical leftovers are
         // adopted, stale keys are swept only after the new filters are in
         // place, and a failed install leaves the previous session's
@@ -132,19 +154,20 @@ impl ServiceFilters {
         // session alive through a failed Connect; dropping the old guard
         // closes only engine handles, never the filters.
         match (ops.install_leak_blocks)(server_ip, server_port) {
-            Ok(blocks) => {
+            Ok((blocks, stale)) => {
                 info!(
-                    "Connect: leak blocks installed for {server_ip}:{server_port} ({} filters)",
+                    "Connect: leak blocks installed for {server_ip}:{server_port} ({} filters, adapter '{adapter_name}', {stale} unswept stale filter(s))",
                     blocks.filter_count()
                 );
                 self.blocks = Some(blocks);
+                self.adapter_name = Some(adapter_name.to_string());
                 // The install's sweep deleted the previous attempt's
                 // permit filters (old − new), so the in-memory permit
                 // guards are now stale; dropping them closes only engine
                 // handles. Leaving Some would let Status report a tunnel
                 // that no longer has permits.
                 self.permits = None;
-                Reply::Ok
+                Reply::Connected { stale }
             }
             Err(e) => Reply::Error {
                 message: format!("Connect failed (previous session untouched): {e:#}"),
@@ -160,10 +183,19 @@ impl ServiceFilters {
                 message: "TunnelPermit before Connect: no session blocks installed".to_string(),
             };
         }
-        // Never install permits scoped to an adapter that is not the
-        // tunnel: a physical adapter's LUID would carve it out of the
-        // kill switch.
-        if let Err(e) = (ops.validate_luid)(tunnel_luid) {
+        let Some(adapter_name) = self.adapter_name.clone() else {
+            // Unreachable by construction (Connect sets both), but a
+            // missing binding must fail closed, not permit anything.
+            return Reply::Error {
+                message: "TunnelPermit rejected: no session adapter name (Connect again)"
+                    .to_string(),
+            };
+        };
+        // Never install permits scoped to an adapter that is not this
+        // session's tunnel: a physical adapter's LUID would carve it out
+        // of the kill switch, and another session's Wintun adapter is not
+        // ours to permit. The check binds the LUID to the Connect name.
+        if let Err(e) = (ops.validate_luid)(tunnel_luid, &adapter_name) {
             return Reply::Error {
                 message: format!("TunnelPermit rejected: {e:#}"),
             };
@@ -224,6 +256,7 @@ impl ServiceFilters {
                 }
             }
         }
+        self.adapter_name = None;
         match first_err {
             Some(e) => Reply::Error {
                 message: format!("Disconnect: some filters could not be deleted: {e:#}"),
@@ -282,6 +315,7 @@ mod tests {
 
     const SERVER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
     const PORT: u16 = 443;
+    const ADAPTER: &str = "rvpn-test0";
     const LUID_1: u64 = 0x1111_0001;
     const LUID_2: u64 = 0x2222_0002;
 
@@ -291,17 +325,22 @@ mod tests {
     static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
     /// Count the wipe stub reports.
     static WIPE_COUNT: AtomicUsize = AtomicUsize::new(0);
+    /// Unswept-stale count the connect stub reports in its tuple.
+    static STALE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
     fn recorded() -> Vec<String> {
         EVENTS.lock().unwrap().clone()
     }
 
-    fn stub_connect_ok(_ip: Ipv4Addr, _port: u16) -> Result<LeakBlocks> {
+    fn stub_connect_ok(_ip: Ipv4Addr, _port: u16) -> Result<(LeakBlocks, usize)> {
         EVENTS.lock().unwrap().push("connect".to_string());
-        Ok(LeakBlocks::stub(stub_delete, stub_close))
+        Ok((
+            LeakBlocks::stub(stub_delete, stub_close),
+            STALE_COUNT.load(Ordering::SeqCst),
+        ))
     }
 
-    fn stub_connect_fail(_ip: Ipv4Addr, _port: u16) -> Result<LeakBlocks> {
+    fn stub_connect_fail(_ip: Ipv4Addr, _port: u16) -> Result<(LeakBlocks, usize)> {
         EVENTS.lock().unwrap().push("connect:fail".to_string());
         anyhow::bail!("injected WFP failure")
     }
@@ -335,14 +374,20 @@ mod tests {
 
     fn stub_close(_engine: HANDLE) {}
 
-    fn stub_validate_ok(luid: u64) -> Result<()> {
-        EVENTS.lock().unwrap().push(format!("validate:{luid:#x}"));
+    fn stub_validate_ok(luid: u64, name: &str) -> Result<()> {
+        EVENTS
+            .lock()
+            .unwrap()
+            .push(format!("validate:{luid:#x}:{name}"));
         Ok(())
     }
 
-    fn stub_validate_fail(luid: u64) -> Result<()> {
-        EVENTS.lock().unwrap().push(format!("validate:{luid:#x}"));
-        anyhow::bail!("not a Wintun tunnel adapter")
+    fn stub_validate_fail(luid: u64, name: &str) -> Result<()> {
+        EVENTS
+            .lock()
+            .unwrap()
+            .push(format!("validate:{luid:#x}:{name}"));
+        anyhow::bail!("not this session's Wintun tunnel adapter")
     }
 
     fn stub_wipe() -> Result<usize> {
@@ -351,8 +396,8 @@ mod tests {
     }
 
     fn test_ops(
-        connect: fn(Ipv4Addr, u16) -> Result<LeakBlocks>,
-        validate: fn(u64) -> Result<()>,
+        connect: fn(Ipv4Addr, u16) -> Result<(LeakBlocks, usize)>,
+        validate: fn(u64, &str) -> Result<()>,
     ) -> VerbOps {
         VerbOps {
             install_leak_blocks: connect,
@@ -369,6 +414,7 @@ mod tests {
         Request::Connect {
             server_ip: SERVER,
             server_port: PORT,
+            adapter_name: ADAPTER.to_string(),
         }
     }
 
@@ -400,9 +446,10 @@ mod tests {
             other => panic!("Status reply expected, got {other:?}"),
         }
 
+        STALE_COUNT.store(0, Ordering::SeqCst);
         assert!(matches!(
             filters.handle_with_ops(&connect_req(), "test", ops),
-            Reply::Ok
+            Reply::Connected { stale: 0 }
         ));
         match filters.handle_with_ops(&Request::Status, "test", ops) {
             Reply::Status { tun_active, .. } => {
@@ -450,7 +497,7 @@ mod tests {
         let mut filters = ServiceFilters::new();
         assert!(matches!(
             filters.handle_with_ops(&connect_req(), "test", ops),
-            Reply::Ok
+            Reply::Connected { .. }
         ));
         EVENTS.lock().unwrap().clear();
 
@@ -460,8 +507,88 @@ mod tests {
         }
         assert_eq!(
             recorded(),
-            vec![format!("validate:{LUID_1:#x}")],
-            "validated, then refused before any install"
+            vec![format!("validate:{LUID_1:#x}:{ADAPTER}")],
+            "validated against the session's Connect name, then refused before any install"
+        );
+    }
+
+    /// The LUID check is bound to THIS session's Connect adapter name: the
+    /// name the service hands to validation is the one the client declared
+    /// in Connect, so permits cannot be scoped to another session's
+    /// adapter. (The name-vs-adapter comparison itself is adapter.rs's
+    /// wintun_luid_with_a_different_name_is_rejected.)
+    #[test]
+    fn permit_validation_uses_the_connect_adapter_name() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        EVENTS.lock().unwrap().clear();
+        let ops = test_ops(stub_connect_ok, stub_validate_ok);
+        let mut filters = ServiceFilters::new();
+        filters.handle_with_ops(
+            &Request::Connect {
+                server_ip: SERVER,
+                server_port: PORT,
+                adapter_name: "session-alpha0".to_string(),
+            },
+            "test",
+            ops,
+        );
+        EVENTS.lock().unwrap().clear();
+
+        assert!(matches!(
+            filters.handle_with_ops(&permit_req(LUID_1), "test", ops),
+            Reply::Ok
+        ));
+        assert!(
+            recorded()
+                .iter()
+                .any(|e| e == &format!("validate:{LUID_1:#x}:session-alpha0")),
+            "the validator saw the session's own adapter name: {:?}",
+            recorded()
+        );
+    }
+
+    /// The Connected reply carries the sweep's unswept-stale count so the
+    /// client can warn (N3's warn-and-succeed must not stay invisible).
+    #[test]
+    fn connect_reply_reports_the_unswept_stale_count() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        EVENTS.lock().unwrap().clear();
+        let ops = test_ops(stub_connect_ok, stub_validate_ok);
+        let mut filters = ServiceFilters::new();
+
+        STALE_COUNT.store(2, Ordering::SeqCst);
+        match filters.handle_with_ops(&connect_req(), "test", ops) {
+            Reply::Connected { stale } => assert_eq!(stale, 2, "the reply surfaces the count"),
+            other => panic!("Connected reply expected, got {other:?}"),
+        }
+        STALE_COUNT.store(0, Ordering::SeqCst);
+    }
+
+    /// A Connect with an empty adapter name is refused: no TunnelPermit
+    /// could ever match it, and nothing is installed.
+    #[test]
+    fn connect_with_an_empty_adapter_name_is_refused() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        EVENTS.lock().unwrap().clear();
+        let ops = test_ops(stub_connect_ok, stub_validate_ok);
+        let mut filters = ServiceFilters::new();
+
+        match filters.handle_with_ops(
+            &Request::Connect {
+                server_ip: SERVER,
+                server_port: PORT,
+                adapter_name: String::new(),
+            },
+            "test",
+            ops,
+        ) {
+            Reply::Error { message } => assert!(message.contains("empty")),
+            other => panic!("Error reply expected, got {other:?}"),
+        }
+        assert!(
+            recorded().is_empty(),
+            "nothing was installed: {:?}",
+            recorded()
         );
     }
 
@@ -572,7 +699,7 @@ mod tests {
         let ok_ops = test_ops(stub_connect_ok, stub_validate_ok);
         assert!(matches!(
             filters.handle_with_ops(&connect_req(), "test", ok_ops),
-            Reply::Ok
+            Reply::Connected { .. }
         ));
         EVENTS.lock().unwrap().clear();
 
@@ -618,7 +745,7 @@ mod tests {
 
         assert!(matches!(
             filters.handle_with_ops(&connect_req(), "test", ops),
-            Reply::Ok
+            Reply::Connected { .. }
         ));
         match filters.handle_with_ops(&Request::Status, "test", ops) {
             Reply::Status { tun_active, .. } => assert!(

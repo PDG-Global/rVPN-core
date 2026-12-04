@@ -975,8 +975,9 @@ pub const WIN32_LEAK_OPS: LeakBlockOps = LeakBlockOps {
 /// out, not wiped first: the install adopts every leftover it re-derives
 /// and only then deletes the stale keys (see [`LeakBlockOps::sweep`]).
 /// Runs as the service (SYSTEM), which is the level WFP filter add
-/// requires.
-pub fn install_leak_blocks(server_ip: Ipv4Addr, server_port: u16) -> Result<LeakBlocks> {
+/// requires. The returned usize counts the stale keys the sweep could NOT
+/// delete (0 = clean sweep); the Connect verb surfaces it in its reply.
+pub fn install_leak_blocks(server_ip: Ipv4Addr, server_port: u16) -> Result<(LeakBlocks, usize)> {
     install_leak_blocks_with_ops(server_ip, server_port, WIN32_LEAK_OPS)
 }
 
@@ -984,7 +985,7 @@ fn install_leak_blocks_with_ops(
     server_ip: Ipv4Addr,
     server_port: u16,
     ops: LeakBlockOps,
-) -> Result<LeakBlocks> {
+) -> Result<(LeakBlocks, usize)> {
     // Snapshot every rVPN-provider key BEFORE installing. A snapshot
     // failure aborts the Connect: swapping against an unknown leftover set
     // could leave the old server permitted or delete the wrong keys.
@@ -1062,23 +1063,28 @@ fn install_leak_blocks_with_ops(
     // keeps the machine protected throughout. Best effort per key, like
     // every delete path. A sweep FAILURE is warn-and-succeed, never
     // rollback: the new set is fully installed, so the session is
-    // protected; rolling back new−old would tear down the fresh blocks
-    // (fail open, the worse failure). The stale keys that could not be
-    // deleted — the old server's permit stays permitted off-tunnel — are
-    // cleared by the next Connect, a Disconnect, or --reset-filters.
+    // protected, and the unswept keys do not weaken it — the stale
+    // old-server permit lets traffic reach the OLD server off-tunnel, not
+    // past the kill switch. (Rolling back new−old would NOT fail open —
+    // the adopted old blocks are in the preserved set — but it would
+    // abort a healthy Connect over a harmless leftover.) The stale keys
+    // are cleared by the next Connect, a Disconnect, or --reset-filters;
+    // the unswept count is returned so the Connect reply can surface it
+    // to the client instead of it living only in this log.
     let new_set = blocks.filter_keys();
     let stale: Vec<GUID> = old_keys
         .iter()
         .filter(|key| !new_set.contains(*key))
         .copied()
         .collect();
-    if let Err(e) = sweep_keys(ops.sweep, &stale) {
+    let unswept = sweep_stale_keys(ops.sweep, &stale);
+    if unswept > 0 {
         tracing::warn!(
-            "Connect sweep failed; {} stale rVPN filter(s) remain installed (the old server's permit stays allowed off-tunnel until the next Connect/Disconnect/--reset-filters): {e:#}",
+            "Connect sweep left {unswept} of {} stale rVPN filter(s) installed (the old server's permit stays allowed off-tunnel until the next Connect/Disconnect/--reset-filters; the count goes to the client in the Connected reply)",
             stale.len()
         );
     }
-    Ok(blocks)
+    Ok((blocks, unswept))
 }
 
 /// Every filter key the five session plans installed (or adopted), for the
@@ -1130,16 +1136,30 @@ fn snapshot_rvpn_keys(ops: WipeOps) -> Result<Vec<GUID>> {
         .collect())
 }
 
-/// Delete the stale snapshot keys (old minus new) through the sweep ops.
-/// An empty stale set needs no engine at all.
-fn sweep_keys(ops: WipeOps, keys: &[GUID]) -> Result<()> {
+/// Delete the stale snapshot keys (old minus new) through the sweep ops,
+/// best effort per key, and return how many could NOT be deleted (0 =
+/// clean sweep). An empty stale set needs no engine at all; an engine
+/// open failure counts every key as unswept.
+fn sweep_stale_keys(ops: WipeOps, keys: &[GUID]) -> usize {
     if keys.is_empty() {
-        return Ok(());
+        return 0;
     }
-    let engine = (ops.open)()?;
-    let result = delete_keys_with_ops(engine, keys, ops.delete);
+    let engine = match (ops.open)() {
+        Ok(engine) => engine,
+        Err(e) => {
+            tracing::warn!("Connect sweep could not open the WFP engine: {e:#}");
+            return keys.len();
+        }
+    };
+    let mut failed = 0usize;
+    for &key in keys {
+        if let Err(e) = (ops.delete)(engine, key) {
+            tracing::warn!("Connect sweep could not delete stale filter {key:?}: {e:#}");
+            failed += 1;
+        }
+    }
     (ops.close)(engine);
-    result
+    failed
 }
 
 /// The full DNS filter set: loopback and tunnel permits at PERMIT_WEIGHT,
@@ -2647,8 +2667,9 @@ mod tests {
             dns_test_ops_with_close(stub_add, stub_permit_dns_transport_close);
         let ipv4_permit_ops = dns_test_ops_with_close(stub_add, stub_permit_ipv4_close);
 
-        let blocks = install_leak_blocks_with_ops(TEST_SERVER_IP, TEST_SERVER_PORT, leak_ops)
+        let (blocks, unswept) = install_leak_blocks_with_ops(TEST_SERVER_IP, TEST_SERVER_PORT, leak_ops)
             .expect("session blocks install");
+        assert_eq!(unswept, 0, "empty engine: a clean sweep");
         assert_eq!(
             IPV6_INSTALLED.load(Ordering::SeqCst),
             1,
@@ -3561,7 +3582,7 @@ mod tests {
         // Session A installs; a dead attempt's permits install on top; a
         // simulated restart drops every guard without deleting (non-dynamic
         // filters stay installed).
-        let session_a =
+        let (session_a, _) =
             install_leak_blocks_with_ops(TEST_SERVER_IP, TEST_SERVER_PORT, installed_leak_ops())
                 .expect("session A installs");
         let a_keys = installed_keys();
@@ -3590,8 +3611,13 @@ mod tests {
 
         // Session B: snapshot A's keys, install (adopting everything
         // identical), then sweep exactly the stale keys.
-        let session_b = install_leak_blocks_with_ops(SERVER_B, TEST_SERVER_PORT, installed_leak_ops())
-            .expect("session B installs");
+        let (session_b, unswept) =
+            install_leak_blocks_with_ops(SERVER_B, TEST_SERVER_PORT, installed_leak_ops())
+                .expect("session B installs");
+        assert_eq!(
+            unswept, 0,
+            "the sweep removed every stale key: nothing unswept"
+        );
 
         let events = EVENTS.lock().unwrap();
         let deleted: Vec<GUID> = events
@@ -3659,7 +3685,7 @@ mod tests {
         let _lock = TEST_LOCK.lock().unwrap();
         reset_fake_engine();
 
-        let session_a =
+        let (session_a, _) =
             install_leak_blocks_with_ops(TEST_SERVER_IP, TEST_SERVER_PORT, installed_leak_ops())
                 .expect("session A installs");
         let a_keys = installed_keys();
@@ -3710,14 +3736,15 @@ mod tests {
     /// warn-and-succeed): the new session's set is fully installed, and
     /// the stale keys it could not delete remain — the old server's
     /// permit stays permitted until a later cleanup, but the kill switch
-    /// is never torn down.
+    /// is never torn down. The unswept count is returned so the Connect
+    /// reply can surface it.
     #[test]
     fn sweep_failure_is_warn_and_succeed() {
         const SERVER_B: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
         let _lock = TEST_LOCK.lock().unwrap();
         reset_fake_engine();
 
-        let session_a =
+        let (session_a, _) =
             install_leak_blocks_with_ops(TEST_SERVER_IP, TEST_SERVER_PORT, installed_leak_ops())
                 .expect("session A installs");
         let a_keys = installed_keys();
@@ -3734,8 +3761,12 @@ mod tests {
             delete: stub_delete_fail,
             close: stub_close,
         };
-        let session_b = install_leak_blocks_with_ops(SERVER_B, TEST_SERVER_PORT, ops)
+        let (session_b, unswept) = install_leak_blocks_with_ops(SERVER_B, TEST_SERVER_PORT, ops)
             .expect("a sweep failure does not fail the Connect");
+        assert_eq!(
+            unswept, 1,
+            "exactly A's server permit was stale and could not be swept"
+        );
         let b_keys = installed_keys();
         // B's full set is installed, PLUS the stale A keys the sweep could
         // not delete (A's server permit — the only content-different key).

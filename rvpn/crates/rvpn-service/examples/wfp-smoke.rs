@@ -50,9 +50,9 @@ mod smoke {
     fn install() -> Result<()> {
         // The real production path: wipes any pre-existing rVPN filters
         // (fresh slate), then installs the five session plans.
-        let blocks = super::wfp::install_leak_blocks(DUMMY_SERVER, DUMMY_PORT)?;
+        let (blocks, unswept) = super::wfp::install_leak_blocks(DUMMY_SERVER, DUMMY_PORT)?;
         println!(
-            "SMOKE: leak blocks: {} filters (IPv6 block, DNS block, DNS transport block, IPv4 kill switch, inbound LAN-only)",
+            "SMOKE: leak blocks: {} filters (IPv6 block, DNS block, DNS transport block, IPv4 kill switch, inbound LAN-only); {unswept} stale filter(s) unswept",
             blocks.filter_count()
         );
         // Per-attempt permits pinned to the dummy LUID (the reconnect-safe
