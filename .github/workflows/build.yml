@@ -15,7 +15,9 @@ name: build
 #           workspace rust-version together.
 #   windows-release — the Windows gate: the cfg(windows) WFP/leak-block
 #           code never compiles on the macOS job, so this builds and tests
-#           rvpn-client --release on windows-latest with SSL_CERT_FILE
+#           rvpn-client and rvpn-service --release on windows-latest (the
+#           service owns the WFP filters since #51, and its tests are the
+#           only CI coverage of that code) with SSL_CERT_FILE
 #           provably unset (the release TLS path must stand on the Windows
 #           root store alone, PR #43) and fails if debug-only watch strings
 #           survive into the release binary (Thomas's manual zip check for
@@ -83,8 +85,12 @@ jobs:
             Write-Error "SSL_CERT_FILE is set ($env:SSL_CERT_FILE); the release build must not see it"
             exit 1
           }
-      - name: release tests (compiles the cfg(windows) WFP code the macOS job skips)
+      - name: release tests
         run: cargo test -p rvpn-client --lib --release
+      - name: rvpn-service release tests (the cfg(windows) WFP/leak-block code the macOS job skips)
+        run: cargo test -p rvpn-service --release
+      - name: rvpn-service release build with examples (wfp-smoke dev tool)
+        run: cargo build -p rvpn-service --release --examples
       - name: release binary carries no debug-only watch strings
         shell: pwsh
         run: |
