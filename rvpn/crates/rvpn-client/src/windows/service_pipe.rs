@@ -130,10 +130,13 @@ impl Drop for HandleGuard {
 
 /// Prove the pipe server is rvpn-service: identify the process serving
 /// the pipe, open its token and require the token's user SID to be
-/// LocalSystem (S-1-5-18). A local user squatting on the pipe name while
-/// the service is down fails this check — without it, a believed
-/// `Reply::Ok` could come from an attacker pipe. Fail closed: any step
-/// that cannot be performed is an error, and the request is never sent.
+/// LocalSystem (S-1-5-18), then require the pipe object itself to be
+/// owned by LocalSystem (the PID-reuse race the token check alone leaves,
+/// see [`verify_pipe_owner_is_local_system`]). A local user squatting on
+/// the pipe name while the service is down fails this check — without it,
+/// a believed `Reply::Ok` could come from an attacker pipe. Fail closed:
+/// any step that cannot be performed is an error, and the request is
+/// never sent.
 fn verify_server_is_local_system(pipe: &File) -> Result<()> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{
@@ -173,7 +176,10 @@ fn verify_server_is_local_system(pipe: &File) -> Result<()> {
         )
     }
     .context("cannot read the pipe server token's user (fail closed)")?;
-    let user_sid = unsafe { (*user_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    // The byte buffer's alignment is not guaranteed to match TOKEN_USER's,
+    // so read the header with read_unaligned instead of dereferencing.
+    let token_user = unsafe { user_buf.as_ptr().cast::<TOKEN_USER>().read_unaligned() };
+    let user_sid = token_user.User.Sid;
 
     // S-1-5-18 (NT AUTHORITY\SYSTEM) as a well-known SID; the buffer is
     // far larger than the 12 bytes it needs.
@@ -184,6 +190,53 @@ fn verify_server_is_local_system(pipe: &File) -> Result<()> {
         .context("cannot build the LocalSystem SID (fail closed)")?;
     unsafe { EqualSid(user_sid, system_sid) }
         .context("the pipe server is not LocalSystem; refusing to trust it")?;
+    verify_pipe_owner_is_local_system(pipe)
+}
+
+/// Second half of the server proof: the pipe OBJECT must be owned by
+/// LocalSystem (S-1-5-18). The PID-token check alone has a PID-reuse
+/// race — the service dies, its PID is recycled by a squatting process
+/// that then serves the pipe — while an object's owner SID cannot be set
+/// to SYSTEM by a non-admin. Fail closed like every step of the check.
+fn verify_pipe_owner_is_local_system(pipe: &File) -> Result<()> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows::Win32::Security::{
+        CreateWellKnownSid, EqualSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        WinLocalSystemSid,
+    };
+
+    let mut owner = PSID(std::ptr::null_mut());
+    let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+    let err = unsafe {
+        GetSecurityInfo(
+            windows::Win32::Foundation::HANDLE(pipe.as_raw_handle() as _),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut descriptor),
+        )
+    };
+    if err != ERROR_SUCCESS {
+        bail!("cannot read the pipe's owner (fail closed): WIN32_ERROR({})", err.0);
+    }
+    // The owner SID points into the descriptor; keep it alive until the
+    // comparison is done, then free it.
+    let _descriptor_guard = super::sec::LocalFreeGuard(descriptor.0);
+    if owner.0.is_null() {
+        bail!("the pipe has no owner SID (fail closed)");
+    }
+
+    let mut system_sid_buf = [0u8; 16];
+    let mut system_sid_size = system_sid_buf.len() as u32;
+    let system_sid = PSID(system_sid_buf.as_mut_ptr() as *mut core::ffi::c_void);
+    unsafe { CreateWellKnownSid(WinLocalSystemSid, None, Some(system_sid), &mut system_sid_size) }
+        .context("cannot build the LocalSystem SID (fail closed)")?;
+    unsafe { EqualSid(owner, system_sid) }
+        .context("the pipe is not owned by LocalSystem; refusing to trust it")?;
     Ok(())
 }
 
@@ -235,8 +288,10 @@ mod tests {
     /// in a test run) must be rejected by the server check, so a user
     /// squatting on the pipe name while the service is down gets no
     /// believed reply.
-    #[test]
-    fn non_system_pipe_server_is_rejected() {
+    /// A freshly created in-process message-mode pipe with the client end
+    /// connected, mirroring the real open (SECURITY_IDENTIFICATION QoS).
+    /// Returns (server handle, client file); the caller closes the server.
+    fn connected_test_pipe() -> (windows::Win32::Foundation::HANDLE, File) {
         use std::sync::atomic::{AtomicU32, Ordering};
         use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
@@ -274,6 +329,12 @@ mod tests {
         // the windows crate wraps the call: an Err here is fine as long as
         // the client is connected).
         let _ = unsafe { ConnectNamedPipe(server, None) };
+        (server, client)
+    }
+
+    #[test]
+    fn non_system_pipe_server_is_rejected() {
+        let (server, client) = connected_test_pipe();
         let err = verify_server_is_local_system(&client)
             .expect_err("a non-LocalSystem server must be rejected");
         // Pins the EqualSid mismatch specifically: a bare "LocalSystem"
@@ -282,6 +343,25 @@ mod tests {
         assert!(
             format!("{err:#}").contains("not LocalSystem"),
             "the rejection is the identity mismatch, not a SID-build failure: {err:#}"
+        );
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(server);
+        }
+        drop(client);
+    }
+
+    /// The owner half of the server proof: a pipe owned by THIS process's
+    /// user (never LocalSystem in a test run) must fail the owner check —
+    /// a squatting process that recycled a dead service's PID would pass
+    /// the token check but cannot make SYSTEM own its pipe.
+    #[test]
+    fn pipe_not_owned_by_local_system_is_rejected() {
+        let (server, client) = connected_test_pipe();
+        let err = verify_pipe_owner_is_local_system(&client)
+            .expect_err("a pipe owned by a plain user must be rejected");
+        assert!(
+            format!("{err:#}").contains("not owned by LocalSystem"),
+            "the rejection is the owner mismatch specifically: {err:#}"
         );
         unsafe {
             let _ = windows::Win32::Foundation::CloseHandle(server);
