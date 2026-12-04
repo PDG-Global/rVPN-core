@@ -4,7 +4,7 @@ pub use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::SeedableRng;
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::Zeroize;
 
 pub mod admission;
 pub mod cipher;
