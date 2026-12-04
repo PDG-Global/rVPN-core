@@ -62,3 +62,45 @@ pub enum Reply {
     },
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wire format must match the client's duplicated enums exactly
+    /// (its windows/service_pipe.rs has the same assertions): serde
+    /// renders unit variants as plain strings and struct variants as
+    /// tagged objects.
+    #[test]
+    fn wire_format_matches_the_client() {
+        assert_eq!(serde_json::to_string(&Request::Ping).unwrap(), "\"Ping\"");
+        assert_eq!(
+            serde_json::to_string(&Request::Disconnect).unwrap(),
+            "\"Disconnect\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::Connect {
+                server_ip: Ipv4Addr::new(203, 0, 113, 7),
+                server_port: 443,
+            })
+            .unwrap(),
+            "{\"Connect\":{\"server_ip\":\"203.0.113.7\",\"server_port\":443}}"
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::TunnelPermit { tunnel_luid: 42 }).unwrap(),
+            "{\"TunnelPermit\":{\"tunnel_luid\":42}}"
+        );
+        assert!(matches!(
+            serde_json::from_str::<Reply>("\"Ok\"").unwrap(),
+            Reply::Ok
+        ));
+        match serde_json::from_str::<Reply>("{\"Disconnected\":{\"deleted\":7}}").unwrap() {
+            Reply::Disconnected { deleted } => assert_eq!(deleted, 7),
+            other => panic!("Disconnected reply expected, got {other:?}"),
+        }
+        match serde_json::from_str::<Reply>("{\"Error\":{\"message\":\"x\"}}").unwrap() {
+            Reply::Error { message } => assert_eq!(message, "x"),
+            other => panic!("Error reply expected, got {other:?}"),
+        }
+    }
+}
