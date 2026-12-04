@@ -246,6 +246,14 @@ fn serve_client(
     result
 }
 
+/// Framing note (message mode): the pipe is PIPE_TYPE_MESSAGE on both
+/// ends, so each client WriteFile is exactly one message and reads
+/// truncate at the buffer size — the 4-byte header read below consumes
+/// the header message only, and the payload must arrive as its own
+/// message. A client writing one combined header+payload message would
+/// silently lose the payload bytes past the 4-byte buffer. Byte mode
+/// would make reads a plain stream instead; the two-message layout is
+/// kept deliberately because it pins frame boundaries in the protocol.
 fn serve_client_io(
     file: &mut File,
     service_state: &str,
