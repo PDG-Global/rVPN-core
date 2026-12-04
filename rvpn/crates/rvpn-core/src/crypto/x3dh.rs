@@ -61,6 +61,27 @@ fn deserialize_base64_opt<'de, D: Deserializer<'de>, const N: usize>(
     }
 }
 
+/// Generate a random Ed25519 signing key.
+///
+/// ed25519-dalek 3.x requires a rand_core 0.10 RNG, which the workspace's
+/// rand 0.8 RNGs do not implement, so fill bytes and construct via `from_bytes`.
+fn random_signing_key() -> SigningKey {
+    let mut bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::StdRng::from_entropy(), &mut bytes);
+    let signing_key = SigningKey::from_bytes(&bytes);
+    zeroize::Zeroize::zeroize(&mut bytes);
+    signing_key
+}
+
+/// Generate a random X25519 static secret (see [`random_signing_key`]).
+fn random_x25519_static_secret() -> X25519StaticSecret {
+    let mut bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::StdRng::from_entropy(), &mut bytes);
+    let secret = X25519StaticSecret::from(bytes);
+    zeroize::Zeroize::zeroize(&mut bytes);
+    secret
+}
+
 /// Derive an X25519 private key from an Ed25519 signing key.
 ///
 /// This uses the Ed25519 private key seed (the first 32 bytes of the expanded secret)
@@ -275,12 +296,13 @@ impl zeroize::Zeroize for X3DHPrivateBundle {
     fn zeroize(&mut self) {
         // SigningKey from ed25519-dalek does not implement Zeroize.
         // Replace with a random key to overwrite the old one.
-        let mut rng = rand::rngs::StdRng::from_entropy();
-        self.identity_key = SigningKey::generate(&mut rng);
-        self.identity_x25519_key.zeroize();
-        self.signed_prekey.zeroize();
+        self.identity_key = random_signing_key();
+        // x25519-dalek 3.x no longer implements Zeroize for StaticSecret;
+        // overwrite the key material by assignment instead.
+        self.identity_x25519_key = X25519StaticSecret::from([0u8; 32]);
+        self.signed_prekey = X25519StaticSecret::from([0u8; 32]);
         if let Some(ref mut otpk) = self.one_time_prekey {
-            otpk.zeroize();
+            *otpk = X25519StaticSecret::from([0u8; 32]);
         }
     }
 }
@@ -401,11 +423,11 @@ pub struct X3DHResponder {
 impl X3DHResponder {
     /// Create a new X3DH responder with a new identity
     pub fn new() -> Self {
-        let identity_key = SigningKey::generate(&mut rand::rngs::StdRng::from_entropy());
+        let identity_key = random_signing_key();
         // Derive X25519 identity key from Ed25519 signing key
         let identity_x25519_key =
             X25519StaticSecret::from(ed25519_signing_key_to_x25519_private_key(&identity_key));
-        let signed_prekey = X25519StaticSecret::random_from_rng(rand::rngs::StdRng::from_entropy());
+        let signed_prekey = random_x25519_static_secret();
 
         Self {
             private_bundle: X3DHPrivateBundle {
@@ -422,7 +444,7 @@ impl X3DHResponder {
         let identity_x25519_key = X25519StaticSecret::from(
             ed25519_signing_key_to_x25519_private_key(&identity.signing_key),
         );
-        let signed_prekey = X25519StaticSecret::random_from_rng(rand::rngs::StdRng::from_entropy());
+        let signed_prekey = random_x25519_static_secret();
 
         // Clone signing_key via bytes since ed25519-dalek doesn't implement Clone
         let signing_key_bytes = identity.signing_key.to_bytes();
@@ -465,7 +487,7 @@ impl X3DHResponder {
 
     /// Generate a new one-time prekey
     pub fn generate_one_time_prekey(&mut self) -> [u8; 32] {
-        let key = X25519StaticSecret::random_from_rng(rand::rngs::StdRng::from_entropy());
+        let key = random_x25519_static_secret();
         let public = X25519PublicKey::from(&key);
         self.private_bundle.one_time_prekey = Some(key);
         public.to_bytes()
