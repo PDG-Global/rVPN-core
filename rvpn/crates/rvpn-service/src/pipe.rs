@@ -4,22 +4,23 @@
 //! security descriptor is the access-control boundary of the whole
 //! privileged surface:
 //!
-//!   D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)
+//!   D:(A;;GA;;;SY)(A;;GA;;;BA)
 //!
 //!   - `SY` (LocalSystem): the service itself, so it can always reach its
 //!     own pipe even if other ACEs change later.
-//!   - `BA` (built-in Administrators): admin troubleshooting / management.
-//!   - `IU` (INTERACTIVE), explicit mask 0x0012019b: the signed-in desktop
-//!     user's access token contains the INTERACTIVE SID (S-1-5-4), so the
-//!     client process can connect — while service accounts, network logons
-//!     and other accounts on the machine cannot. The mask grants
-//!     SYNCHRONIZE, READ_CONTROL, FILE_READ_DATA, FILE_WRITE_DATA,
-//!     FILE_READ_EA, FILE_WRITE_EA, FILE_READ_ATTRIBUTES and
-//!     FILE_WRITE_ATTRIBUTES — and deliberately NOT FILE_APPEND_DATA
-//!     (0x0004), which on a named pipe is FILE_CREATE_PIPE_INSTANCE: with
-//!     generic GRGW a logged-on user could have created their own server
-//!     instance of the service's pipe. This is Thomas's "only the signed-in
-//!     user drives the service" requirement.
+//!   - `BA` (built-in Administrators): the client itself still runs
+//!     elevated today (the service split is not complete), and admin
+//!     troubleshooting / management.
+//!
+//! There is deliberately no INTERACTIVE (IU) ACE: an earlier skeleton
+//! granted the signed-in user access (mask 0x0012019b), but with the
+//! Connect/TunnelPermit/Disconnect verbs implemented the pipe drives WFP
+//! filters for the whole machine, so only SYSTEM and Administrators may
+//! drive it. When the unelevated-client design lands it will need its own
+//! ACE — the signed-in user's SID with a carefully chosen mask, NOT
+//! generic GRGW (whose FILE_APPEND_DATA is FILE_CREATE_PIPE_INSTANCE on a
+//! named pipe and would let the user create their own server instance of
+//! this pipe) — and its own review.
 //!
 //! The descriptor is applied at pipe creation, and the pipe is created with
 //! FILE_FLAG_FIRST_PIPE_INSTANCE so a squatting user pipe can never
@@ -67,7 +68,7 @@ use crate::protocol::{MAX_FRAME_LEN, Reply, Request};
 pub const PIPE_NAME: &str = r"\\.\pipe\rvpn-service";
 
 /// See the module docs for the access-control rationale.
-const SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)";
+const SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)";
 
 const BUFFER_SIZE: u32 = 4096;
 
