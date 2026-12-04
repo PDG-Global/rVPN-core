@@ -13,8 +13,11 @@
 //! same boot; a failure to mark after a successful wipe is tolerated (the
 //! next start simply wipes again — wiping is idempotent). The marker is
 //! created with a SYSTEM-only ACL ("D:P(A;;GA;;;SY)") so no non-admin can
-//! plant it and suppress the wipe. service.rs calls
-//! [`maintain_filters_on_boot`] once before serving.
+//! plant it and suppress the wipe; if that create fails it is retried once
+//! with the default (inherited) ACL — planting the marker needs HKLM\SYSTEM
+//! write access, i.e. admin, either way, and a weaker-ACL marker beats no
+//! marker (which would re-wipe on every start of the boot). service.rs
+//! calls [`maintain_filters_on_boot`] once before serving.
 
 use anyhow::{Result, bail};
 use tracing::{error, info};
@@ -49,6 +52,19 @@ pub fn should_wipe_filters(state: BootState) -> bool {
     matches!(state, BootState::NewBoot)
 }
 
+/// Which security descriptor a marker create uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerAcl {
+    /// "D:P(A;;GA;;;SY)": SYSTEM-only, so no non-admin can plant the
+    /// marker and suppress the boot wipe.
+    SystemOnly,
+    /// Null SECURITY_ATTRIBUTES: the key inherits its parent's default
+    /// ACL. Weaker, so only the fallback when the SYSTEM-only create
+    /// itself failed; planting the marker still needs HKLM\SYSTEM write
+    /// access (admin).
+    Default,
+}
+
 /// Registry operations behind the marker, injectable for tests (same seam
 /// style as the wfp.rs engine ops) so unit tests never touch the real
 /// registry. Production uses the Win32 wrappers below.
@@ -58,8 +74,8 @@ struct RegOps {
     /// exists (same boot), Ok(None) when it does not (ERROR_FILE_NOT_FOUND
     /// = new boot — the volatile key died with the last reboot).
     open: fn() -> Result<Option<HKEY>>,
-    /// RegCreateKeyExW(REG_OPTION_VOLATILE, SYSTEM-only ACL) -> handle.
-    create: fn() -> Result<HKEY>,
+    /// RegCreateKeyExW(REG_OPTION_VOLATILE, the given ACL) -> handle.
+    create: fn(MarkerAcl) -> Result<HKEY>,
     close: fn(HKEY),
 }
 
@@ -123,9 +139,24 @@ fn boot_state_with_ops(ops: RegOps) -> Result<BootState> {
 }
 
 /// Create the volatile marker for this boot. Called only after a
-/// successful wipe.
+/// successful wipe. The SYSTEM-only ACL create is retried once with the
+/// default (inherited) ACL on failure; if that fails too, the error
+/// propagates to the caller, which tolerates it (the next start of this
+/// boot simply wipes again — wiping is idempotent).
 fn mark_boot_with_ops(ops: RegOps) -> Result<()> {
-    let key = (ops.create)()?;
+    let key = match (ops.create)(MarkerAcl::SystemOnly) {
+        Ok(key) => key,
+        Err(e) => {
+            // A default-ACL marker still requires admin to plant (the
+            // parent HKLM\SYSTEM key is admin-write), so the fallback
+            // keeps the marker's guarantee while no marker at all would
+            // force a re-wipe on every start of this boot.
+            error!(
+                "boot marker create with SYSTEM-only ACL failed, retrying once with the default ACL: {e:#}"
+            );
+            (ops.create)(MarkerAcl::Default)?
+        }
+    };
     (ops.close)(key);
     info!("boot marker created ({BOOT_MARKER_SUBKEY})");
     Ok(())
@@ -148,31 +179,51 @@ fn open_boot_marker() -> Result<Option<HKEY>> {
     }
 }
 
-/// Create the volatile marker with a SYSTEM-only DACL
-/// ("D:P(A;;GA;;;SY)": protected, full access for SYSTEM only), so no
-/// non-admin can plant the marker and suppress the boot wipe.
-fn create_boot_marker() -> Result<HKEY> {
+/// Create the volatile marker. `MarkerAcl::SystemOnly` applies a
+/// SYSTEM-only DACL ("D:P(A;;GA;;;SY)": protected, full access for SYSTEM
+/// only) so no non-admin can plant the marker and suppress the boot wipe;
+/// `MarkerAcl::Default` passes null SECURITY_ATTRIBUTES (the inherited
+/// default ACL) and is only the fallback when the SYSTEM-only create
+/// failed.
+fn create_boot_marker(acl: MarkerAcl) -> Result<HKEY> {
     let subkey = wide(BOOT_MARKER_SUBKEY);
-    let sddl = wide("D:P(A;;GA;;;SY)");
+    // For SystemOnly, convert the SDDL into a security descriptor held by
+    // `attrs`; for Default the attrs pointer stays null.
     let mut sd: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    let ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            std::ptr::null_mut(),
-        )
+    let attrs = match acl {
+        MarkerAcl::SystemOnly => {
+            let sddl = wide("D:P(A;;GA;;;SY)");
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                bail!(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            }
+        }
+        MarkerAcl::Default => SECURITY_ATTRIBUTES {
+            nLength: 0,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 0,
+        },
     };
-    if ok == 0 {
-        bail!(
-            "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    let attrs = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd,
-        bInheritHandle: 0,
+    let attrs_ptr = match acl {
+        MarkerAcl::SystemOnly => &attrs,
+        // Null SECURITY_ATTRIBUTES: the registry applies the default
+        // (inherited) security descriptor.
+        MarkerAcl::Default => std::ptr::null(),
     };
     let mut key: HKEY = 0;
     let mut disposition: u32 = 0;
@@ -184,15 +235,17 @@ fn create_boot_marker() -> Result<HKEY> {
             std::ptr::null(),
             REG_OPTION_VOLATILE,
             KEY_READ | KEY_WRITE,
-            &attrs,
+            attrs_ptr,
             &mut key,
             &mut disposition,
         )
     };
     // RegCreateKeyExW has copied the descriptor; the SDDL buffer is ours to
     // free either way.
-    unsafe {
-        LocalFree(sd as isize);
+    if !sd.is_null() {
+        unsafe {
+            LocalFree(sd as isize);
+        }
     }
     if err != 0 {
         bail!(
@@ -238,13 +291,30 @@ mod tests {
         bail!("injected registry failure")
     }
 
-    fn stub_create() -> Result<HKEY> {
-        EVENTS.lock().unwrap().push("mark");
+    fn record_acl(acl: MarkerAcl) {
+        EVENTS.lock().unwrap().push(match acl {
+            MarkerAcl::SystemOnly => "mark:system",
+            MarkerAcl::Default => "mark:default",
+        });
+    }
+
+    fn stub_create(acl: MarkerAcl) -> Result<HKEY> {
+        record_acl(acl);
         Ok(STUB_KEY)
     }
 
-    fn stub_create_fail() -> Result<HKEY> {
+    fn stub_create_fail(acl: MarkerAcl) -> Result<HKEY> {
+        record_acl(acl);
         bail!("injected registry failure")
+    }
+
+    /// The SYSTEM-only create fails; the default-ACL retry succeeds.
+    fn stub_create_fail_system_only(acl: MarkerAcl) -> Result<HKEY> {
+        record_acl(acl);
+        match acl {
+            MarkerAcl::SystemOnly => bail!("injected registry failure"),
+            MarkerAcl::Default => Ok(STUB_KEY),
+        }
     }
 
     fn stub_close(key: HKEY) {
@@ -262,7 +332,10 @@ mod tests {
         bail!("injected WFP failure")
     }
 
-    fn test_ops(open: fn() -> Result<Option<HKEY>>, create: fn() -> Result<HKEY>) -> RegOps {
+    fn test_ops(
+        open: fn() -> Result<Option<HKEY>>,
+        create: fn(MarkerAcl) -> Result<HKEY>,
+    ) -> RegOps {
         RegOps {
             open,
             create,
@@ -294,10 +367,29 @@ mod tests {
         maintain_filters_on_boot_with_ops(test_ops(stub_open_missing, stub_create), stub_wipe_ok);
         assert_eq!(
             EVENTS.lock().unwrap().as_slice(),
-            &["wipe", "mark"],
-            "the marker is created only after a successful wipe"
+            &["wipe", "mark:system"],
+            "the marker is created only after a successful wipe, with the SYSTEM-only ACL"
         );
         assert_eq!(CLOSED.load(Ordering::SeqCst), 1, "the created key is closed");
+    }
+
+    /// A failed SYSTEM-only create is retried once with the default
+    /// (inherited) ACL: the boot still ends up marked after the wipe.
+    #[test]
+    fn mark_retries_once_with_default_acl() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        CLOSED.store(0, Ordering::SeqCst);
+        EVENTS.lock().unwrap().clear();
+        maintain_filters_on_boot_with_ops(
+            test_ops(stub_open_missing, stub_create_fail_system_only),
+            stub_wipe_ok,
+        );
+        assert_eq!(
+            EVENTS.lock().unwrap().as_slice(),
+            &["wipe", "mark:system", "mark:default"],
+            "the default-ACL retry runs once, after the failed SYSTEM-only create"
+        );
+        assert_eq!(CLOSED.load(Ordering::SeqCst), 1, "the retried key is closed");
     }
 
     /// A failed wipe leaves the boot UNMARKED, so the next service start of
@@ -315,7 +407,9 @@ mod tests {
     }
 
     /// A mark failure after a successful wipe is tolerated (logged, not
-    /// fatal): the next start simply wipes again — wiping is idempotent.
+    /// fatal) once BOTH the SYSTEM-only create and its default-ACL retry
+    /// have failed: the next start simply wipes again — wiping is
+    /// idempotent.
     #[test]
     fn mark_failure_after_wipe_is_tolerated() {
         let _lock = TEST_LOCK.lock().unwrap();
@@ -324,7 +418,11 @@ mod tests {
             test_ops(stub_open_missing, stub_create_fail),
             stub_wipe_ok,
         );
-        assert_eq!(EVENTS.lock().unwrap().as_slice(), &["wipe"]);
+        assert_eq!(
+            EVENTS.lock().unwrap().as_slice(),
+            &["wipe", "mark:system", "mark:default"],
+            "both ACL attempts ran before giving up; the boot stays unmarked"
+        );
     }
 
     /// A registry failure on the open keeps the filters and touches
