@@ -276,9 +276,12 @@ mod tests {
         let _ = unsafe { ConnectNamedPipe(server, None) };
         let err = verify_server_is_local_system(&client)
             .expect_err("a non-LocalSystem server must be rejected");
+        // Pins the EqualSid mismatch specifically: a bare "LocalSystem"
+        // match would also pass on the unrelated "cannot build the
+        // LocalSystem SID" failure path.
         assert!(
-            format!("{err:#}").contains("LocalSystem"),
-            "the rejection names the identity mismatch: {err:#}"
+            format!("{err:#}").contains("not LocalSystem"),
+            "the rejection is the identity mismatch, not a SID-build failure: {err:#}"
         );
         unsafe {
             let _ = windows::Win32::Foundation::CloseHandle(server);
