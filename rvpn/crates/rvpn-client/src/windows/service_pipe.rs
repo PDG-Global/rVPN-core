@@ -14,6 +14,7 @@ use std::io::{Read, Write};
 use std::net::Ipv4Addr;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -87,24 +88,68 @@ pub fn request(request: &Request) -> Result<Reply> {
     read_reply(&mut pipe)
 }
 
+/// How long a verb may wait for the service's single pipe instance to
+/// become free before failing closed. The service serves one client at a
+/// time and recycles its instance (DisconnectNamedPipe + ConnectNamedPipe)
+/// only after noticing the previous client's hangup, so back-to-back
+/// verbs race that window; that window is one peek interval (~25 ms), so
+/// two seconds covers it with wide margin while still surfacing a
+/// genuinely wedged service quickly.
+const PIPE_BUSY_TOTAL_WAIT: Duration = Duration::from_secs(2);
+
+/// Open the service pipe for one request, waiting out the single-instance
+/// busy window: a verb issued right after the previous reply can arrive
+/// while the service has not recycled its instance yet, and CreateFile
+/// then fails with ERROR_PIPE_BUSY. Busy is retried — WaitNamedPipe,
+/// then re-open (its success does not guarantee the instance is still
+/// free) — until PIPE_BUSY_TOTAL_WAIT is exhausted; every other error
+/// fails closed immediately.
+fn open_pipe(name: &str) -> Result<File> {
+    // The pipe ACL admits only SYSTEM and Administrators, so this open
+    // also fails for an unelevated client — by design, until the
+    // unelevated-client ACE lands.
+    let deadline = Instant::now() + PIPE_BUSY_TOTAL_WAIT;
+    loop {
+        let result = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(name);
+        match result {
+            Ok(pipe) => return Ok(pipe),
+            Err(e) => {
+                let busy =
+                    e.raw_os_error() == Some(windows::Win32::Foundation::ERROR_PIPE_BUSY.0 as i32);
+                let now = Instant::now();
+                if !busy || now >= deadline {
+                    return Err(e).context(
+                        "cannot reach rvpn-service (is the service running, and this client elevated?); \
+                         refusing to proceed without it (fail closed: no local fallback)",
+                    );
+                }
+                let remaining_ms = (deadline - now).as_millis().clamp(1, u32::MAX as u128) as u32;
+                let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+                // The return value is deliberately ignored: a timed-out
+                // WaitNamedPipe just means the next open retries or the
+                // deadline check above fails closed.
+                let _ = unsafe {
+                    windows::Win32::System::Pipes::WaitNamedPipeW(
+                        windows::core::PCWSTR::from_raw(wide.as_ptr()),
+                        remaining_ms,
+                    )
+                };
+            }
+        };
+    }
+}
+
 /// Open the pipe, prove the server is the service, and write the request.
 /// The returned pipe has the COMPLETE request on the wire; every failure
 /// path here means the service did not receive one (a partial write
 /// leaves the server waiting for a payload message that never completes,
 /// and its session deadline ends the session without executing a verb).
 fn send_request(request: &Request) -> Result<File> {
-    // The pipe ACL admits only SYSTEM and Administrators, so this open
-    // also fails for an unelevated client — by design, until the
-    // unelevated-client ACE lands.
-    let mut pipe = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .security_qos_flags(SECURITY_IDENTIFICATION)
-        .open(PIPE_NAME)
-        .context(
-            "cannot reach rvpn-service (is the service running, and this client elevated?); \
-             refusing to proceed without it (fail closed: no local fallback)",
-        )?;
+    let mut pipe = open_pipe(PIPE_NAME)?;
     // A local user could have created this pipe name while the service is
     // down; refuse to trust a server we cannot prove is the service.
     verify_server_is_local_system(&pipe)?;
@@ -371,27 +416,15 @@ mod tests {
         }
     }
 
-    /// Fail-closed proof: a pipe served by THIS process (never LocalSystem
-    /// in a test run) must be rejected by the server check, so a user
-    /// squatting on the pipe name while the service is down gets no
-    /// believed reply.
-    /// A freshly created in-process message-mode pipe with the client end
-    /// connected, mirroring the real open (SECURITY_IDENTIFICATION QoS).
-    /// Returns (server handle, client file); the caller closes the server.
-    fn connected_test_pipe() -> (windows::Win32::Foundation::HANDLE, File) {
-        use std::sync::atomic::{AtomicU32, Ordering};
+    /// A single-instance message-mode test pipe server on `name` (the
+    /// production instance count: exactly 1).
+    fn create_test_server(name: &str) -> windows::Win32::Foundation::HANDLE {
         use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
         use windows::Win32::System::Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+            CreateNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
         };
 
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let name = format!(
-            r"\\.\pipe\rvpn-client-verify-test-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::SeqCst)
-        );
         let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
         let server = unsafe {
             CreateNamedPipeW(
@@ -406,6 +439,23 @@ mod tests {
             )
         };
         assert_ne!(server, INVALID_HANDLE_VALUE);
+        server
+    }
+
+    /// A freshly created in-process message-mode pipe with the client end
+    /// connected, mirroring the real open (SECURITY_IDENTIFICATION QoS).
+    /// Returns (server handle, client file); the caller closes the server.
+    fn connected_test_pipe() -> (windows::Win32::Foundation::HANDLE, File) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows::Win32::System::Pipes::ConnectNamedPipe;
+
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            r"\\.\pipe\rvpn-client-verify-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        );
+        let server = create_test_server(&name);
         let client = OpenOptions::new()
             .read(true)
             .write(true)
@@ -454,5 +504,97 @@ mod tests {
             let _ = windows::Win32::Foundation::CloseHandle(server);
         }
         drop(client);
+    }
+
+    /// Write/read one length-prefixed serde frame (server side of the test
+    /// pipes).
+    fn write_frame<T: serde::Serialize>(file: &mut File, value: &T) {
+        let payload = serde_json::to_vec(value).unwrap();
+        file.write_all(&(payload.len() as u32).to_le_bytes())
+            .unwrap();
+        file.write_all(&payload).unwrap();
+        file.flush().unwrap();
+    }
+
+    fn read_frame(file: &mut File) -> Vec<u8> {
+        let mut len_buf = [0u8; 4];
+        file.read_exact(&mut len_buf).unwrap();
+        let len = u32::from_le_bytes(len_buf) as usize;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf).unwrap();
+        buf
+    }
+
+    /// The live-smoke race: the service recycles its single pipe instance
+    /// (DisconnectNamedPipe + ConnectNamedPipe) only after noticing the
+    /// previous client's hangup, so a verb issued right after the previous
+    /// reply hits ERROR_PIPE_BUSY. open_pipe must ride the window out via
+    /// WaitNamedPipe and succeed without the caller doing anything.
+    #[test]
+    fn busy_single_instance_is_waited_out() {
+        use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
+
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            r"\\.\pipe\rvpn-client-wait-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        );
+        let server = create_test_server(&name);
+        let linger = Duration::from_millis(400);
+        // HANDLE is not Send; the raw pointer value is, and the handle is
+        // reconstructed inside the thread that owns it from here on.
+        let server_raw = server.0 as usize;
+        let server_thread = std::thread::spawn(move || {
+            let server = windows::Win32::Foundation::HANDLE(server_raw as _);
+            let mut file = unsafe { File::from_raw_handle(server.0 as _) };
+            // Request 1: accept, read, reply.
+            let _ = unsafe { ConnectNamedPipe(server, None) };
+            let _: Request = serde_json::from_slice(&read_frame(&mut file)).unwrap();
+            write_frame(&mut file, &Reply::Pong);
+            // The recycling window: the client already has reply 1 and
+            // issues request 2 while the server is here.
+            std::thread::sleep(linger);
+            unsafe {
+                let _ = DisconnectNamedPipe(server);
+                let _ = ConnectNamedPipe(server, None);
+            }
+            let _: Request = serde_json::from_slice(&read_frame(&mut file)).unwrap();
+            write_frame(&mut file, &Reply::Pong);
+            // std File::flush is a no-op on Windows; FlushFileBuffers on
+            // the server end blocks until the client has read the reply,
+            // otherwise the disconnect below would discard it.
+            unsafe {
+                windows::Win32::Storage::FileSystem::FlushFileBuffers(server).unwrap();
+            }
+            let _ = file.into_raw_handle();
+            unsafe {
+                let _ = DisconnectNamedPipe(server);
+                let _ = windows::Win32::Foundation::CloseHandle(server);
+            }
+        });
+
+        // Request 1: connects immediately (the server is listening).
+        let mut pipe1 = open_pipe(&name).expect("request 1 connects");
+        write_frame(&mut pipe1, &Request::Ping);
+        assert!(matches!(read_reply(&mut pipe1).unwrap(), Reply::Pong));
+        drop(pipe1);
+
+        // Request 2, issued at once — inside the linger window: the open
+        // hits ERROR_PIPE_BUSY and must wait it out on its own.
+        let start = Instant::now();
+        let mut pipe2 = open_pipe(&name)
+            .expect("request 2 rides out the busy window without the caller doing anything");
+        assert!(
+            start.elapsed() >= linger / 2,
+            "the open actually waited out the recycle: {:?}",
+            start.elapsed()
+        );
+        write_frame(&mut pipe2, &Request::Ping);
+        assert!(matches!(read_reply(&mut pipe2).unwrap(), Reply::Pong));
+        drop(pipe2);
+        server_thread.join().unwrap();
     }
 }
