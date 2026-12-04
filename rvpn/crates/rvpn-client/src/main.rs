@@ -118,6 +118,13 @@ struct Args {
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
 
+    /// Windows: ask rvpn-service to delete every rVPN WFP filter and exit —
+    /// the recovery hatch after a client crash left the machine offline
+    /// (fail closed). Fails closed itself: if the service is unreachable,
+    /// nothing is done locally
+    #[arg(long)]
+    disconnect: bool,
+
     /// Subcommands
     #[command(subcommand)]
     command: Option<Commands>,
@@ -174,6 +181,22 @@ async fn main() -> Result<()> {
     tracing::subscriber::set_global_default(subscriber).expect("Failed to set tracing subscriber");
 
     info!("R-VPN Client v{}", env!("CARGO_PKG_VERSION"));
+
+    // `rvpn --disconnect`: one-shot recovery, before any config load. The
+    // service owns the non-dynamic kill switch, so a crashed client leaves
+    // the machine offline; this asks the service to delete every rVPN
+    // filter. It fails closed: an unreachable service means an error and
+    // NO local WFP fallback.
+    #[cfg(windows)]
+    if args.disconnect {
+        windows::service_pipe::disconnect()?;
+        println!("rvpn-service deleted every rVPN WFP filter; networking is open");
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    if args.disconnect {
+        anyhow::bail!("--disconnect is Windows-only (the rvpn-service owns WFP filters there)");
+    }
 
     // Load configuration
     let config = if args.config.exists() {
@@ -1087,8 +1110,10 @@ async fn shutdown_rx_changed(shutdown_rx: &tokio::sync::watch::Receiver<bool>) {
 const BLOCKED_GIVE_UP_MESSAGE: &str =
     "NETWORKING BLOCKED (fail closed): leak-protection blocks (IPv6, off-tunnel DNS, \
      LAN name resolution, IPv4 kill switch) are still active. Press Disconnect (Ctrl+C) to \
-     restore networking. If the server moved to a new address (failover or DNS change), \
-     press Disconnect and then Connect again — Connect re-resolves the server address.";
+     restore networking. Where the rvpn-service owns the kill switch, a client crash leaves \
+     the machine offline: recover with `rvpn --disconnect` or by reconnecting. If the server \
+     moved to a new address (failover or DNS change), press Disconnect and then Connect \
+     again — Connect re-resolves the server address.";
 
 /// Give-up handling for the reconnect loop (Windows). With leak-protection
 /// blocks installed, exiting would close the WFP dynamic session and
