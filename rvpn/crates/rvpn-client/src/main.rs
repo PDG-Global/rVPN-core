@@ -189,8 +189,8 @@ async fn main() -> Result<()> {
     // NO local WFP fallback.
     #[cfg(windows)]
     if args.disconnect {
-        windows::service_pipe::disconnect()?;
-        println!("rvpn-service deleted every rVPN WFP filter; networking is open");
+        let deleted = windows::service_pipe::disconnect()?;
+        println!("rvpn-service deleted {deleted} rVPN WFP filter(s); networking is open");
         return Ok(());
     }
     #[cfg(not(windows))]

@@ -47,9 +47,18 @@ pub enum Reply {
         /// switch is up but no tunnel is.
         tun_active: bool,
     },
-    /// A verb (Connect / TunnelPermit / Disconnect) completed.
+    /// A verb (Connect / TunnelPermit) completed.
     Ok,
+    /// Disconnect completed; `deleted` is the number of rVPN filters the
+    /// provider-enumeration wipe removed. The count is reported because a
+    /// service restart within the same boot leaves filters installed while
+    /// the in-memory state is empty — a Disconnect must prove it deleted
+    /// them, not just its own guards.
+    Disconnected {
+        deleted: usize,
+    },
     Error {
         message: String,
     },
 }
+

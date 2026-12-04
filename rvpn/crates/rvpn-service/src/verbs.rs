@@ -75,6 +75,11 @@ pub struct VerbOps {
     block_inbound: fn(u64) -> Result<FilterGuard>,
     /// The LUID exists and belongs to a Wintun adapter (adapter.rs).
     validate_luid: fn(u64) -> Result<()>,
+    /// Delete EVERY filter carrying the rVPN provider key and return the
+    /// count (wfp::wipe_all_rvpn_filters). Authoritative for Disconnect:
+    /// it also removes filters whose guards were lost when the service
+    /// restarted within the same boot.
+    wipe: fn() -> Result<usize>,
 }
 
 /// Production operations: the wfp.rs installers and the GetAdaptersAddresses
@@ -86,6 +91,7 @@ pub const WIN32_VERB_OPS: VerbOps = VerbOps {
     permit_ipv4: wfp::permit_tunnel_ipv4,
     block_inbound: wfp::block_tunnel_inbound,
     validate_luid: crate::adapter::validate_tunnel_luid,
+    wipe: wfp::wipe_all_rvpn_filters,
 };
 
 impl ServiceFilters {
@@ -114,7 +120,7 @@ impl ServiceFilters {
                 server_port,
             } => self.connect(*server_ip, *server_port, ops),
             Request::TunnelPermit { tunnel_luid } => self.tunnel_permit(*tunnel_luid, ops),
-            Request::Disconnect => self.disconnect(),
+            Request::Disconnect => self.disconnect(ops),
         }
     }
 
@@ -179,7 +185,26 @@ impl ServiceFilters {
         }
     }
 
-    fn disconnect(&mut self) -> Reply {
+    fn disconnect(&mut self, ops: VerbOps) -> Reply {
+        // The enumeration wipe runs FIRST and is authoritative: it deletes
+        // every filter carrying the rVPN provider key, including filters
+        // whose guards were lost when the service restarted within the same
+        // boot (the boot marker exists, so the boot wipe did not run). A
+        // guard-only Disconnect would report success while deleting nothing
+        // in that state.
+        let wiped = match (ops.wipe)() {
+            Ok(count) => count,
+            Err(e) => {
+                return Reply::Error {
+                    message: format!(
+                        "Disconnect: the filter wipe failed; filters may remain installed: {e:#}"
+                    ),
+                };
+            }
+        };
+        // The guards' own deletes close out their bookkeeping (already-gone
+        // is success on every key); their errors are reported, but the wipe
+        // already removed the filters.
         let mut first_err = None;
         if let Some(permits) = self.permits.take() {
             if let Err(e) = permits.delete() {
@@ -198,8 +223,8 @@ impl ServiceFilters {
                 message: format!("Disconnect: some filters could not be deleted: {e:#}"),
             },
             None => {
-                info!("Disconnect: every rVPN WFP filter deleted");
-                Reply::Ok
+                info!("Disconnect: deleted {wiped} rVPN WFP filter(s)");
+                Reply::Disconnected { deleted: wiped }
             }
         }
     }
@@ -245,6 +270,7 @@ fn install_permits(tunnel_luid: u64, ops: VerbOps) -> Result<TunnelPermits> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use windows::Win32::Foundation::HANDLE;
     use windows::core::GUID;
 
@@ -257,6 +283,8 @@ mod tests {
     // static; tests serialize on TEST_LOCK (same style as wfp.rs).
     static TEST_LOCK: Mutex<()> = Mutex::new(());
     static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// Count the wipe stub reports.
+    static WIPE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
     fn recorded() -> Vec<String> {
         EVENTS.lock().unwrap().clone()
@@ -311,6 +339,11 @@ mod tests {
         anyhow::bail!("not a Wintun tunnel adapter")
     }
 
+    fn stub_wipe() -> Result<usize> {
+        EVENTS.lock().unwrap().push("wipe".to_string());
+        Ok(WIPE_COUNT.load(Ordering::SeqCst))
+    }
+
     fn test_ops(
         connect: fn(Ipv4Addr, u16) -> Result<LeakBlocks>,
         validate: fn(u64) -> Result<()>,
@@ -322,6 +355,7 @@ mod tests {
             permit_ipv4: stub_permit_ok,
             block_inbound: stub_permit_ok,
             validate_luid: validate,
+            wipe: stub_wipe,
         }
     }
 
@@ -545,9 +579,10 @@ mod tests {
         // Disconnect still finds and deletes the first session's blocks:
         // they were never replaced.
         let ops = test_ops(stub_connect_ok, stub_validate_ok);
+        WIPE_COUNT.store(0, Ordering::SeqCst);
         assert!(matches!(
             filters.handle_with_ops(&Request::Disconnect, "test", ops),
-            Reply::Ok
+            Reply::Disconnected { deleted: 0 }
         ));
         assert_eq!(
             recorded()
@@ -559,8 +594,11 @@ mod tests {
         );
     }
 
-    /// Disconnect deletes permits and blocks (permits first) and clears
-    /// the state; a second Disconnect on an empty state is a no-op Ok.
+    /// Disconnect wipes by provider enumeration FIRST (covering orphaned
+    /// filters whose guards are gone), then closes out the in-memory
+    /// guards (permits before blocks) and clears the state. A second
+    /// Disconnect on an empty state still runs the wipe — a restart within
+    /// the boot may have orphaned filters — and reports its count.
     #[test]
     fn disconnect_tears_down_everything() {
         let _lock = TEST_LOCK.lock().unwrap();
@@ -571,11 +609,17 @@ mod tests {
         filters.handle_with_ops(&permit_req(LUID_1), "test", ops);
         EVENTS.lock().unwrap().clear();
 
+        WIPE_COUNT.store(0, Ordering::SeqCst);
         assert!(matches!(
             filters.handle_with_ops(&Request::Disconnect, "test", ops),
-            Reply::Ok
+            Reply::Disconnected { deleted: 0 }
         ));
         let events = recorded();
+        assert_eq!(
+            events.first().map(String::as_str),
+            Some("wipe"),
+            "the provider-enumeration wipe runs first: {events:?}"
+        );
         assert_eq!(
             events.iter().filter(|e| e.starts_with("delete:")).count(),
             4 + 5,
@@ -598,8 +642,40 @@ mod tests {
         EVENTS.lock().unwrap().clear();
         assert!(matches!(
             filters.handle_with_ops(&Request::Disconnect, "test", ops),
-            Reply::Ok
+            Reply::Disconnected { deleted: 0 }
         ));
-        assert!(recorded().is_empty(), "empty state: nothing to delete");
+        assert_eq!(
+            recorded(),
+            vec!["wipe".to_string()],
+            "an empty state still runs the enumeration wipe"
+        );
+    }
+
+    /// The B1 case: a service restart within the same boot leaves the boot
+    /// marker in place (no boot wipe), the in-memory state is EMPTY, and
+    /// the previous service instance's non-dynamic filters are still
+    /// installed. A guard-only Disconnect would report success while
+    /// deleting nothing; the enumeration wipe must catch the orphans and
+    /// the reply must report the count.
+    #[test]
+    fn disconnect_without_guards_still_wipes_orphaned_filters() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        EVENTS.lock().unwrap().clear();
+        let ops = test_ops(stub_connect_ok, stub_validate_ok);
+        let mut filters = ServiceFilters::new();
+
+        WIPE_COUNT.store(9, Ordering::SeqCst);
+        match filters.handle_with_ops(&Request::Disconnect, "test", ops) {
+            Reply::Disconnected { deleted } => assert_eq!(
+                deleted, 9,
+                "the reply reports the wiped orphaned filters"
+            ),
+            other => panic!("Disconnected reply expected, got {other:?}"),
+        }
+        assert_eq!(
+            recorded(),
+            vec!["wipe".to_string()],
+            "no in-memory guards, yet the enumeration wipe ran"
+        );
     }
 }

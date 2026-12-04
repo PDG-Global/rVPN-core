@@ -198,8 +198,10 @@ Recovery, either of:
 
 - reconnect (a new Connect swaps the filters for the new session), or
 - `rvpn.exe --disconnect` — asks the service to delete every rVPN WFP
-  filter and exits. It fails closed: if the service is unreachable it
-  errors out and changes nothing locally.
+  filter (verified by provider enumeration, not just the service's
+  in-memory state, so filters orphaned by a service restart are covered)
+  and prints how many were deleted. It fails closed: if the service is
+  unreachable it errors out and changes nothing locally.
 
 If the filters are ever wedged beyond that, an elevated
 `rvpn-service.exe --reset-filters` deletes every filter carrying the rVPN

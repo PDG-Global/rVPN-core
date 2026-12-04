@@ -42,6 +42,11 @@ pub enum Reply {
         tun_active: bool,
     },
     Ok,
+    /// Mirrors rvpn-service's `protocol::Reply::Disconnected`: the number
+    /// of rVPN filters the provider-enumeration wipe removed.
+    Disconnected {
+        deleted: usize,
+    },
     Error {
         message: String,
     },
@@ -82,9 +87,11 @@ pub fn request(request: &Request) -> Result<Reply> {
 
 /// `rvpn --disconnect`: ask the service to delete every rVPN WFP filter,
 /// reopening the network after a crash left the kill switch installed.
-pub fn disconnect() -> Result<()> {
+/// Returns the number of filters the service's provider-enumeration wipe
+/// reported deleted.
+pub fn disconnect() -> Result<usize> {
     match request(&Request::Disconnect)? {
-        Reply::Ok => Ok(()),
+        Reply::Disconnected { deleted } => Ok(deleted),
         Reply::Error { message } => bail!("rvpn-service could not disconnect: {message}"),
         other => bail!("unexpected reply from rvpn-service: {other:?}"),
     }
@@ -124,6 +131,10 @@ mod tests {
             serde_json::from_str::<Reply>("\"Ok\"").unwrap(),
             Reply::Ok
         ));
+        match serde_json::from_str::<Reply>("{\"Disconnected\":{\"deleted\":7}}").unwrap() {
+            Reply::Disconnected { deleted } => assert_eq!(deleted, 7),
+            other => panic!("Disconnected reply expected, got {other:?}"),
+        }
         match serde_json::from_str::<Reply>("{\"Error\":{\"message\":\"x\"}}").unwrap() {
             Reply::Error { message } => assert_eq!(message, "x"),
             other => panic!("Error reply expected, got {other:?}"),
