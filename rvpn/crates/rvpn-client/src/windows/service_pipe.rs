@@ -142,13 +142,15 @@ fn verify_server_is_local_system(pipe: &File) -> Result<()> {
     };
     use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows::Win32::System::Threading::{
-        OpenProcess, OpenProcessToken, PROCESS_QUERY_INFORMATION,
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     let mut pid = 0u32;
     unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle() as _), &mut pid) }
         .context("cannot identify the pipe server process (fail closed)")?;
-    let process = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) }
+    // PROCESS_QUERY_LIMITED_INFORMATION is sufficient for OpenProcessToken
+    // on Windows 8.1+ and grants less than PROCESS_QUERY_INFORMATION.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
         .context("cannot open the pipe server process (fail closed)")?;
     let _process_guard = HandleGuard(process);
     let mut token = HANDLE::default();
