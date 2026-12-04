@@ -4,13 +4,21 @@
 //! security descriptor is the access-control boundary of the whole
 //! privileged surface:
 //!
-//!   D:(A;;GA;;;SY)(A;;GA;;;BA)
+//!   O:SYD:(A;;GA;;;SY)(A;;GA;;;BA)
 //!
+//!   - `O:SY` (owner = LocalSystem): without an owner clause the pipe
+//!     would inherit the creating token's default owner — BUILTIN\
+//!     Administrators for a LocalSystem service — and the client's
+//!     pipe-owner check (it requires the owner to be LocalSystem) would
+//!     reject the real service. SYSTEM may set itself as owner, no
+//!     privilege needed.
 //!   - `SY` (LocalSystem): the service itself, so it can always reach its
 //!     own pipe even if other ACEs change later.
 //!   - `BA` (built-in Administrators): the client itself still runs
 //!     elevated today (the service split is not complete), and admin
-//!     troubleshooting / management.
+//!     troubleshooting / management. Note BA is only in the DACL — the
+//!     OWNER stays SYSTEM, so an admin-created squatting pipe still fails
+//!     the client's owner check unless the service created it.
 //!
 //! There is deliberately no INTERACTIVE (IU) ACE: an earlier skeleton
 //! granted the signed-in user access (mask 0x0012019b), but with the
@@ -67,8 +75,11 @@ use crate::protocol::{MAX_FRAME_LEN, Reply, Request};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\rvpn-service";
 
-/// See the module docs for the access-control rationale.
-const SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)";
+/// See the module docs for the access-control rationale. The O:SY owner
+/// clause is load-bearing: the client rejects any pipe not owned by
+/// LocalSystem (PID-reuse race), and without it the owner would default
+/// to BUILTIN\Administrators.
+const SDDL: &str = "O:SYD:(A;;GA;;;SY)(A;;GA;;;BA)";
 
 const BUFFER_SIZE: u32 = 4096;
 
