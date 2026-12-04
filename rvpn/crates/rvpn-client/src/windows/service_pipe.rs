@@ -65,11 +65,12 @@ pub enum Reply {
 ///
 /// Framing note (message mode): the pipe is PIPE_TYPE_MESSAGE on both
 /// ends, so each WriteFile is exactly one message. Header and payload are
-/// therefore sent as TWO writes — the server reads them as two messages,
-/// and writing one combined message would make its 4-byte read discard
-/// the rest (message-mode reads truncate at the buffer size). Byte mode
-/// would make reads a plain stream instead; the two-message layout is
-/// kept deliberately because it pins frame boundaries in the protocol.
+/// therefore sent as TWO writes — the server reads them as two messages;
+/// one combined message would make its 4-byte read FAIL with
+/// ERROR_MORE_DATA (the remainder of the message is discarded), so the
+/// mismatch surfaces loudly instead of parsing garbage. Byte mode would
+/// make reads a plain stream instead; the two-message layout is kept
+/// deliberately because it pins frame boundaries in the protocol.
 pub fn request(request: &Request) -> Result<Reply> {
     // The pipe ACL admits only SYSTEM and Administrators, so this open
     // also fails for an unelevated client — by design, until the
