@@ -4,10 +4,10 @@
 //! crates share no library, so any change there must be mirrored here (the
 //! wire-format test below pins the serde rendering both sides rely on).
 //!
-//! Fail closed: when the service is unreachable the caller gets an error
-//! and NOTHING is done locally — there is deliberately no fallback to the
-//! client-side WFP code, because silently reimplementing the privileged
-//! path on failure would defeat the service split.
+//! Every WFP filter is service-owned; the client keeps none of its own
+//! (adapter creation aside). Fail closed: when the service is unreachable
+//! the caller gets an error and NOTHING is done locally — there is no
+//! client-side WFP code to fall back to, by design.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -34,7 +34,13 @@ const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 pub enum Request {
     Ping,
     Status,
-    Connect { server_ip: Ipv4Addr, server_port: u16 },
+    /// `adapter_name` is the friendly name of the wintun adapter this
+    /// session created; the service binds TunnelPermit's LUID check to it.
+    Connect {
+        server_ip: Ipv4Addr,
+        server_port: u16,
+        adapter_name: String,
+    },
     TunnelPermit { tunnel_luid: u64 },
     Disconnect,
 }
@@ -50,6 +56,11 @@ pub enum Reply {
         tun_active: bool,
     },
     Ok,
+    /// Mirrors rvpn-service's `protocol::Reply::Connected`: the number of
+    /// stale filters the Connect sweep could NOT remove (0 = clean).
+    Connected {
+        stale: usize,
+    },
     /// Mirrors rvpn-service's `protocol::Reply::Disconnected`: the number
     /// of rVPN filters the provider-enumeration wipe removed.
     Disconnected {
@@ -104,6 +115,36 @@ pub fn request(request: &Request) -> Result<Reply> {
     pipe.read_exact(&mut reply_buf)
         .context("reading the reply from rvpn-service")?;
     serde_json::from_slice::<Reply>(&reply_buf).context("decoding the rvpn-service reply")
+}
+
+/// Install the session leak-protection blocks via the service's Connect
+/// verb: the kill switch for a tunnel to `server_ip`:`server_port`, bound
+/// to the friendly name of the wintun adapter this session created. The
+/// client owns adapter creation only; every filter is the service's.
+/// Returns the number of stale filters the service's sweep could not
+/// remove (0 = clean sweep) so the caller can warn.
+pub fn connect(server_ip: Ipv4Addr, server_port: u16, adapter_name: &str) -> Result<usize> {
+    match request(&Request::Connect {
+        server_ip,
+        server_port,
+        adapter_name: adapter_name.to_string(),
+    })? {
+        Reply::Connected { stale } => Ok(stale),
+        Reply::Error { message } => bail!("rvpn-service could not connect: {message}"),
+        other => bail!("unexpected reply from rvpn-service: {other:?}"),
+    }
+}
+
+/// Install this attempt's LUID-scoped tunnel permits via the service's
+/// TunnelPermit verb. The service validates the LUID against the session's
+/// Connect adapter name, so this can only ever cover the adapter this
+/// session created.
+pub fn tunnel_permit(tunnel_luid: u64) -> Result<()> {
+    match request(&Request::TunnelPermit { tunnel_luid })? {
+        Reply::Ok => Ok(()),
+        Reply::Error { message } => bail!("rvpn-service could not install the tunnel permits: {message}"),
+        other => bail!("unexpected reply from rvpn-service: {other:?}"),
+    }
 }
 
 /// `rvpn --disconnect`: ask the service to delete every rVPN WFP filter,
@@ -263,9 +304,10 @@ mod tests {
             serde_json::to_string(&Request::Connect {
                 server_ip: Ipv4Addr::new(203, 0, 113, 7),
                 server_port: 443,
+                adapter_name: "rvpn-test0".to_string(),
             })
             .unwrap(),
-            "{\"Connect\":{\"server_ip\":\"203.0.113.7\",\"server_port\":443}}"
+            "{\"Connect\":{\"server_ip\":\"203.0.113.7\",\"server_port\":443,\"adapter_name\":\"rvpn-test0\"}}"
         );
         assert_eq!(
             serde_json::to_string(&Request::TunnelPermit { tunnel_luid: 42 }).unwrap(),
@@ -275,6 +317,10 @@ mod tests {
             serde_json::from_str::<Reply>("\"Ok\"").unwrap(),
             Reply::Ok
         ));
+        match serde_json::from_str::<Reply>("{\"Connected\":{\"stale\":3}}").unwrap() {
+            Reply::Connected { stale } => assert_eq!(stale, 3),
+            other => panic!("Connected reply expected, got {other:?}"),
+        }
         match serde_json::from_str::<Reply>("{\"Disconnected\":{\"deleted\":7}}").unwrap() {
             Reply::Disconnected { deleted } => assert_eq!(deleted, 7),
             other => panic!("Disconnected reply expected, got {other:?}"),
