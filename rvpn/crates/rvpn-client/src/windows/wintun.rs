@@ -39,7 +39,7 @@ use windows::Win32::Security::Cryptography::{
 };
 use windows::Win32::Security::WinTrust::{
     WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
-    WINTRUST_DATA_PROVIDER_FLAGS, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_WHOLECHAIN,
+    WINTRUST_DATA_PROVIDER_FLAGS, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
     WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTD_UICONTEXT_EXECUTE,
     WinVerifyTrust,
 };
@@ -234,7 +234,9 @@ fn verify_sha256(file: &File, path: &Path) -> Result<()> {
 }
 
 /// Authenticode check via WinVerifyTrust and crypt32: the signature must be
-/// trusted (with revocation checking across the whole chain) and the signer
+/// trusted (without revocation checking — CRL/OCSP retrieval needs network
+/// access and must never block connecting offline; the SHA-256 pin in
+/// verify_sha256 is the primary guard for this exact build) and the signer
 /// certificate's common name must identify WireGuard LLC. Applies to every
 /// path source, including the override. This is done through direct FFI
 /// rather than by launching powershell.exe: starting a child process by
@@ -259,7 +261,14 @@ fn verify_trust(path: &Path, wide: &[u16]) -> Result<()> {
     let mut data = WINTRUST_DATA {
         cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
         dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
+        // No revocation checking: CRL/OCSP retrieval needs network access and
+        // must never block connecting while offline (WTD_REVOKE_WHOLECHAIN
+        // stalls or fails without connectivity). Revocation here is
+        // best-effort by policy — the SHA-256 pin in verify_sha256 is the
+        // primary guard for this exact DLL build; see the documented
+        // best-effort revocation policy in rvpn-tls's chain_engine.rs, which
+        // applies the same trade-off to TLS server certificates.
+        fdwRevocationChecks: WTD_REVOKE_NONE,
         dwUnionChoice: WTD_CHOICE_FILE,
         Anonymous: WINTRUST_DATA_0 {
             pFile: &mut file_info,
