@@ -31,13 +31,22 @@
 //! different content — a different server, a new attempt's LUID — is a
 //! different key.
 //!
-//! Because different content can never share a key, session start is
-//! wipe-then-install: [`install_leak_blocks`] first deletes every filter
-//! carrying the rVPN provider key (the same provider-enumeration wipe as
-//! the boot wipe), then installs. That covers the post-restart-in-same-boot
-//! case — the restarted service holds no keys while the old session's
-//! filters are still installed — and guarantees a new Connect to a
-//! different server never leaves the old server permitted.
+//! Because different content can never share a key, session start is a
+//! snapshot-install-sweep swap instead of a wipe-then-install:
+//! [`install_leak_blocks`] first snapshots every filter key carrying the
+//! rVPN provider key, then installs its plans — a filter identical to a
+//! leftover (the catch-all kill-switch block above all) re-derives the
+//! same key and is adopted, never interrupted — and only then deletes the
+//! snapshot keys nothing re-adopted: the old server's permit, a dead
+//! attempt's LUID permits. That still covers the
+//! post-restart-in-same-boot case (the restarted service holds no keys
+//! while the old session's filters are still installed) and guarantees a
+//! new Connect to a different server never leaves the old server
+//! permitted — but unlike a pre-install wipe, the machine is never
+//! without the kill switch mid-swap. On an install failure the rollback
+//! deletes only keys NOT in the snapshot: the previous session's filters
+//! stay in place (fail closed with the old configuration) instead of
+//! being torn down together with the failed attempt.
 //!
 //! Lifetime within a connection session: the BLOCK plans (the IPv6 block,
 //! the DNS / LAN name-resolution blocks, the per-packet transport DNS
@@ -53,6 +62,7 @@
 //! first (fail closed). While no permit exists the blocks keep traffic off
 //! every interface — fail closed across the reconnect.
 
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::ptr;
 
@@ -186,7 +196,7 @@ const PLAN_INBOUND_TUNNEL_BLOCK: &str = "inbound-tunnel-block";
 /// stays blocked. With the content in the hash, identical re-installs
 /// re-derive the same key (adopted via FWP_E_ALREADY_EXISTS, never
 /// duplicated) and a different server or attempt LUID is a different key
-/// (cleared by the pre-install wipe, see the module doc). FNV-1a is no
+/// (swept after the install, see the module doc). FNV-1a is no
 /// cryptographic hash, but the needs here are modest: a few dozen filters
 /// per boot and same-input reproducibility.
 fn derive_key(plan: &str, index: u32, spec: &FilterSpec) -> GUID {
@@ -245,9 +255,10 @@ fn derive_key(plan: &str, index: u32, spec: &FilterSpec) -> GUID {
 
 /// Interpret an FwpmFilterAdd0 result: Ok(false) = freshly installed,
 /// Ok(true) = FWP_E_ALREADY_EXISTS, i.e. a filter with this exact key —
-/// hence identical content — is already installed (a leftover that
-/// survived the pre-install wipe, or a repeated per-attempt install) and
-/// is adopted: it is still tracked for delete. Any other code is an error
+/// hence identical content — is already installed (a leftover from a
+/// previous session the snapshot-install-sweep swap re-adopts, or a
+/// repeated per-attempt install) and is adopted: it is still tracked for
+/// delete. Any other code is an error
 /// carrying the code itself (Fwpm* returns the status directly;
 /// Error::from_win32() would report an unrelated last-error).
 fn check_add_result(err: u32) -> Result<bool> {
@@ -301,7 +312,11 @@ impl Drop for Ipv6BlockGuard {
 #[derive(Clone, Copy)]
 pub struct Ipv6BlockOps {
     open: fn() -> Result<HANDLE>,
-    install: fn(HANDLE) -> Result<Vec<GUID>>,
+    /// Installs the IPv6 plan and returns its keys. `preserve` holds the
+    /// pre-install snapshot of rVPN filter keys: a partial-install rollback
+    /// must delete only keys NOT in it, so a failed Connect leaves the
+    /// previous session's (adopted) filters in place.
+    install: fn(HANDLE, &HashSet<GUID>) -> Result<Vec<GUID>>,
     delete: fn(HANDLE, GUID) -> Result<()>,
     close: fn(HANDLE),
 }
@@ -321,8 +336,12 @@ pub fn block_ipv6() -> Result<Ipv6BlockGuard> {
 }
 
 fn block_ipv6_with_ops(ops: Ipv6BlockOps) -> Result<Ipv6BlockGuard> {
+    block_ipv6_preserving(ops, &HashSet::new())
+}
+
+fn block_ipv6_preserving(ops: Ipv6BlockOps, preserve: &HashSet<GUID>) -> Result<Ipv6BlockGuard> {
     let engine = (ops.open)()?;
-    match (ops.install)(engine) {
+    match (ops.install)(engine, preserve) {
         Ok(filter_keys) => Ok(Ipv6BlockGuard {
             engine,
             ops,
@@ -428,17 +447,21 @@ fn ipv6_block_plan() -> Vec<FilterSpec> {
 /// Install the IPv6 plan. Returns the key of every installed filter, in
 /// install order (non-dynamic filters are deleted by key, never by engine
 /// close).
-fn install_filters(engine: HANDLE) -> Result<Vec<GUID>> {
-    install_filters_with(engine, add_filter_from_spec, delete_filter_by_key)
+fn install_filters(engine: HANDLE, preserve: &HashSet<GUID>) -> Result<Vec<GUID>> {
+    install_filters_with(engine, add_filter_from_spec, delete_filter_by_key, preserve)
 }
 
-/// Same contract as [`install_plan`]: deterministic keys, and a partial
-/// install is rolled back by key — non-dynamic filters survive the engine
-/// close, so a failure must not leave a half-installed block behind.
+/// Same contract as [`install_plan_preserving`]: deterministic keys, and a
+/// partial install is rolled back by key — non-dynamic filters survive the
+/// engine close, so a failure must not leave a half-installed block behind.
+/// The rollback deletes only keys not in `preserve` (the pre-install
+/// snapshot): keys the install merely adopted from the previous session
+/// stay in place.
 fn install_filters_with(
     engine: HANDLE,
     add: fn(HANDLE, &FilterSpec, GUID) -> Result<GUID>,
     delete: fn(HANDLE, GUID) -> Result<()>,
+    preserve: &HashSet<GUID>,
 ) -> Result<Vec<GUID>> {
     let plan = ipv6_block_plan();
     let mut keys = Vec::with_capacity(plan.len());
@@ -447,7 +470,12 @@ fn install_filters_with(
         match add(engine, filter, key) {
             Ok(key) => keys.push(key),
             Err(e) => {
-                let _ = delete_keys_with_ops(engine, &keys, delete);
+                let rollback: Vec<GUID> = keys
+                    .iter()
+                    .filter(|k| !preserve.contains(k))
+                    .copied()
+                    .collect();
+                let _ = delete_keys_with_ops(engine, &rollback, delete);
                 return Err(e);
             }
         }
@@ -655,6 +683,16 @@ pub struct FilterGuard {
 impl FilterGuard {
     /// Delete this plan's filters by key (tolerating already-gone). Called
     /// on Disconnect / attempt swap, never on drop.
+    ///
+    /// Permit swap ordering: the previous attempt's permit must be deleted
+    /// BEFORE the new attempt's permit is installed, never after. Filter
+    /// keys are content-hashed and the OS can recycle an interface LUID
+    /// across adapters, so the new attempt's permit can re-derive the very
+    /// key the old permit still holds; installing first would adopt the
+    /// stale filter, and deleting the old guard afterwards would then
+    /// remove the permit the new attempt relies on (fail open). Deleting
+    /// first keeps the swap fail closed: while no permit exists the
+    /// session blocks keep the traffic off every interface.
     pub fn delete(&self) -> Result<()> {
         delete_keys_with_ops(self.engine, &self.filter_keys, self.ops.delete)
     }
@@ -728,6 +766,21 @@ fn install_plan(
     plan: Vec<FilterSpec>,
     ops: FilterEngineOps,
 ) -> Result<FilterGuard> {
+    install_plan_preserving(plan_name, plan, ops, &HashSet::new())
+}
+
+/// [`install_plan`] with a preserve set: `preserve` holds the pre-install
+/// snapshot of rVPN filter keys, and the partial-install rollback deletes
+/// only keys NOT in it. During a Connect swap the snapshot covers the
+/// previous session's filters, so a failed install rolls back only what it
+/// actually added and leaves the adopted leftovers (the old session's
+/// filters, still the machine's protection) in place.
+fn install_plan_preserving(
+    plan_name: &'static str,
+    plan: Vec<FilterSpec>,
+    ops: FilterEngineOps,
+    preserve: &HashSet<GUID>,
+) -> Result<FilterGuard> {
     let engine = (ops.open)()?;
     let mut filter_keys = Vec::with_capacity(plan.len());
     for (index, filter) in plan.iter().enumerate() {
@@ -735,7 +788,12 @@ fn install_plan(
         match (ops.add)(engine, filter, key) {
             Ok(key) => filter_keys.push(key),
             Err(e) => {
-                let _ = delete_keys_with_ops(engine, &filter_keys, ops.delete);
+                let rollback: Vec<GUID> = filter_keys
+                    .iter()
+                    .filter(|k| !preserve.contains(k))
+                    .copied()
+                    .collect();
+                let _ = delete_keys_with_ops(engine, &rollback, ops.delete);
                 (ops.close)(engine);
                 return Err(e);
             }
@@ -804,8 +862,8 @@ impl LeakBlocks {
     }
 }
 
-/// Operations behind the five block engines plus the pre-install wipe,
-/// injectable for tests (same seam style as [`Ipv6BlockOps`]/
+/// Operations behind the five block engines plus the snapshot/sweep
+/// enumeration, injectable for tests (same seam style as [`Ipv6BlockOps`]/
 /// [`FilterEngineOps`]).
 #[derive(Clone, Copy)]
 pub struct LeakBlockOps {
@@ -814,33 +872,38 @@ pub struct LeakBlockOps {
     pub dns_transport: FilterEngineOps,
     pub v4: FilterEngineOps,
     pub inbound: FilterEngineOps,
-    /// Provider-enumeration wipe run BEFORE any install: with
-    /// content-hashed keys a previous session's filters (a different
+    /// Provider enumeration used twice per Connect: BEFORE any install to
+    /// snapshot the keys the previous session left behind, and AFTER the
+    /// install to delete the snapshot keys nothing re-adopted. With
+    /// content-hashed keys a previous session's stale filters (a different
     /// server's permit, a dead attempt's LUID permits) have different keys
     /// than their replacements, so installing over leftovers would keep the
-    /// old server permitted next to the new one. Wiping first starts every
-    /// Connect from a fresh slate — the post-restart-in-same-boot case,
-    /// where the service holds no keys but the old filters are still there.
-    pub wipe: WipeOps,
+    /// old server permitted next to the new one — but sweeping AFTER the
+    /// install (instead of wiping before it) means the replacement is in
+    /// place before the stale filter goes: the machine is never without
+    /// the kill switch mid-swap.
+    pub sweep: WipeOps,
 }
 
 /// Production operations: the session-less IPv6, DNS, transport DNS, IPv4
-/// block and inbound accept engines, plus the provider-enumeration wipe.
+/// block and inbound accept engines, plus the snapshot/sweep enumeration.
 pub const WIN32_LEAK_OPS: LeakBlockOps = LeakBlockOps {
     v6: WIN32_IPV6_OPS,
     dns: WIN32_DNS_OPS,
     dns_transport: WIN32_DNS_TRANSPORT_OPS,
     v4: WIN32_IPV4_OPS,
     inbound: WIN32_INBOUND_V4_OPS,
-    wipe: WIN32_WIPE_OPS,
+    sweep: WIN32_WIPE_OPS,
 };
 
 /// Install the session-lifetime leak-protection blocks. `server_ip` and
 /// `server_port` pin the IPv4 kill switch's server permit: exactly that
 /// address+port stays reachable off-tunnel so the tunnel can (re)connect
-/// while everything else is blocked. Any pre-existing rVPN filters are
-/// wiped first (fresh slate — see [`LeakBlockOps::wipe`]). Runs as the
-/// service (SYSTEM), which is the level WFP filter add requires.
+/// while everything else is blocked. Pre-existing rVPN filters are swapped
+/// out, not wiped first: the install adopts every leftover it re-derives
+/// and only then deletes the stale keys (see [`LeakBlockOps::sweep`]).
+/// Runs as the service (SYSTEM), which is the level WFP filter add
+/// requires.
 pub fn install_leak_blocks(server_ip: Ipv4Addr, server_port: u16) -> Result<LeakBlocks> {
     install_leak_blocks_with_ops(server_ip, server_port, WIN32_LEAK_OPS)
 }
@@ -850,59 +913,151 @@ fn install_leak_blocks_with_ops(
     server_port: u16,
     ops: LeakBlockOps,
 ) -> Result<LeakBlocks> {
-    // Fresh slate first: content-hashed keys mean a stale filter can never
-    // share its replacement's key, so leftovers from a previous session
-    // must be deleted, not adopted. A wipe failure aborts the Connect:
-    // installing over an unknown leftover set could leave the old server
-    // permitted.
-    wipe_all_rvpn_filters_with_ops(ops.wipe)?;
+    // Snapshot every rVPN-provider key BEFORE installing. A snapshot
+    // failure aborts the Connect: swapping against an unknown leftover set
+    // could leave the old server permitted or delete the wrong keys.
+    let old_keys = snapshot_rvpn_keys(ops.sweep)?;
+    let old_set: HashSet<GUID> = old_keys.iter().copied().collect();
     // Install order: v6 first, then the DNS/LAN blocks, then the transport
     // DNS block, then the IPv4 kill switch, then the inbound LAN-only
-    // accepts. On a failure the earlier plans' non-dynamic filters are
-    // deleted by key (dropping a guard only closes its engine), so a
-    // partial install never stays behind.
-    let v6 = block_ipv6_with_ops(ops.v6)?;
-    let dns = match block_off_tunnel_dns_with_ops(ops.dns) {
+    // accepts. Filters identical to a snapshot leftover re-derive the
+    // leftover's key and are adopted (FWP_E_ALREADY_EXISTS) — the
+    // catch-all blocks stay in force throughout. On a failure the rollback
+    // deletes only the keys this install actually ADDED (not in the
+    // snapshot): the previous session's filters stay in place, so a failed
+    // Connect fails closed with the old configuration.
+    let v6 = block_ipv6_preserving(ops.v6, &old_set)?;
+    let dns = match install_plan_preserving(PLAN_DNS_BLOCK, dns_block_filter_plan(), ops.dns, &old_set)
+    {
         Ok(guard) => guard,
         Err(e) => {
-            let _ = v6.delete();
+            rollback_new_keys_v6(&v6, &old_set);
             return Err(e);
         }
     };
-    let dns_transport = match block_off_tunnel_dns_transport_with_ops(ops.dns_transport) {
+    let dns_transport = match install_plan_preserving(
+        PLAN_DNS_TRANSPORT_BLOCK,
+        transport_dns_block_plan(),
+        ops.dns_transport,
+        &old_set,
+    ) {
         Ok(guard) => guard,
         Err(e) => {
-            let _ = dns.delete();
-            let _ = v6.delete();
+            rollback_new_keys(&dns, &old_set);
+            rollback_new_keys_v6(&v6, &old_set);
             return Err(e);
         }
     };
-    let v4 = match block_ipv4_kill_switch_with_ops(server_ip, server_port, ops.v4) {
+    let v4 = match install_plan_preserving(
+        PLAN_IPV4_BLOCK,
+        ipv4_kill_switch_filter_plan(server_ip, server_port),
+        ops.v4,
+        &old_set,
+    ) {
         Ok(guard) => guard,
         Err(e) => {
-            let _ = dns_transport.delete();
-            let _ = dns.delete();
-            let _ = v6.delete();
+            rollback_new_keys(&dns_transport, &old_set);
+            rollback_new_keys(&dns, &old_set);
+            rollback_new_keys_v6(&v6, &old_set);
             return Err(e);
         }
     };
-    let inbound = match install_plan(PLAN_INBOUND_V4, inbound_v4_filter_plan(), ops.inbound) {
+    let inbound = match install_plan_preserving(
+        PLAN_INBOUND_V4,
+        inbound_v4_filter_plan(),
+        ops.inbound,
+        &old_set,
+    ) {
         Ok(guard) => guard,
         Err(e) => {
-            let _ = v4.delete();
-            let _ = dns_transport.delete();
-            let _ = dns.delete();
-            let _ = v6.delete();
+            rollback_new_keys(&v4, &old_set);
+            rollback_new_keys(&dns_transport, &old_set);
+            rollback_new_keys(&dns, &old_set);
+            rollback_new_keys_v6(&v6, &old_set);
             return Err(e);
         }
     };
-    Ok(LeakBlocks {
+    let blocks = LeakBlocks {
         _v6: v6,
         _dns: dns,
         _dns_transport: dns_transport,
         _v4: v4,
         _inbound: inbound,
-    })
+    };
+    // The swap's sweep half: every snapshot key the install did NOT
+    // re-adopt is stale — the old server's permit, a dead attempt's LUID
+    // permits. Deleting them now (after the replacements are in place)
+    // keeps the machine protected throughout. Best effort per key, like
+    // every delete path.
+    let new_set = blocks.filter_keys();
+    let stale: Vec<GUID> = old_keys
+        .iter()
+        .filter(|key| !new_set.contains(*key))
+        .copied()
+        .collect();
+    sweep_keys(ops.sweep, &stale)?;
+    Ok(blocks)
+}
+
+/// Every filter key the five session plans installed (or adopted), for the
+/// old-minus-new sweep computation.
+impl LeakBlocks {
+    fn filter_keys(&self) -> HashSet<GUID> {
+        [&self._v6.filter_keys, &self._dns.filter_keys, &self._dns_transport.filter_keys, &self._v4.filter_keys, &self._inbound.filter_keys]
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect()
+    }
+}
+
+/// Roll back a failed Connect's partial install of one plan: delete only
+/// the keys the install ADDED — the snapshot keys belong to the previous
+/// session, which a failed Connect must leave in place (fail closed).
+fn rollback_new_keys(guard: &FilterGuard, preserve: &HashSet<GUID>) {
+    let new_keys: Vec<GUID> = guard
+        .filter_keys
+        .iter()
+        .filter(|k| !preserve.contains(k))
+        .copied()
+        .collect();
+    let _ = delete_keys_with_ops(guard.engine, &new_keys, guard.ops.delete);
+}
+
+/// [`rollback_new_keys`] for the IPv6 guard (a different guard type).
+fn rollback_new_keys_v6(guard: &Ipv6BlockGuard, preserve: &HashSet<GUID>) {
+    let new_keys: Vec<GUID> = guard
+        .filter_keys
+        .iter()
+        .filter(|k| !preserve.contains(k))
+        .copied()
+        .collect();
+    let _ = delete_keys_with_ops(guard.engine, &new_keys, guard.ops.delete);
+}
+
+/// Snapshot every filter key carrying the rVPN provider key (the swap's
+/// "old" set), in enumeration order. Uses the sweep ops' own engine.
+fn snapshot_rvpn_keys(ops: WipeOps) -> Result<Vec<GUID>> {
+    let engine = (ops.open)()?;
+    let result = (ops.enumerate)(engine);
+    (ops.close)(engine);
+    Ok(result?
+        .into_iter()
+        .filter(|(_, provider)| *provider == Some(RVPN_PROVIDER_KEY))
+        .map(|(key, _)| key)
+        .collect())
+}
+
+/// Delete the stale snapshot keys (old minus new) through the sweep ops.
+/// An empty stale set needs no engine at all.
+fn sweep_keys(ops: WipeOps, keys: &[GUID]) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let engine = (ops.open)()?;
+    let result = delete_keys_with_ops(engine, keys, ops.delete);
+    (ops.close)(engine);
+    result
 }
 
 /// The full DNS filter set: loopback and tunnel permits at PERMIT_WEIGHT,
@@ -1248,18 +1403,6 @@ pub fn permit_tunnel_ipv4(tunnel_luid: u64) -> Result<FilterGuard> {
 
 fn permit_tunnel_ipv4_with_ops(tunnel_luid: u64, ops: FilterEngineOps) -> Result<FilterGuard> {
     install_plan(PLAN_IPV4_PERMIT, ipv4_tunnel_permit_plan(tunnel_luid), ops)
-}
-
-fn block_ipv4_kill_switch_with_ops(
-    server_ip: Ipv4Addr,
-    server_port: u16,
-    ops: FilterEngineOps,
-) -> Result<FilterGuard> {
-    install_plan(
-        PLAN_IPV4_BLOCK,
-        ipv4_kill_switch_filter_plan(server_ip, server_port),
-        ops,
-    )
 }
 
 /// (net, prefix) pairs the DHCP permit covers as the remote address: the
@@ -1648,6 +1791,12 @@ fn enumerate_with_handle(
             bail!("FwpmFilterEnum0 failed: 0x{err:08X}");
         }
         if num == 0 {
+            // The entries buffer may be non-null even with zero entries;
+            // free it before breaking, exactly like the loop body does.
+            if !entries.is_null() {
+                let mut mem: *mut core::ffi::c_void = entries.cast();
+                unsafe { FwpmFreeMemory0(&mut mem) };
+            }
             break;
         }
         for i in 0..num as isize {
@@ -1828,12 +1977,25 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn uint64_weight(v: u64) -> FWP_VALUE0 {
     // FWP_UINT64 weight values are passed by pointer; the pointer must
-    // outlive FwpmFilterAdd0, so leak one small box per filter.
+    // outlive FwpmFilterAdd0. Only the three weight constants above ever
+    // occur (permit, block, and the inbound plan's third rung), so the
+    // pointer targets a 'static instead of leaking a box per filter; any
+    // future weight outside the constants falls back to the leak so a
+    // missed update here can never produce a dangling pointer.
+    static WEIGHT_MAX: u64 = u64::MAX;
+    static WEIGHT_MAX_MINUS_1: u64 = u64::MAX - 1;
+    static WEIGHT_MAX_MINUS_2: u64 = u64::MAX - 2;
+    let target: *mut u64 = match v {
+        u64::MAX => std::ptr::from_ref(&WEIGHT_MAX).cast_mut(),
+        w if w == u64::MAX - 1 => std::ptr::from_ref(&WEIGHT_MAX_MINUS_1).cast_mut(),
+        w if w == u64::MAX - 2 => std::ptr::from_ref(&WEIGHT_MAX_MINUS_2).cast_mut(),
+        _ => Box::leak(Box::new(v)),
+    };
     let mut value = FWP_VALUE0 {
         r#type: FWP_UINT64,
         ..Default::default()
     };
-    value.Anonymous.uint64 = Box::leak(Box::new(v));
+    value.Anonymous.uint64 = target;
     value
 }
 
@@ -2396,7 +2558,7 @@ mod tests {
             dns_transport: dns_test_ops_with_close(stub_add, stub_session_dns_transport_close),
             v4: dns_test_ops_with_close(stub_add, stub_session_ipv4_close),
             inbound: dns_test_ops_with_close(stub_add, stub_inbound_close),
-            wipe: wipe_test_ops(stub_enumerate_empty),
+            sweep: wipe_test_ops(stub_enumerate_empty),
         };
         let dns_permit_ops = dns_test_ops_with_close(stub_add, stub_permit_close);
         let dns_transport_permit_ops =
@@ -2516,7 +2678,7 @@ mod tests {
             dns_transport: dns_test_ops(stub_add),
             v4: dns_test_ops(stub_fail_first),
             inbound: dns_test_ops(stub_add),
-            wipe: wipe_test_ops(stub_enumerate_empty),
+            sweep: wipe_test_ops(stub_enumerate_empty),
         };
         let result = install_leak_blocks_with_ops(TEST_SERVER_IP, TEST_SERVER_PORT, leak_ops);
         assert!(result.is_err(), "the v4 failure propagates");
@@ -2831,12 +2993,12 @@ mod tests {
     /// per layer, plus the link-local inbound permit).
     const STUB_IPV6_KEY_COUNT: u128 = 5;
 
-    fn stub_ipv6_install_ok(_engine: HANDLE) -> Result<Vec<GUID>> {
+    fn stub_ipv6_install_ok(_engine: HANDLE, _preserve: &HashSet<GUID>) -> Result<Vec<GUID>> {
         IPV6_INSTALLED.fetch_add(1, Ordering::SeqCst);
         Ok((1..=STUB_IPV6_KEY_COUNT).map(GUID::from_u128).collect())
     }
 
-    fn stub_ipv6_install_fail(_engine: HANDLE) -> Result<Vec<GUID>> {
+    fn stub_ipv6_install_fail(_engine: HANDLE, _preserve: &HashSet<GUID>) -> Result<Vec<GUID>> {
         bail!("injected WFP failure")
     }
 
@@ -2844,7 +3006,7 @@ mod tests {
         IPV6_CLOSED.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn ipv6_test_ops(install: fn(HANDLE) -> Result<Vec<GUID>>) -> Ipv6BlockOps {
+    fn ipv6_test_ops(install: fn(HANDLE, &HashSet<GUID>) -> Result<Vec<GUID>>) -> Ipv6BlockOps {
         Ipv6BlockOps {
             open: stub_open,
             install,
@@ -2941,7 +3103,8 @@ mod tests {
         let _lock = TEST_LOCK.lock().unwrap();
         DNS_ADDED.lock().unwrap().clear();
         DNS_DELETED.lock().unwrap().clear();
-        let result = install_filters_with(stub_engine(), stub_fail_on_third, stub_delete);
+        let result =
+            install_filters_with(stub_engine(), stub_fail_on_third, stub_delete, &HashSet::new());
         assert!(result.is_err());
         let plan = ipv6_block_plan();
         assert_eq!(
@@ -3171,21 +3334,50 @@ mod tests {
     static INSTALLED: Mutex<Vec<(GUID, Option<GUID>)>> = Mutex::new(Vec::new());
     static ADOPTED: AtomicUsize = AtomicUsize::new(0);
 
+    /// Every fake-engine mutation in order, so the swap tests can assert
+    /// the no-gap ordering: no Delete may precede the last Add/Adopt of
+    /// the same Connect.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum EngineEvent {
+        Add(GUID),
+        Adopt(GUID),
+        Delete(GUID),
+    }
+
+    static EVENTS: Mutex<Vec<EngineEvent>> = Mutex::new(Vec::new());
+
     fn stub_add_installed(_engine: HANDLE, filter: &FilterSpec, key: GUID) -> Result<GUID> {
         let mut installed = INSTALLED.lock().unwrap();
         if installed.iter().any(|(k, _)| *k == key) {
             // Same deterministic key == same content: adopted, not
             // duplicated (the FWP_E_ALREADY_EXISTS path).
             ADOPTED.fetch_add(1, Ordering::SeqCst);
+            EVENTS.lock().unwrap().push(EngineEvent::Adopt(key));
             return Ok(key);
         }
         installed.push((key, Some(RVPN_PROVIDER_KEY)));
+        EVENTS.lock().unwrap().push(EngineEvent::Add(key));
         DNS_ADDED.lock().unwrap().push(filter.name.to_string());
         Ok(key)
     }
 
+    /// The fake-engine add that fails on the IPv4 kill switch's catch-all
+    /// (the v4 plan's last filter), after the plan's earlier filters —
+    /// including the new server permit — were already added.
+    fn stub_add_installed_fail_on_catchall(
+        engine: HANDLE,
+        filter: &FilterSpec,
+        key: GUID,
+    ) -> Result<GUID> {
+        if filter.name == "rVPN IPv4 kill switch" {
+            bail!("injected WFP failure");
+        }
+        stub_add_installed(engine, filter, key)
+    }
+
     fn stub_delete_installed(_engine: HANDLE, key: GUID) -> Result<()> {
         INSTALLED.lock().unwrap().retain(|(k, _)| *k != key);
+        EVENTS.lock().unwrap().push(EngineEvent::Delete(key));
         DNS_DELETED.lock().unwrap().push(key);
         Ok(())
     }
@@ -3204,9 +3396,9 @@ mod tests {
     }
 
     /// The real IPv6 plan installed into the fake engine (the plain
-    /// recording v6 stub returns made-up keys the wipe could never see).
-    fn stub_ipv6_install_installed(engine: HANDLE) -> Result<Vec<GUID>> {
-        install_filters_with(engine, stub_add_installed, stub_delete_installed)
+    /// recording v6 stub returns made-up keys the sweep could never see).
+    fn stub_ipv6_install_installed(engine: HANDLE, preserve: &HashSet<GUID>) -> Result<Vec<GUID>> {
+        install_filters_with(engine, stub_add_installed, stub_delete_installed, preserve)
     }
 
     fn installed_leak_ops() -> LeakBlockOps {
@@ -3221,7 +3413,7 @@ mod tests {
             dns_transport: installed_filter_ops(),
             v4: installed_filter_ops(),
             inbound: installed_filter_ops(),
-            wipe: WipeOps {
+            sweep: WipeOps {
                 open: stub_open,
                 enumerate: stub_enumerate_installed,
                 delete: stub_delete_installed,
@@ -3234,21 +3426,30 @@ mod tests {
         INSTALLED.lock().unwrap().iter().map(|(k, _)| *k).collect()
     }
 
-    /// Connect to server A, then — simulating a service restart within the
-    /// same boot, where the restarted service holds no keys and the old
-    /// session's filters are still installed (guards dropped without
-    /// delete) — connect to server B. A's server permit has a different
-    /// content-hashed key than B's, so it can never be overwritten by B's
-    /// install: the pre-install wipe must delete exactly A's keys, and
-    /// afterwards exactly B's filter set is installed.
-    #[test]
-    fn reconnect_to_a_different_server_wipes_the_old_servers_filters() {
-        const SERVER_B: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
-        let _lock = TEST_LOCK.lock().unwrap();
+    fn reset_fake_engine() {
         INSTALLED.lock().unwrap().clear();
+        EVENTS.lock().unwrap().clear();
         DNS_ADDED.lock().unwrap().clear();
         DNS_DELETED.lock().unwrap().clear();
         ADOPTED.store(0, Ordering::SeqCst);
+    }
+
+    /// Connect to server A, install a dead attempt's permits, then —
+    /// simulating a service restart within the same boot, where the
+    /// restarted service holds no keys and the old session's filters are
+    /// still installed (guards dropped without delete) — connect to server
+    /// B. A's server permit has a different content-hashed key than B's, so
+    /// it can never be overwritten by B's install: the swap must adopt
+    /// every filter identical between the sessions, add only B's server
+    /// permit, and sweep exactly the stale keys (A's server permit plus
+    /// the dead attempt's LUID permits) — every delete AFTER every add,
+    /// so the kill switch is never absent mid-swap.
+    #[test]
+    fn reconnect_to_a_different_server_swaps_without_a_gap() {
+        const SERVER_B: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
+        const DEAD_LUID: u64 = 0xdead_0000_0000_0001;
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset_fake_engine();
 
         let server_permit_key = |server: Ipv4Addr| {
             let plan = ipv4_kill_switch_filter_plan(server, TEST_SERVER_PORT);
@@ -3264,42 +3465,163 @@ mod tests {
             a_permit, b_permit,
             "different servers have different server-permit keys"
         );
+        // The catch-all kill-switch block is content-identical between the
+        // two sessions: it must be adopted, never deleted.
+        let catch_all_key = {
+            let plan = ipv4_kill_switch_filter_plan(TEST_SERVER_IP, TEST_SERVER_PORT);
+            let index = plan
+                .iter()
+                .position(|f| f.name == "rVPN IPv4 kill switch")
+                .expect("the kill switch has a catch-all block");
+            derive_key(PLAN_IPV4_BLOCK, index as u32, &plan[index])
+        };
 
-        // Session A installs; a simulated restart drops the guards without
-        // deleting (non-dynamic filters stay installed).
+        // Session A installs; a dead attempt's permits install on top; a
+        // simulated restart drops every guard without deleting (non-dynamic
+        // filters stay installed).
         let session_a =
             install_leak_blocks_with_ops(TEST_SERVER_IP, TEST_SERVER_PORT, installed_leak_ops())
                 .expect("session A installs");
         let a_keys = installed_keys();
         let total = a_keys.len();
         assert!(a_keys.contains(&a_permit));
+        let permit_guards = [
+            permit_tunnel_dns_with_ops(DEAD_LUID, installed_filter_ops()).expect("dns permit"),
+            permit_tunnel_dns_transport_with_ops(DEAD_LUID, installed_filter_ops())
+                .expect("transport dns permit"),
+            permit_tunnel_ipv4_with_ops(DEAD_LUID, installed_filter_ops()).expect("ipv4 permit"),
+            block_tunnel_inbound_with_ops(DEAD_LUID, installed_filter_ops())
+                .expect("inbound tunnel block"),
+        ];
+        let mut stale: Vec<GUID> = vec![a_permit];
+        for guard in &permit_guards {
+            stale.extend(guard.filter_keys.iter().copied());
+        }
+        drop(permit_guards);
         drop(session_a);
         assert_eq!(
             installed_keys().len(),
-            total,
-            "restart: A's filters are still installed"
+            total + 9,
+            "restart: A's filters and the dead attempt's permits are still installed"
         );
+        EVENTS.lock().unwrap().clear();
 
-        // Session B: the fresh-slate wipe deletes every A key, then B
-        // installs.
+        // Session B: snapshot A's keys, install (adopting everything
+        // identical), then sweep exactly the stale keys.
         let session_b = install_leak_blocks_with_ops(SERVER_B, TEST_SERVER_PORT, installed_leak_ops())
             .expect("session B installs");
+
+        let events = EVENTS.lock().unwrap();
+        let deleted: Vec<GUID> = events
+            .iter()
+            .filter_map(|e| match e {
+                EngineEvent::Delete(key) => Some(*key),
+                _ => None,
+            })
+            .collect();
+        let mut deleted_sorted = deleted.clone();
+        let mut stale_sorted = stale.clone();
+        deleted_sorted.sort_by_key(|k| k.to_u128());
+        stale_sorted.sort_by_key(|k| k.to_u128());
         assert_eq!(
-            DNS_DELETED.lock().unwrap().as_slice(),
-            a_keys.as_slice(),
-            "the pre-install wipe deleted exactly A's keys"
+            deleted_sorted, stale_sorted,
+            "the sweep deleted exactly the stale keys: A's server permit and the dead attempt's permits"
         );
+        let first_delete = events
+            .iter()
+            .position(|e| matches!(e, EngineEvent::Delete(_)))
+            .expect("the sweep deleted something");
+        assert!(
+            events[..first_delete]
+                .iter()
+                .all(|e| !matches!(e, EngineEvent::Delete(_)))
+                && events[first_delete..]
+                    .iter()
+                    .all(|e| matches!(e, EngineEvent::Delete(_))),
+            "every delete happens after every add/adopt: the swap has no unprotected window"
+        );
+        assert!(
+            !deleted.contains(&catch_all_key),
+            "the catch-all kill switch is adopted, never deleted mid-swap"
+        );
+        // Exactly one fresh add: B's server permit. Everything else
+        // identical between the sessions was adopted.
+        let adds: Vec<GUID> = events
+            .iter()
+            .filter_map(|e| match e {
+                EngineEvent::Add(key) => Some(*key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(adds, vec![b_permit], "only B's server permit is new");
+        drop(events);
+
         let b_keys = installed_keys();
         assert_eq!(b_keys.len(), total, "exactly B's filter set is installed");
         assert!(b_keys.contains(&b_permit), "B's server permit is installed");
         assert!(!b_keys.contains(&a_permit), "A's server permit is gone");
-        assert_eq!(
-            ADOPTED.load(Ordering::SeqCst),
-            0,
-            "the wipe left nothing to adopt"
-        );
         session_b.delete().expect("disconnect deletes B's filters");
         assert!(installed_keys().is_empty());
+    }
+
+    /// A failed Connect must not tear down the previous session: session A
+    /// is installed and its guards dropped (restart); session B's install
+    /// fails on the IPv4 catch-all — AFTER adopting A's identical filters
+    /// and adding B's new server permit. The rollback must delete exactly
+    /// the keys B added (its server permit) and leave every adopted
+    /// leftover in place: A's full filter set survives, still protecting
+    /// the machine.
+    #[test]
+    fn failed_connect_rolls_back_only_the_new_keys() {
+        const SERVER_B: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset_fake_engine();
+
+        let session_a =
+            install_leak_blocks_with_ops(TEST_SERVER_IP, TEST_SERVER_PORT, installed_leak_ops())
+                .expect("session A installs");
+        let a_keys = installed_keys();
+        drop(session_a);
+        EVENTS.lock().unwrap().clear();
+
+        let mut failing_ops = installed_leak_ops();
+        failing_ops.v4 = FilterEngineOps {
+            add: stub_add_installed_fail_on_catchall,
+            ..installed_filter_ops()
+        };
+        let result = install_leak_blocks_with_ops(SERVER_B, TEST_SERVER_PORT, failing_ops);
+        assert!(result.is_err(), "the v4 failure propagates");
+
+        let mut remaining = installed_keys();
+        let mut expected = a_keys.clone();
+        remaining.sort_by_key(|k| k.to_u128());
+        expected.sort_by_key(|k| k.to_u128());
+        assert_eq!(
+            remaining, expected,
+            "A's entire filter set survives the failed Connect: the rollback deleted only B's new keys"
+        );
+        let events = EVENTS.lock().unwrap();
+        let deletes: Vec<GUID> = events
+            .iter()
+            .filter_map(|e| match e {
+                EngineEvent::Delete(key) => Some(*key),
+                _ => None,
+            })
+            .collect();
+        let b_permit = {
+            let plan = ipv4_kill_switch_filter_plan(SERVER_B, TEST_SERVER_PORT);
+            let index = plan
+                .iter()
+                .position(|f| f.name == "rVPN server permit")
+                .expect("the kill switch has a server permit");
+            derive_key(PLAN_IPV4_BLOCK, index as u32, &plan[index])
+        };
+        assert_eq!(
+            deletes,
+            vec![b_permit],
+            "exactly B's freshly added server permit is rolled back; nothing adopted is deleted"
+        );
+        drop(events);
     }
 
     /// Identical re-install of the SAME plan in the same boot (a leftover
