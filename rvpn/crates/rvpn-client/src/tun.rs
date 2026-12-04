@@ -15,6 +15,8 @@ use crate::websocket::{Message, WebSocketWriter};
 use rvpn_core::crypto::DoubleRatchet;
 use rvpn_core::protocol::packet::parse_packet;
 use rvpn_core::protocol::{ControlMessage, MultiplexedFrame};
+#[cfg(windows)]
+use rvpn_core::WINTUN_TUNNEL_TYPE;
 
 /// Flow ID for TUN data frames (flow_id 0 is reserved for control messages)
 const DATA_FLOW_ID: u32 = 1;
@@ -55,11 +57,17 @@ impl TunDevice {
                 // build_sync, which is when tun-rs opens the DLL itself.
                 #[cfg(windows)]
                 let wintun = crate::windows::wintun::resolve_and_verify()?;
+                // Windows: pin the wintun "tunnel type" (rendered by the
+                // driver as the adapter description "{type} Tunnel") — it
+                // defaults to the adapter name, and rvpn-service's
+                // TunnelPermit LUID check accepts only the pinned value.
                 let builder = tun_rs::DeviceBuilder::new()
                     .name(name)
                     .mtu(config.mtu)
                     .layer(tun_rs::Layer::L3)
                     .ipv4(ip_addr, prefix_len, None);
+                #[cfg(windows)]
+                let builder = builder.description(WINTUN_TUNNEL_TYPE);
                 #[cfg(not(windows))]
                 let builder = builder.packet_information(false);
                 #[cfg(windows)]
@@ -74,10 +82,13 @@ impl TunDevice {
             {
                 #[cfg(windows)]
                 let wintun = crate::windows::wintun::resolve_and_verify()?;
+                // Same pinned wintun tunnel type as the named path above.
                 let builder = tun_rs::DeviceBuilder::new()
                     .mtu(config.mtu)
                     .layer(tun_rs::Layer::L3)
                     .ipv4(ip_addr, prefix_len, None);
+                #[cfg(windows)]
+                let builder = builder.description(WINTUN_TUNNEL_TYPE);
                 #[cfg(not(windows))]
                 let builder = builder.packet_information(false);
                 #[cfg(windows)]
