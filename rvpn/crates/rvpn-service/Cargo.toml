@@ -32,9 +32,12 @@ windows-sys = { version = "0.48", features = [
     "Win32_System_Services",
     "Win32_System_Threading",
 ] }
-# The WFP filter engine bindings (same version the client pins).
+# The WFP filter engine bindings (same version the client pins). IpHelper
+# and Ndis back adapter.rs's GetAdaptersAddresses LUID validation.
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Networking_WinSock",
     "Win32_Security",

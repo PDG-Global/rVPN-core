@@ -713,6 +713,63 @@ impl Drop for FilterGuard {
     }
 }
 
+#[cfg(test)]
+impl FilterGuard {
+    /// Stub guard for tests outside this module (verbs.rs): tracks the
+    /// given keys; `delete()` runs them through the given delete stub and
+    /// drop runs the close stub. Open/add are never called on a stub
+    /// guard.
+    pub(crate) fn stub(
+        filter_keys: Vec<GUID>,
+        delete: fn(HANDLE, GUID) -> Result<()>,
+        close: fn(HANDLE),
+    ) -> Self {
+        fn open_never() -> Result<HANDLE> {
+            bail!("stub guard: open is never called")
+        }
+        fn add_never(_: HANDLE, _: &FilterSpec, _: GUID) -> Result<GUID> {
+            bail!("stub guard: add is never called")
+        }
+        FilterGuard {
+            engine: HANDLE::default(),
+            ops: FilterEngineOps {
+                open: open_never,
+                add: add_never,
+                delete,
+                close,
+            },
+            filter_keys,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Ipv6BlockGuard {
+    /// [`FilterGuard::stub`] for the IPv6 guard (a different guard type).
+    pub(crate) fn stub(
+        filter_keys: Vec<GUID>,
+        delete: fn(HANDLE, GUID) -> Result<()>,
+        close: fn(HANDLE),
+    ) -> Self {
+        fn open_never() -> Result<HANDLE> {
+            bail!("stub guard: open is never called")
+        }
+        fn install_never(_: HANDLE, _: &HashSet<GUID>) -> Result<Vec<GUID>> {
+            bail!("stub guard: install is never called")
+        }
+        Ipv6BlockGuard {
+            engine: HANDLE::default(),
+            ops: Ipv6BlockOps {
+                open: open_never,
+                install: install_never,
+                delete,
+                close,
+            },
+            filter_keys,
+        }
+    }
+}
+
 /// Install the DNS leak block. `tunnel_luid` is the wintun adapter's
 /// NET_LUID value; DNS to port 53/853 through it is permitted while every
 /// other interface is blocked. LAN name resolution (LLMNR/mDNS/NetBIOS)
@@ -858,6 +915,21 @@ impl LeakBlocks {
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+impl LeakBlocks {
+    /// Stub session blocks for tests outside this module (verbs.rs): one
+    /// key per plan, all deleted/closed through the given stubs.
+    pub(crate) fn stub(delete: fn(HANDLE, GUID) -> Result<()>, close: fn(HANDLE)) -> Self {
+        LeakBlocks {
+            _v6: Ipv6BlockGuard::stub(vec![GUID::from_u128(0xb10c_0001)], delete, close),
+            _dns: FilterGuard::stub(vec![GUID::from_u128(0xb10c_0002)], delete, close),
+            _dns_transport: FilterGuard::stub(vec![GUID::from_u128(0xb10c_0003)], delete, close),
+            _v4: FilterGuard::stub(vec![GUID::from_u128(0xb10c_0004)], delete, close),
+            _inbound: FilterGuard::stub(vec![GUID::from_u128(0xb10c_0005)], delete, close),
         }
     }
 }

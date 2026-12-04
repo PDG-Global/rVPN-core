@@ -5,7 +5,12 @@
 //! Each message on the pipe is a 4-byte little-endian length followed by
 //! that many bytes of JSON. Serde renders unit variants as plain strings
 //! (`"Ping"`) and struct variants as tagged objects
-//! (`{"Status": {...}}`).
+//! (`{"Connect": {...}}`).
+//!
+//! rvpn-client duplicates these enums (its `windows/service_pipe.rs`): the
+//! two crates share no library, so any change here must be mirrored there.
+
+use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
@@ -17,10 +22,16 @@ pub const MAX_FRAME_LEN: usize = 64 * 1024;
 pub enum Request {
     Ping,
     Status,
-    /// Will later carry the parameters needed to bring up the TUN session
-    /// and apply routes/DNS (the logic that today lives in
-    /// rvpn-client/src/windows/routes.rs).
-    Connect,
+    /// Install the session leak-protection blocks for a tunnel to
+    /// `server_ip`:`server_port`, swapping out any previous session's
+    /// filters without an unprotected window (see wfp.rs).
+    Connect { server_ip: Ipv4Addr, server_port: u16 },
+    /// Install the per-attempt permits scoped to the tunnel adapter whose
+    /// NET_LUID value is `tunnel_luid`, replacing the previous attempt's
+    /// permits. Requires a Connect first (fail closed otherwise).
+    TunnelPermit { tunnel_luid: u64 },
+    /// Tear the session down: delete every rVPN WFP filter (permits and
+    /// blocks), reopening the network.
     Disconnect,
 }
 
@@ -30,28 +41,15 @@ pub enum Reply {
     Status {
         /// SCM state the service last reported, e.g. "running".
         service_state: String,
-        /// Whether a TUN session is currently up. Always false until
-        /// Connect/Disconnect are implemented.
+        /// Whether tunnel permits are currently installed (a tunnel
+        /// attempt is live). Session blocks alone (between Connect and
+        /// TunnelPermit, or across a reconnect) do not count: the kill
+        /// switch is up but no tunnel is.
         tun_active: bool,
     },
+    /// A verb (Connect / TunnelPermit / Disconnect) completed.
+    Ok,
     Error {
         message: String,
     },
-}
-
-impl Request {
-    pub fn handle(&self, service_state: &str) -> Reply {
-        match self {
-            Request::Ping => Reply::Pong,
-            Request::Status => Reply::Status {
-                service_state: service_state.to_string(),
-                tun_active: false,
-            },
-            Request::Connect | Request::Disconnect => Reply::Error {
-                message: "not implemented: will host the TUN session and \
-                          route/DNS application in a later milestone"
-                    .to_string(),
-            },
-        }
-    }
 }

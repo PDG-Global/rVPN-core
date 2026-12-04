@@ -9,15 +9,19 @@
 //! design goal, not the current state.
 
 #[cfg(windows)]
+mod adapter;
+#[cfg(windows)]
 mod boot;
 #[cfg(windows)]
 mod pipe;
 mod protocol;
 #[cfg(windows)]
 mod service;
-// The WFP filter API is exercised by unit tests and wired to pipe commands
-// in a later PR of the service split; --reset-filters and the boot wipe use
-// wipe_all_rvpn_filters today.
+#[cfg(windows)]
+mod verbs;
+// The pipe verbs (verbs.rs) use the installers; --reset-filters and the
+// boot wipe use wipe_all_rvpn_filters. Some one-shot helpers (block_dns,
+// block_ipv6) are exercised only by tests.
 #[cfg(windows)]
 #[allow(dead_code)]
 mod wfp;

@@ -144,6 +144,10 @@ pub fn serve(service_state: &str) -> Result<()> {
 /// so the SCM path can fail the service start when creation fails.
 pub(crate) fn serve_loop(handle: HANDLE, service_state: &str) -> Result<()> {
     info!(pipe = PIPE_NAME, "control pipe listening");
+    // The filter state lives here, not per client session: it must survive
+    // individual client connections (a client connects per verb, and a
+    // crashed client's filters must stay installed — fail closed).
+    let mut filters = crate::verbs::ServiceFilters::new();
     loop {
         let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) };
         // ConnectNamedPipe reports ERROR_PIPE_CONNECTED when the client
@@ -174,7 +178,7 @@ pub(crate) fn serve_loop(handle: HANDLE, service_state: &str) -> Result<()> {
             }
         };
         info!(pid = identity.pid, image = %identity.image, "pipe client connected");
-        if let Err(e) = serve_client(handle, service_state) {
+        if let Err(e) = serve_client(handle, service_state, &mut filters) {
             warn!("pipe client session ended: {e:#}");
         }
         unsafe {
@@ -228,16 +232,24 @@ fn authenticate_client(handle: HANDLE) -> Result<ClientIdentity> {
     Ok(ClientIdentity { pid, image })
 }
 
-fn serve_client(handle: HANDLE, service_state: &str) -> Result<()> {
+fn serve_client(
+    handle: HANDLE,
+    service_state: &str,
+    filters: &mut crate::verbs::ServiceFilters,
+) -> Result<()> {
     // Wrap the raw handle for std IO, then hand ownership back so the pipe
     // handle survives for DisconnectNamedPipe and the next client.
     let mut file = unsafe { File::from_raw_handle(handle as _) };
-    let result = serve_client_io(&mut file, service_state);
+    let result = serve_client_io(&mut file, service_state, filters);
     let _ = file.into_raw_handle();
     result
 }
 
-fn serve_client_io(file: &mut File, service_state: &str) -> Result<()> {
+fn serve_client_io(
+    file: &mut File,
+    service_state: &str,
+    filters: &mut crate::verbs::ServiceFilters,
+) -> Result<()> {
     loop {
         // One deadline covers the header and its payload, so a partial
         // frame cannot extend the session either.
@@ -256,7 +268,7 @@ fn serve_client_io(file: &mut File, service_state: &str) -> Result<()> {
         let mut payload = vec![0u8; len];
         read_exact_timeout(file, &mut payload, deadline)?;
         let reply = match serde_json::from_slice::<Request>(&payload) {
-            Ok(req) => req.handle(service_state),
+            Ok(req) => filters.handle(&req, service_state),
             Err(e) => Reply::Error {
                 message: format!("malformed request: {e}"),
             },
