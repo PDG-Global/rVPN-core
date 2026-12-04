@@ -1,7 +1,9 @@
 //! Dev client for `\\.\pipe\rvpn-service`: sends Ping and Status and
 //! prints each reply. Run against `rvpn-service.exe --console`.
-//! Connect is deliberately not sent: it arms the kill switch. Its shape
-//! is `{"Connect":{"server_ip":"203.0.113.7","server_port":443,"adapter_name":"<the wintun adapter's name>"}}`.
+//! Connect is deliberately not sent — not because of any parsing issue
+//! (it has been a struct variant since #55), but because a real Connect
+//! would arm the kill switch on the dev machine. Its shape is
+//! `{"Connect":{"server_ip":"203.0.113.7","server_port":443,"adapter_name":"<the wintun adapter's name>"}}`.
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
