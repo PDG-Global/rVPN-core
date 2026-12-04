@@ -83,6 +83,16 @@ pub enum Reply {
 /// make reads a plain stream instead; the two-message layout is kept
 /// deliberately because it pins frame boundaries in the protocol.
 pub fn request(request: &Request) -> Result<Reply> {
+    let mut pipe = send_request(request)?;
+    read_reply(&mut pipe)
+}
+
+/// Open the pipe, prove the server is the service, and write the request.
+/// The returned pipe has the COMPLETE request on the wire; every failure
+/// path here means the service did not receive one (a partial write
+/// leaves the server waiting for a payload message that never completes,
+/// and its session deadline ends the session without executing a verb).
+fn send_request(request: &Request) -> Result<File> {
     // The pipe ACL admits only SYSTEM and Administrators, so this open
     // also fails for an unelevated client — by design, until the
     // unelevated-client ACE lands.
@@ -103,7 +113,11 @@ pub fn request(request: &Request) -> Result<Reply> {
         .and_then(|_| pipe.write_all(&payload))
         .context("writing the request to rvpn-service")?;
     pipe.flush().context("flushing the request to rvpn-service")?;
+    Ok(pipe)
+}
 
+/// Read and decode the reply to a request already written to `pipe`.
+fn read_reply(pipe: &mut File) -> Result<Reply> {
     let mut len_buf = [0u8; 4];
     pipe.read_exact(&mut len_buf)
         .context("reading the reply length from rvpn-service")?;
@@ -117,21 +131,47 @@ pub fn request(request: &Request) -> Result<Reply> {
     serde_json::from_slice::<Reply>(&reply_buf).context("decoding the rvpn-service reply")
 }
 
+/// The outcome of a Connect attempt. `sent` is true once the request was
+/// fully written to the pipe: from that point the service MAY have armed
+/// the kill switch even when `result` is Err (a lost reply leaves the
+/// client unable to tell), and the caller must treat the blocks as held
+/// — otherwise a give-up would exit without parking and without asking
+/// the service to Disconnect, leaving the machine offline.
+pub struct ConnectOutcome {
+    pub sent: bool,
+    pub result: Result<usize>,
+}
+
 /// Install the session leak-protection blocks via the service's Connect
 /// verb: the kill switch for a tunnel to `server_ip`:`server_port`, bound
 /// to the friendly name of the wintun adapter this session created. The
-/// client owns adapter creation only; every filter is the service's.
-/// Returns the number of stale filters the service's sweep could not
-/// remove (0 = clean sweep) so the caller can warn.
-pub fn connect(server_ip: Ipv4Addr, server_port: u16, adapter_name: &str) -> Result<usize> {
-    match request(&Request::Connect {
+/// client owns adapter creation only; every filter is the service's. On
+/// success `result` carries the number of stale filters the service's
+/// sweep could not remove (0 = clean sweep) so the caller can warn.
+pub fn connect(server_ip: Ipv4Addr, server_port: u16, adapter_name: &str) -> ConnectOutcome {
+    let request = Request::Connect {
         server_ip,
         server_port,
         adapter_name: adapter_name.to_string(),
-    })? {
-        Reply::Connected { stale } => Ok(stale),
-        Reply::Error { message } => bail!("rvpn-service could not connect: {message}"),
-        other => bail!("unexpected reply from rvpn-service: {other:?}"),
+    };
+    let mut pipe = match send_request(&request) {
+        Ok(pipe) => pipe,
+        Err(e) => {
+            return ConnectOutcome {
+                sent: false,
+                result: Err(e),
+            };
+        }
+    };
+    let result = match read_reply(&mut pipe) {
+        Ok(Reply::Connected { stale }) => Ok(stale),
+        Ok(Reply::Error { message }) => Err(anyhow::anyhow!("rvpn-service could not connect: {message}")),
+        Ok(other) => Err(anyhow::anyhow!("unexpected reply from rvpn-service: {other:?}")),
+        Err(e) => Err(e.context("the Connect reply was lost; the filters may be armed")),
+    };
+    ConnectOutcome {
+        sent: true,
+        result,
     }
 }
 

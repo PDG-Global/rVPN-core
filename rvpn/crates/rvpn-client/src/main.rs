@@ -798,7 +798,17 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     continue;
                 }
             };
-            match crate::windows::service_pipe::connect(server_ip, port, &adapter_name) {
+            let outcome = crate::windows::service_pipe::connect(server_ip, port, &adapter_name);
+            // Once the Connect request is on the wire the service MAY have
+            // armed the kill switch — even when the reply is lost and the
+            // outcome is an error, the client cannot tell. Track the
+            // blocks as held from that point, or a give-up would exit
+            // without the park/BLOCKED message/Disconnect and leave the
+            // machine offline.
+            if outcome.sent {
+                service_blocks_held = true;
+            }
+            match outcome.result {
                 Ok(stale) => {
                     info!(
                         "Leak-protection blocks active for the session \
@@ -815,7 +825,6 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                              until the next Connect, a Disconnect, or `rvpn-service --reset-filters`"
                         );
                     }
-                    service_blocks_held = true;
                 }
                 Err(e) => {
                     error!("rvpn-service leak-protection install failed: {e:#}");
