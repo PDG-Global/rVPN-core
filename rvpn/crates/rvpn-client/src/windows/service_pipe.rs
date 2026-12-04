@@ -9,9 +9,11 @@
 //! client-side WFP code, because silently reimplementing the privileged
 //! path on failure would defeat the service split.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,12 @@ const PIPE_NAME: &str = r"\\.\pipe\rvpn-service";
 
 /// Mirrors the service's protocol.rs.
 const MAX_FRAME_LEN: usize = 64 * 1024;
+
+/// SECURITY_IDENTIFICATION quality-of-service flag for the pipe open: the
+/// server may identify this client but never impersonate it. The server's
+/// own identity is asserted explicitly in
+/// [`verify_server_is_local_system`].
+const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 
 /// Mirrors rvpn-service's `protocol::Request`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,11 +69,15 @@ pub fn request(request: &Request) -> Result<Reply> {
     let mut pipe = OpenOptions::new()
         .read(true)
         .write(true)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
         .open(PIPE_NAME)
         .context(
             "cannot reach rvpn-service (is the service running, and this client elevated?); \
              refusing to proceed without it (fail closed: no local fallback)",
         )?;
+    // A local user could have created this pipe name while the service is
+    // down; refuse to trust a server we cannot prove is the service.
+    verify_server_is_local_system(&pipe)?;
     let payload = serde_json::to_vec(request)?;
     pipe.write_all(&(payload.len() as u32).to_le_bytes())
         .and_then(|_| pipe.write_all(&payload))
@@ -95,6 +107,74 @@ pub fn disconnect() -> Result<usize> {
         Reply::Error { message } => bail!("rvpn-service could not disconnect: {message}"),
         other => bail!("unexpected reply from rvpn-service: {other:?}"),
     }
+}
+
+/// RAII close for raw Win32 handles opened during the server check.
+struct HandleGuard(windows::Win32::Foundation::HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// Prove the pipe server is rvpn-service: identify the process serving
+/// the pipe, open its token and require the token's user SID to be
+/// LocalSystem (S-1-5-18). A local user squatting on the pipe name while
+/// the service is down fails this check — without it, a believed
+/// `Reply::Ok` could come from an attacker pipe. Fail closed: any step
+/// that cannot be performed is an error, and the request is never sent.
+fn verify_server_is_local_system(pipe: &File) -> Result<()> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::{
+        CreateWellKnownSid, EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        WinLocalSystemSid,
+    };
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_INFORMATION,
+    };
+
+    let mut pid = 0u32;
+    unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle() as _), &mut pid) }
+        .context("cannot identify the pipe server process (fail closed)")?;
+    let process = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) }
+        .context("cannot open the pipe server process (fail closed)")?;
+    let _process_guard = HandleGuard(process);
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }
+        .context("cannot open the pipe server token (fail closed)")?;
+    let _token_guard = HandleGuard(token);
+
+    // TOKEN_USER is a header pointing at variable-length SID data, so the
+    // buffer must cover both: query the required size, then allocate.
+    let mut ret_len = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut ret_len) };
+    let mut user_buf = vec![0u8; ret_len as usize];
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(user_buf.as_mut_ptr() as *mut core::ffi::c_void),
+            ret_len,
+            &mut ret_len,
+        )
+    }
+    .context("cannot read the pipe server token's user (fail closed)")?;
+    let user_sid = unsafe { (*user_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+
+    // S-1-5-18 (NT AUTHORITY\SYSTEM) as a well-known SID; the buffer is
+    // far larger than the 12 bytes it needs.
+    let mut system_sid_buf = [0u8; 16];
+    let mut system_sid_size = system_sid_buf.len() as u32;
+    let system_sid = PSID(system_sid_buf.as_mut_ptr() as *mut core::ffi::c_void);
+    unsafe { CreateWellKnownSid(WinLocalSystemSid, None, Some(system_sid), &mut system_sid_size) }
+        .context("cannot build the LocalSystem SID (fail closed)")?;
+    unsafe { EqualSid(user_sid, system_sid) }
+        .context("the pipe server is not LocalSystem; refusing to trust it")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -139,5 +219,60 @@ mod tests {
             Reply::Error { message } => assert_eq!(message, "x"),
             other => panic!("Error reply expected, got {other:?}"),
         }
+    }
+
+    /// Fail-closed proof: a pipe served by THIS process (never LocalSystem
+    /// in a test run) must be rejected by the server check, so a user
+    /// squatting on the pipe name while the service is down gets no
+    /// believed reply.
+    #[test]
+    fn non_system_pipe_server_is_rejected() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        use windows::Win32::System::Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+        };
+
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            r"\\.\pipe\rvpn-client-verify-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        );
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let server = unsafe {
+            CreateNamedPipeW(
+                windows::core::PCWSTR::from_raw(wide.as_ptr()),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            )
+        };
+        assert_ne!(server, INVALID_HANDLE_VALUE);
+        let client = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(&name)
+            .expect("client connect to test pipe");
+        // Accept the client (ERROR_PIPE_CONNECTED means it beat us; but
+        // the windows crate wraps the call: an Err here is fine as long as
+        // the client is connected).
+        let _ = unsafe { ConnectNamedPipe(server, None) };
+        let err = verify_server_is_local_system(&client)
+            .expect_err("a non-LocalSystem server must be rejected");
+        assert!(
+            format!("{err:#}").contains("LocalSystem"),
+            "the rejection names the identity mismatch: {err:#}"
+        );
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(server);
+        }
+        drop(client);
     }
 }
