@@ -185,14 +185,19 @@ This starts a SOCKS5 proxy on `127.0.0.1:1080`. Configure your browser or system
 sudo cargo run --release --package rvpn-client -- --config client.toml --tun
 ```
 
-### Windows: recovering after a client crash
+### Windows: rvpn-service owns the kill switch (and is required)
 
 On Windows the kill switch (leak-protection WFP filters) is owned by the
 `rvpn-service` Windows service and installed as **non-dynamic**: it
-survives the process that installed it. That is the fail-closed design —
-but it means **a client crash leaves the machine offline**: the IPv4 kill
-switch, the IPv6 block and the DNS blocks keep blocking all non-tunnel
-traffic until someone removes them.
+survives the process that installed it. The client itself installs no WFP
+filters and has no local fallback — **TUN mode requires the service**: if
+`rvpn-service` is unreachable, the client fails closed (no tunnel comes
+up, and nothing is changed on the machine). This is the fail-closed
+design.
+
+The flip side is that **a client crash leaves the machine offline**: the
+IPv4 kill switch, the IPv6 block and the DNS blocks keep blocking all
+non-tunnel traffic until someone removes them.
 
 Recovery, either of:
 

@@ -100,7 +100,7 @@ use super::sec::check;
 /// address space without touching the physical default route. IPv6 is
 /// covered even when the server assigns no v6 lease: v6 traffic must be
 /// blocked, never sent directly over the physical adapter (the leak is
-/// worse than the blackhole). The WFP block in `wfp.rs` makes that
+/// worse than the blackhole). The service-owned WFP IPv6 block makes that
 /// blackhole fail fast.
 pub(crate) const V4_COVERING: [(Ipv4Addr, Ipv4Addr); 2] = [
     (Ipv4Addr::new(0, 0, 0, 0), Ipv4Addr::new(128, 0, 0, 0)),
@@ -924,8 +924,8 @@ fn rollback_state(
     // rule must be gone before that DNS is handed back to DHCP. Removal is
     // narrow — only rules recognisably ours are touched (see nrpt.rs); the
     // recorded tunnel DNS doubles as the legacy-install recognition set.
-    // (The WFP DNS block outlives this whole rollback, so nothing leaks in
-    // between.)
+    // (The service-owned WFP DNS block outlives this whole rollback, so
+    // nothing leaks in between.)
     if state.nrpt_dot_rule {
         if let Err(e) = (nrpt.remove)(&state.dns_servers) {
             warn!("failed to remove NRPT catch-all rule: {e:#}");
@@ -1006,9 +1006,9 @@ fn luid_value(luid: NET_LUID_LH) -> u64 {
     unsafe { luid.Value }
 }
 
-/// Flat u64 LUID of an interface index, exposed for the WFP DNS block
-/// (wfp.rs), which installs BEFORE route setup but must permit DNS on the
-/// tunnel adapter by LUID.
+/// Flat u64 LUID of an interface index, exposed for the TunnelPermit pipe
+/// verb, whose LUID-scoped permits install BEFORE route setup and must
+/// cover the tunnel adapter by LUID.
 pub fn adapter_luid_value(if_index: u32) -> Result<u64> {
     Ok(luid_value(interface_luid(if_index)?))
 }

@@ -4,7 +4,7 @@
 //! resolution to the tunnel DNS servers, closing the leak route policy
 //! cannot fix: smart multi-homed resolution queries the physical adapter's
 //! DNS servers on the physical interface regardless of routes. The rule is
-//! the resolver-level steering; the WFP DNS block in `wfp.rs` is the
+//! the resolver-level steering; the service-owned WFP DNS block is the
 //! enforcement underneath it (apps that query DNS servers directly,
 //! bypassing the system resolver).
 //!

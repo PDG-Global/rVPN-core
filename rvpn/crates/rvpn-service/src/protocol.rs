@@ -24,11 +24,20 @@ pub enum Request {
     Status,
     /// Install the session leak-protection blocks for a tunnel to
     /// `server_ip`:`server_port`, swapping out any previous session's
-    /// filters without an unprotected window (see wfp.rs).
-    Connect { server_ip: Ipv4Addr, server_port: u16 },
+    /// filters without an unprotected window (see wfp.rs). `adapter_name`
+    /// is the friendly name of the wintun adapter the client created for
+    /// this session: TunnelPermit then accepts only a LUID whose adapter
+    /// carries exactly this name (and a Wintun description), so permits
+    /// can never be scoped to an adapter the session did not create.
+    Connect {
+        server_ip: Ipv4Addr,
+        server_port: u16,
+        adapter_name: String,
+    },
     /// Install the per-attempt permits scoped to the tunnel adapter whose
     /// NET_LUID value is `tunnel_luid`, replacing the previous attempt's
-    /// permits. Requires a Connect first (fail closed otherwise).
+    /// permits. Requires a Connect first (fail closed otherwise), and the
+    /// LUID's adapter must match the session's Connect adapter name.
     TunnelPermit { tunnel_luid: u64 },
     /// Tear the session down: delete every rVPN WFP filter (permits and
     /// blocks), reopening the network.
@@ -47,8 +56,17 @@ pub enum Reply {
         /// switch is up but no tunnel is.
         tun_active: bool,
     },
-    /// A verb (Connect / TunnelPermit) completed.
+    /// A verb (TunnelPermit) completed.
     Ok,
+    /// Connect completed. `stale` counts the previous session's filters
+    /// the install's sweep could NOT delete (0 = clean sweep): those
+    /// filters — e.g. the old server's permit — stay installed until the
+    /// next Connect, a Disconnect, or `--reset-filters`. The count is
+    /// surfaced so the client can warn instead of the failure living only
+    /// in the service log.
+    Connected {
+        stale: usize,
+    },
     /// Disconnect completed; `deleted` is the number of rVPN filters the
     /// provider-enumeration wipe removed. The count is reported because a
     /// service restart within the same boot leaves filters installed while
@@ -82,9 +100,10 @@ mod tests {
             serde_json::to_string(&Request::Connect {
                 server_ip: Ipv4Addr::new(203, 0, 113, 7),
                 server_port: 443,
+                adapter_name: "rvpn-test0".to_string(),
             })
             .unwrap(),
-            "{\"Connect\":{\"server_ip\":\"203.0.113.7\",\"server_port\":443}}"
+            "{\"Connect\":{\"server_ip\":\"203.0.113.7\",\"server_port\":443,\"adapter_name\":\"rvpn-test0\"}}"
         );
         assert_eq!(
             serde_json::to_string(&Request::TunnelPermit { tunnel_luid: 42 }).unwrap(),
@@ -94,6 +113,10 @@ mod tests {
             serde_json::from_str::<Reply>("\"Ok\"").unwrap(),
             Reply::Ok
         ));
+        match serde_json::from_str::<Reply>("{\"Connected\":{\"stale\":3}}").unwrap() {
+            Reply::Connected { stale } => assert_eq!(stale, 3),
+            other => panic!("Connected reply expected, got {other:?}"),
+        }
         match serde_json::from_str::<Reply>("{\"Disconnected\":{\"deleted\":7}}").unwrap() {
             Reply::Disconnected { deleted } => assert_eq!(deleted, 7),
             other => panic!("Disconnected reply expected, got {other:?}"),

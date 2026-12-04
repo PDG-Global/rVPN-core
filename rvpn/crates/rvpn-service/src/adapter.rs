@@ -1,13 +1,13 @@
 //! Tunnel-adapter LUID validation for the TunnelPermit verb.
 //!
 //! The service must not install permit filters scoped to an arbitrary LUID
-//! a pipe client hands it, so TunnelPermit first proves the LUID belongs
-//! to a live Wintun adapter: an adapter with that LUID must exist, and it
-//! must be a Wintun adapter (its description is the Wintun driver's).
-//! "Our" adapter cannot be pinned by NAME — the client auto-assigns
-//! adapter names by default (its `config.tun.interface_name` is None
-//! unless configured), so the service has no expected name to check
-//! against; the driver-description check is the workable substitute.
+//! a pipe client hands it, so TunnelPermit proves the LUID belongs to the
+//! adapter THIS session created: an adapter with that LUID must exist, it
+//! must be a Wintun adapter (its description is the Wintun driver's), and
+//! its friendly name must equal the adapter name the client sent in its
+//! Connect verb. The name binding is what ties permits to the session's
+//! own adapter — without it any client that can reach the pipe could get
+//! permits scoped to a Wintun adapter a different session owns.
 
 use anyhow::{Result, bail};
 use tracing::info;
@@ -26,20 +26,27 @@ pub struct AdapterInfo {
     /// Adapter description (the driver name; a Wintun adapter's is
     /// "Wintun Userspace Tunnel").
     pub description: String,
+    /// Adapter friendly name (the client-visible name, e.g. "rvpn0").
+    pub friendly_name: String,
 }
 
 /// Validate the LUID a TunnelPermit request carries: an adapter with that
-/// LUID must exist and be a Wintun tunnel adapter. Production entry point
+/// LUID must exist, be a Wintun tunnel adapter, and carry exactly the
+/// friendly name this session's Connect declared. Production entry point
 /// behind the verbs seam.
-pub fn validate_tunnel_luid(tunnel_luid: u64) -> Result<()> {
+pub fn validate_tunnel_luid(tunnel_luid: u64, expected_name: &str) -> Result<()> {
     let adapters = enumerate_adapters()?;
-    validate_tunnel_luid_in(tunnel_luid, &adapters)?;
-    info!("tunnel LUID {tunnel_luid:#x} validated as a Wintun adapter");
+    validate_tunnel_luid_in(tunnel_luid, expected_name, &adapters)?;
+    info!("tunnel LUID {tunnel_luid:#x} validated as this session's Wintun adapter");
     Ok(())
 }
 
 /// The pure check, separated from the Win32 enumeration for tests.
-fn validate_tunnel_luid_in(tunnel_luid: u64, adapters: &[AdapterInfo]) -> Result<()> {
+fn validate_tunnel_luid_in(
+    tunnel_luid: u64,
+    expected_name: &str,
+    adapters: &[AdapterInfo],
+) -> Result<()> {
     let Some(adapter) = adapters.iter().find(|a| a.luid == tunnel_luid) else {
         bail!("no network adapter has LUID {tunnel_luid:#x}");
     };
@@ -49,10 +56,17 @@ fn validate_tunnel_luid_in(tunnel_luid: u64, adapters: &[AdapterInfo]) -> Result
             adapter.description
         );
     }
+    if adapter.friendly_name != expected_name {
+        bail!(
+            "adapter with LUID {tunnel_luid:#x} is named '{}', not this session's Connect adapter '{}'",
+            adapter.friendly_name,
+            expected_name
+        );
+    }
     Ok(())
 }
 
-/// Every adapter on the machine as (LUID, description) pairs.
+/// Every adapter on the machine as (LUID, description, friendly name).
 fn enumerate_adapters() -> Result<Vec<AdapterInfo>> {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     // Two-call sizing: a null buffer reports the needed size as
@@ -84,6 +98,7 @@ fn enumerate_adapters() -> Result<Vec<AdapterInfo>> {
         adapters.push(AdapterInfo {
             luid,
             description: wide_string(adapter.Description.0),
+            friendly_name: wide_string(adapter.FriendlyName.0),
         });
         current = adapter.Next;
     }
@@ -111,30 +126,34 @@ mod tests {
 
     const WINTUN_LUID: u64 = 0x5eed_0001;
     const PHYSICAL_LUID: u64 = 0x5eed_0002;
+    const SESSION_NAME: &str = "rvpn-test0";
 
     fn adapters() -> Vec<AdapterInfo> {
         vec![
             AdapterInfo {
                 luid: PHYSICAL_LUID,
                 description: "Intel(R) Ethernet Controller".to_string(),
+                friendly_name: "Ethernet".to_string(),
             },
             AdapterInfo {
                 luid: WINTUN_LUID,
                 description: "Wintun Userspace Tunnel".to_string(),
+                friendly_name: SESSION_NAME.to_string(),
             },
         ]
     }
 
-    /// A LUID that belongs to a Wintun adapter validates.
+    /// A LUID that belongs to this session's Wintun adapter validates.
     #[test]
     fn wintun_luid_validates() {
-        validate_tunnel_luid_in(WINTUN_LUID, &adapters()).expect("wintun adapter validates");
+        validate_tunnel_luid_in(WINTUN_LUID, SESSION_NAME, &adapters())
+            .expect("the session's wintun adapter validates");
     }
 
     /// A LUID no adapter has is rejected.
     #[test]
     fn unknown_luid_is_rejected() {
-        let err = validate_tunnel_luid_in(0xdead_beef, &adapters()).unwrap_err();
+        let err = validate_tunnel_luid_in(0xdead_beef, SESSION_NAME, &adapters()).unwrap_err();
         assert!(
             err.to_string().contains("no network adapter"),
             "the error says the LUID does not exist: {err}"
@@ -146,10 +165,22 @@ mod tests {
     /// kill switch.
     #[test]
     fn non_wintun_luid_is_rejected() {
-        let err = validate_tunnel_luid_in(PHYSICAL_LUID, &adapters()).unwrap_err();
+        let err = validate_tunnel_luid_in(PHYSICAL_LUID, SESSION_NAME, &adapters()).unwrap_err();
         assert!(
             err.to_string().contains("not a Wintun"),
             "the error says the adapter is not Wintun: {err}"
+        );
+    }
+
+    /// A Wintun adapter whose friendly name is NOT the session's Connect
+    /// name is rejected: permits must bind to the adapter this session
+    /// created, never to another session's tunnel.
+    #[test]
+    fn wintun_luid_with_a_different_name_is_rejected() {
+        let err = validate_tunnel_luid_in(WINTUN_LUID, "someone-elses0", &adapters()).unwrap_err();
+        assert!(
+            err.to_string().contains("not this session's Connect adapter"),
+            "the error names the binding mismatch: {err}"
         );
     }
 }

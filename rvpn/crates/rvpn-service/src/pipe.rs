@@ -4,13 +4,21 @@
 //! security descriptor is the access-control boundary of the whole
 //! privileged surface:
 //!
-//!   D:(A;;GA;;;SY)(A;;GA;;;BA)
+//!   O:SYD:(A;;GA;;;SY)(A;;GA;;;BA)
 //!
+//!   - `O:SY` (owner = LocalSystem): without an owner clause the pipe
+//!     would inherit the creating token's default owner — BUILTIN\
+//!     Administrators for a LocalSystem service — and the client's
+//!     pipe-owner check (it requires the owner to be LocalSystem) would
+//!     reject the real service. SYSTEM may set itself as owner, no
+//!     privilege needed.
 //!   - `SY` (LocalSystem): the service itself, so it can always reach its
 //!     own pipe even if other ACEs change later.
 //!   - `BA` (built-in Administrators): the client itself still runs
 //!     elevated today (the service split is not complete), and admin
-//!     troubleshooting / management.
+//!     troubleshooting / management. Note BA is only in the DACL — the
+//!     OWNER stays SYSTEM, so an admin-created squatting pipe still fails
+//!     the client's owner check unless the service created it.
 //!
 //! There is deliberately no INTERACTIVE (IU) ACE: an earlier skeleton
 //! granted the signed-in user access (mask 0x0012019b), but with the
@@ -67,8 +75,11 @@ use crate::protocol::{MAX_FRAME_LEN, Reply, Request};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\rvpn-service";
 
-/// See the module docs for the access-control rationale.
-const SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)";
+/// See the module docs for the access-control rationale. The O:SY owner
+/// clause is load-bearing: the client rejects any pipe not owned by
+/// LocalSystem (PID-reuse race), and without it the owner would default
+/// to BUILTIN\Administrators.
+const SDDL: &str = "O:SYD:(A;;GA;;;SY)(A;;GA;;;BA)";
 
 const BUFFER_SIZE: u32 = 4096;
 
@@ -247,13 +258,14 @@ fn serve_client(
 }
 
 /// Framing note (message mode): the pipe is PIPE_TYPE_MESSAGE on both
-/// ends, so each client WriteFile is exactly one message and reads
-/// truncate at the buffer size — the 4-byte header read below consumes
-/// the header message only, and the payload must arrive as its own
-/// message. A client writing one combined header+payload message would
-/// silently lose the payload bytes past the 4-byte buffer. Byte mode
-/// would make reads a plain stream instead; the two-message layout is
-/// kept deliberately because it pins frame boundaries in the protocol.
+/// ends, so each client WriteFile is exactly one message — the 4-byte
+/// header read below consumes the header message only, and the payload
+/// must arrive as its own message. A client writing one combined
+/// header+payload message makes the 4-byte read FAIL with
+/// ERROR_MORE_DATA (the remainder of the message is discarded), so the
+/// mismatch surfaces loudly instead of parsing garbage. Byte mode would
+/// make reads a plain stream instead; the two-message layout is kept
+/// deliberately because it pins frame boundaries in the protocol.
 fn serve_client_io(
     file: &mut File,
     service_state: &str,

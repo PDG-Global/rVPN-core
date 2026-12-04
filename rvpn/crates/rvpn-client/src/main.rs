@@ -565,19 +565,19 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     let mut reconnect_attempts: u32 = 0;
     let tun_config = config.tun.clone();
 
-    // Windows: session-lifetime leak-protection blocks (IPv6 fail-fast,
-    // off-tunnel DNS, LAN name resolution, IPv4 kill switch). Installed
-    // once — on the first attempt that reaches network setup — and held
-    // across every reconnect attempt of this session: dropping the blocks
-    // between attempts would open a leak window where traffic escapes over
-    // the physical adapter unprotected. They are removed only when the
-    // session is torn down (explicit Disconnect / clean exit); on give-up
-    // they stay up (fail closed) until the user presses Disconnect. The
-    // per-adapter DNS and IPv4 permits are separate and installed per
-    // attempt (each retry creates a fresh adapter with a new LUID); see
-    // windows/wfp.rs.
+    // Windows: the session-lifetime leak-protection blocks (IPv6 fail-fast,
+    // off-tunnel DNS, LAN name resolution, IPv4 kill switch) are owned by
+    // rvpn-service and installed through the pipe Connect verb; this flag
+    // only records that the service holds them for us. They are held
+    // across every reconnect attempt of this session (fail closed: no
+    // unprotected window between attempts) and removed only when the
+    // session is torn down — the client asks the service to Disconnect on
+    // a clean exit; on give-up they stay up until the user presses
+    // Disconnect; on a crash they outlive the process by design. The
+    // per-attempt tunnel permits are separate and sent per attempt (each
+    // retry creates a fresh adapter with a new LUID).
     #[cfg(windows)]
-    let mut leak_blocks: Option<crate::windows::wfp::LeakBlocks> = None;
+    let mut service_blocks_held = false;
 
     // TLS session resumption store for the single TUN-mode server. Held here
     // (outside the reconnect loop) so every reconnect offers the cached TLS
@@ -612,7 +612,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             // Fail closed: the leak-protection blocks stay up; park until
             // Disconnect instead of silently reopening networking.
             #[cfg(windows)]
-            park_for_disconnect_if_blocked(leak_blocks.is_some(), &shutdown_rx).await;
+            park_for_disconnect_if_blocked(service_blocks_held, &shutdown_rx).await;
             return Err(anyhow::anyhow!("Failed to connect after {} attempts", MAX_RECONNECT_ATTEMPTS));
         }
 
@@ -651,7 +651,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     // until Disconnect instead of silently reopening
                     // networking.
                     #[cfg(windows)]
-                    park_for_disconnect_if_blocked(leak_blocks.is_some(), &shutdown_rx).await;
+                    park_for_disconnect_if_blocked(service_blocks_held, &shutdown_rx).await;
                     return Err(anyhow::anyhow!("Failed to connect after {} attempts: {:#}", MAX_RECONNECT_ATTEMPTS, e));
                 }
                 let delay = retry_delay(reconnect_attempts);
@@ -758,48 +758,76 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             }
         }
 
-        // Session-lifetime leak protection, installed once (first attempt
-        // that reaches network setup): the IPv6 fail-fast block, the
-        // off-tunnel DNS blocks (UDP/TCP 53, TCP 853 — the resolver's smart
-        // multi-homed path bypasses route policy, so routes cannot contain
-        // DNS), the per-packet transport-layer DNS block (UDP/TCP 53 — ALE
-        // authorizes flows, not packets, so an established resolver flow
-        // would otherwise keep sending out the physical adapter for its
-        // whole lifetime after the tunnel adapter vanishes), the LAN
-        // name-resolution blocks (LLMNR UDP 5355, mDNS
-        // UDP 5353, NetBIOS UDP 137 — no on-tunnel resolver, so no tunnel
-        // permit; loopback is permitted) and the IPv4 kill switch (all
-        // outbound IPv4 blocked except loopback, DHCP UDP 67/68 and exactly
-        // the server's IP+port — the routes are rolled back between
-        // attempts, so without it ordinary IPv4 traffic would escape over
-        // Wi-Fi in the reconnect window; LAN is blocked by default, "allow
-        // local network" is a later explicit setting). Held across every
-        // reconnect attempt of this session: the blocks never drop between
-        // attempts, closing the reconnect leak window where traffic would
-        // escape over Wi-Fi unprotected. Installed BEFORE route setup so
-        // the whole setup window (including the up-to-10s route-verify
-        // wait) is covered. Fail closed: with the blocks missing, dual-
-        // stack apps would wait out v6 timeouts for the whole session and
-        // DNS + IPv4 would leak via the physical adapter, so a failed
-        // install tears down and retries instead of reporting connected.
-        // Filters are dynamic: they vanish when this process exits or
-        // crashes.
+        // Session-lifetime leak protection, installed through rvpn-service's
+        // Connect verb: the IPv6 fail-fast block, the off-tunnel DNS blocks
+        // (UDP/TCP 53, TCP 853 — the resolver's smart multi-homed path
+        // bypasses route policy, so routes cannot contain DNS), the
+        // per-packet transport-layer DNS block (UDP/TCP 53 — ALE authorizes
+        // flows, not packets, so an established resolver flow would
+        // otherwise keep sending out the physical adapter for its whole
+        // lifetime after the tunnel adapter vanishes), the LAN
+        // name-resolution blocks (LLMNR UDP 5355, mDNS UDP 5353, NetBIOS
+        // UDP 137 — no on-tunnel resolver, so no tunnel permit; loopback is
+        // permitted) and the IPv4 kill switch (all outbound IPv4 blocked
+        // except loopback, DHCP UDP 67/68 and exactly the server's IP+port —
+        // the routes are rolled back between attempts, so without it
+        // ordinary IPv4 traffic would escape over Wi-Fi in the reconnect
+        // window; LAN is blocked by default, "allow local network" is a
+        // later explicit setting). Sent per attempt: each retry creates a
+        // fresh adapter whose name binds the later TunnelPermit, and the
+        // service's snapshot-install-sweep swap means re-sending never
+        // opens an unprotected window (identical leftovers are adopted,
+        // stale filters deleted only after their replacements are in).
+        // Installed BEFORE route setup so the whole setup window (including
+        // the up-to-10s route-verify wait) is covered. Fail closed: the
+        // client has NO local WFP fallback — a failed verb tears down and
+        // retries instead of reporting connected with a live leak. The
+        // service's filters are non-dynamic: they survive this process, so
+        // a crash leaves the machine offline until a reconnect,
+        // `rvpn --disconnect`, or `rvpn-service --reset-filters`.
         #[cfg(windows)]
-        if leak_blocks.is_none() {
-            match crate::windows::wfp::install_leak_blocks(server_ip, port) {
-                Ok(blocks) => {
+        {
+            let adapter_name = match tun_device.adapter_name() {
+                Ok(n) => n,
+                Err(e) => {
+                    error!("Failed to query the tunnel adapter name for the service Connect: {:#}", e);
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
+            let outcome = crate::windows::service_pipe::connect(server_ip, port, &adapter_name);
+            // Once the Connect request is on the wire the service MAY have
+            // armed the kill switch — even when the reply is lost and the
+            // outcome is an error, the client cannot tell. Track the
+            // blocks as held from that point, or a give-up would exit
+            // without the park/BLOCKED message/Disconnect and leave the
+            // machine offline.
+            if outcome.sent {
+                service_blocks_held = true;
+            }
+            match outcome.result {
+                Ok(stale) => {
                     info!(
                         "Leak-protection blocks active for the session \
-                         (IPv6 fail-fast; off-tunnel DNS UDP/TCP 53, TCP 853; \
+                         (service-owned: IPv6 fail-fast; off-tunnel DNS UDP/TCP 53, TCP 853; \
                          per-packet transport block for DNS UDP/TCP 53; \
                          LAN name resolution UDP 5355/5353/137 except loopback; \
                          IPv4 kill switch: only server, loopback and DHCP allowed, \
                          LAN blocked); held across reconnects, removed on Disconnect"
                     );
-                    leak_blocks = Some(blocks);
+                    if stale > 0 {
+                        warn!(
+                            "rvpn-service could not sweep {stale} stale filter(s); the previous \
+                             session's leftovers (e.g. the old server's permit) stay installed \
+                             until the next Connect, a Disconnect, or `rvpn-service --reset-filters`"
+                        );
+                    }
                 }
                 Err(e) => {
-                    error!("WFP leak-protection install failed: {e:#}");
+                    error!("rvpn-service leak-protection install failed: {e:#}");
                     reconnect_attempts += 1;
                     let delay = retry_delay(reconnect_attempts);
                     warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
@@ -811,28 +839,27 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
 
         // Windows: per-attempt tunnel permits (DNS at the ALE layer, DNS at
         // the transport layer, and IPv4) and the inbound tunnel-interface
-        // block. All four are scoped to THIS adapter's LUID, and each retry
-        // creates a fresh adapter with a new LUID, so they must be
-        // reinstalled per attempt; the inbound block closes the tunnel
-        // interface itself to inbound accepts, because the tunnel address
-        // sits inside RFC1918 10/8 and the session inbound LAN permits are
-        // not adapter-scoped — without it the server or any VPN peer (even
-        // forwarded from a pool wider than the client's own prefix) could
-        // open inbound connections to the client. The transport DNS permit
-        // is what keeps the tunnel's own DNS packets flowing under the
-        // per-packet transport block (the ALE permit alone does not cover
-        // that layer). All four are declared inside the attempt (before
-        // _route_guard, so reverse drop order rolls the routes back first)
-        // and are dropped with the attempt — while no permit exists the
-        // session blocks above keep DNS and IPv4 off every interface (fail
-        // closed), and between attempts no tunnel adapter exists so the
-        // inbound tunnel block has nothing to cover. Fail closed on install
-        // failure like every other setup step: retry instead of reporting
-        // connected with a live leak.
+        // block, installed through rvpn-service's TunnelPermit verb. All
+        // four are scoped to THIS adapter's LUID, and each retry creates a
+        // fresh adapter with a new LUID, so the verb is sent per attempt;
+        // the service validates the LUID (exists, Wintun, this session's
+        // Connect adapter name) and deletes the previous attempt's permits
+        // BEFORE installing these, so the swap is fail closed. The inbound
+        // block closes the tunnel interface itself to inbound accepts,
+        // because the tunnel address sits inside RFC1918 10/8 and the
+        // session inbound LAN permits are not adapter-scoped — without it
+        // the server or any VPN peer (even forwarded from a pool wider than
+        // the client's own prefix) could open inbound connections to the
+        // client. The transport DNS permit keeps the tunnel's own DNS
+        // packets flowing under the per-packet transport block (the ALE
+        // permit alone does not cover that layer). While no permit exists
+        // the session blocks keep DNS and IPv4 off every interface (fail
+        // closed). Fail closed on verb failure like every other setup
+        // step: retry instead of reporting connected with a live leak.
         #[cfg(windows)]
-        let (_dns_permit_guard, _dns_transport_permit_guard, _ipv4_permit_guard, _inbound_tunnel_guard) = {
+        {
             // Same retry path as every other setup step: a `?` here would
-            // return out of run_tun and drop the leak blocks.
+            // return out of run_tun and skip the reconnect.
             let adapter_index = match tun_device.adapter_index() {
                 Ok(i) => i,
                 Err(e) => {
@@ -855,64 +882,20 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     continue;
                 }
             };
-            let dns_permit = match crate::windows::wfp::permit_tunnel_dns(tunnel_luid) {
-                Ok(g) => {
-                    info!("DNS permitted through the tunnel adapter (UDP/TCP 53, TCP 853)");
-                    g
+            match crate::windows::service_pipe::tunnel_permit(tunnel_luid) {
+                Ok(()) => {
+                    info!("Tunnel permits active for this attempt's adapter (DNS ALE + transport UDP/TCP 53, IPv4 kill-switch lift, inbound tunnel block; LUID {tunnel_luid:#x})");
                 }
                 Err(e) => {
-                    error!("WFP DNS tunnel permit failed ({:#}); DNS would leak via the physical adapter", e);
+                    error!("rvpn-service tunnel permit failed ({e:#}); the kill switch would block the tunnel too");
                     reconnect_attempts += 1;
                     let delay = retry_delay(reconnect_attempts);
                     warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
                     tokio::time::sleep(delay).await;
                     continue;
                 }
-            };
-            let dns_transport_permit = match crate::windows::wfp::permit_tunnel_dns_transport(tunnel_luid) {
-                Ok(g) => {
-                    info!("DNS packets permitted through the tunnel adapter per packet (transport layer, UDP/TCP 53)");
-                    g
-                }
-                Err(e) => {
-                    error!("WFP DNS transport tunnel permit failed ({:#}); the per-packet block would cut the tunnel's own DNS", e);
-                    reconnect_attempts += 1;
-                    let delay = retry_delay(reconnect_attempts);
-                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-            };
-            let ipv4_permit = match crate::windows::wfp::permit_tunnel_ipv4(tunnel_luid) {
-                Ok(g) => {
-                    info!("IPv4 permitted through the tunnel adapter (kill switch lifted for this LUID)");
-                    g
-                }
-                Err(e) => {
-                    error!("WFP IPv4 tunnel permit failed ({:#}); the kill switch would block the tunnel too", e);
-                    reconnect_attempts += 1;
-                    let delay = retry_delay(reconnect_attempts);
-                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-            };
-            let inbound_tunnel = match crate::windows::wfp::block_tunnel_inbound(tunnel_luid) {
-                Ok(g) => {
-                    info!("Inbound accepts over the tunnel interface blocked (LAN permits do not cover VPN peers)");
-                    g
-                }
-                Err(e) => {
-                    error!("WFP inbound tunnel block failed ({:#}); VPN peers could open inbound connections via the LAN permit", e);
-                    reconnect_attempts += 1;
-                    let delay = retry_delay(reconnect_attempts);
-                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-            };
-            (dns_permit, dns_transport_permit, ipv4_permit, inbound_tunnel)
-        };
+            }
+        }
 
         // Windows: pin the server host route, cover IPv4 (two /1s) and IPv6
         // (::/1 + 8000::/1) via the adapter, and set adapter DNS with a
@@ -1033,7 +1016,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     // until Disconnect instead of silently reopening
                     // networking.
                     #[cfg(windows)]
-                    park_for_disconnect_if_blocked(leak_blocks.is_some(), &shutdown_rx).await;
+                    park_for_disconnect_if_blocked(service_blocks_held, &shutdown_rx).await;
                     return Err(anyhow::anyhow!("Tunnel disconnected after {} reconnection attempts: {:#}", MAX_RECONNECT_ATTEMPTS, e));
                 }
 
@@ -1050,8 +1033,34 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         }
     }
 
+    // Windows: the session's WFP filters are service-owned and non-dynamic
+    // — they survive this process — so a clean exit must ask the service
+    // to remove them. A failure leaves the machine fail closed (offline)
+    // and names the recovery path.
+    #[cfg(windows)]
+    service_disconnect_if_held(service_blocks_held);
     info!("TUN mode shutdown complete");
     Ok(())
+}
+
+/// Windows: ask rvpn-service to delete this session's WFP filters (the
+/// client owns no WFP state of its own). A failure is fail closed — the
+/// filters stay up and the machine stays offline — and is reported with
+/// the recovery hatches instead of being hidden.
+#[cfg(windows)]
+fn service_disconnect_if_held(blocks_held: bool) {
+    if !blocks_held {
+        return;
+    }
+    match crate::windows::service_pipe::disconnect() {
+        Ok(deleted) => info!(
+            "rvpn-service removed the session's WFP filters ({deleted} filter(s)); networking is open"
+        ),
+        Err(e) => error!(
+            "rvpn-service could not remove the WFP filters: {e:#}; the machine stays offline \
+             (fail closed) — recover with `rvpn --disconnect` or `rvpn-service --reset-filters`"
+        ),
+    }
 }
 
 /// Handle shutdown signals (SIGINT, SIGTERM on Unix; Ctrl+C on Windows)
@@ -1098,30 +1107,30 @@ async fn shutdown_rx_changed(shutdown_rx: &tokio::sync::watch::Receiver<bool>) {
 }
 
 /// The blocked-state report shown when giving up with the leak-protection
-/// blocks still active (Windows): exiting would close the WFP session and
-/// silently reopen networking unprotected, so the blocks stay up (fail
-/// closed) until the user presses Disconnect. It also names the failover
-/// edge: reconnects dial the server IP resolved once at the first connect
-/// (resolve-once — DNS is blocked off-tunnel between attempts), so if the
-/// server genuinely moved to a new address (failover or a DNS move) the
-/// attempts keep hitting the old one and park here; a manual Disconnect
-/// then Connect re-resolves and recovers.
+/// blocks still active (Windows): the rvpn-service owns those filters as
+/// non-dynamic state, so they outlive this process and the machine stays
+/// offline (fail closed) until someone removes them — park here until the
+/// user presses Disconnect, which asks the service to do it. The message
+/// also names the failover edge: reconnects dial the server IP resolved
+/// once at the first connect (resolve-once — DNS is blocked off-tunnel
+/// between attempts), so if the server genuinely moved to a new address
+/// (failover or a DNS move) the attempts keep hitting the old one and
+/// park here; a manual Disconnect then Connect re-resolves and recovers.
 #[cfg(windows)]
 const BLOCKED_GIVE_UP_MESSAGE: &str =
     "NETWORKING BLOCKED (fail closed): leak-protection blocks (IPv6, off-tunnel DNS, \
      LAN name resolution, IPv4 kill switch) are still active. Press Disconnect (Ctrl+C) to \
-     restore networking. Where the rvpn-service owns the kill switch, a client crash leaves \
+     restore networking. The rvpn-service owns the kill switch, so a client crash leaves \
      the machine offline: recover with `rvpn --disconnect` or by reconnecting. If the server \
      moved to a new address (failover or DNS change), press Disconnect and then Connect \
      again — Connect re-resolves the server address.";
 
-/// Give-up handling for the reconnect loop (Windows). With leak-protection
-/// blocks installed, exiting would close the WFP dynamic session and
-/// silently reopen networking with no protection — instead report the
-/// blocked state and park until the user presses Disconnect; the block
-/// guards drop when this returns, restoring networking. Returns true when
-/// it parked. Without blocks there is nothing to keep up: return right
-/// away.
+/// Give-up handling for the reconnect loop (Windows). While the service
+/// holds this session's leak-protection blocks the machine is offline by
+/// design (fail closed); report the blocked state and park until the user
+/// presses Disconnect, then ask the service to remove the filters.
+/// Returns true when it parked. Without blocks there is nothing to keep
+/// up: return right away.
 #[cfg(windows)]
 async fn park_for_disconnect_if_blocked(
     blocks_held: bool,
@@ -1132,7 +1141,8 @@ async fn park_for_disconnect_if_blocked(
     }
     error!("{BLOCKED_GIVE_UP_MESSAGE}");
     shutdown_rx_changed(shutdown_rx).await;
-    info!("Disconnect received; removing leak-protection blocks and exiting");
+    info!("Disconnect received; asking rvpn-service to remove the leak-protection blocks");
+    service_disconnect_if_held(blocks_held);
     true
 }
 
@@ -1146,7 +1156,8 @@ fn resolve_server_ipv4(host: &str, port: u16) -> Result<std::net::Ipv4Addr> {
     resolve_server_ipv4_with_ops(host, port, WIN32_RESOLVE_OPS)
 }
 
-/// Injectable resolver seam for tests (same style as the WFP ops).
+/// Injectable resolver seam for tests (the ops-seam style used across the
+/// Windows helpers).
 #[cfg(windows)]
 struct ServerResolveOps {
     resolve: fn(&str, u16) -> Result<Vec<std::net::SocketAddr>>,
