@@ -1098,19 +1098,20 @@ async fn shutdown_rx_changed(shutdown_rx: &tokio::sync::watch::Receiver<bool>) {
 }
 
 /// The blocked-state report shown when giving up with the leak-protection
-/// blocks still active (Windows): exiting would close the WFP session and
-/// silently reopen networking unprotected, so the blocks stay up (fail
-/// closed) until the user presses Disconnect. It also names the failover
-/// edge: reconnects dial the server IP resolved once at the first connect
-/// (resolve-once — DNS is blocked off-tunnel between attempts), so if the
-/// server genuinely moved to a new address (failover or a DNS move) the
-/// attempts keep hitting the old one and park here; a manual Disconnect
-/// then Connect re-resolves and recovers.
+/// blocks still active (Windows): the rvpn-service owns those filters as
+/// non-dynamic state, so they outlive this process and the machine stays
+/// offline (fail closed) until someone removes them — park here until the
+/// user presses Disconnect, which asks the service to do it. The message
+/// also names the failover edge: reconnects dial the server IP resolved
+/// once at the first connect (resolve-once — DNS is blocked off-tunnel
+/// between attempts), so if the server genuinely moved to a new address
+/// (failover or a DNS move) the attempts keep hitting the old one and
+/// park here; a manual Disconnect then Connect re-resolves and recovers.
 #[cfg(windows)]
 const BLOCKED_GIVE_UP_MESSAGE: &str =
     "NETWORKING BLOCKED (fail closed): leak-protection blocks (IPv6, off-tunnel DNS, \
      LAN name resolution, IPv4 kill switch) are still active. Press Disconnect (Ctrl+C) to \
-     restore networking. Where the rvpn-service owns the kill switch, a client crash leaves \
+     restore networking. The rvpn-service owns the kill switch, so a client crash leaves \
      the machine offline: recover with `rvpn --disconnect` or by reconnecting. If the server \
      moved to a new address (failover or DNS change), press Disconnect and then Connect \
      again — Connect re-resolves the server address.";
