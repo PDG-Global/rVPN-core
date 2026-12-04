@@ -138,6 +138,12 @@ impl ServiceFilters {
                     blocks.filter_count()
                 );
                 self.blocks = Some(blocks);
+                // The install's sweep deleted the previous attempt's
+                // permit filters (old − new), so the in-memory permit
+                // guards are now stale; dropping them closes only engine
+                // handles. Leaving Some would let Status report a tunnel
+                // that no longer has permits.
+                self.permits = None;
                 Reply::Ok
             }
             Err(e) => Reply::Error {
@@ -592,6 +598,35 @@ mod tests {
             5,
             "the old session's five block plans were deleted"
         );
+    }
+
+    /// A Connect while a tunnel is up sweeps the previous attempt's permit
+    /// filters (fail closed); the in-memory permits must be cleared with
+    /// them, or Status would report tun_active with none installed.
+    #[test]
+    fn connect_while_up_clears_the_permits() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        EVENTS.lock().unwrap().clear();
+        let ops = test_ops(stub_connect_ok, stub_validate_ok);
+        let mut filters = ServiceFilters::new();
+        filters.handle_with_ops(&connect_req(), "test", ops);
+        filters.handle_with_ops(&permit_req(LUID_1), "test", ops);
+        match filters.handle_with_ops(&Request::Status, "test", ops) {
+            Reply::Status { tun_active, .. } => assert!(tun_active, "permits installed"),
+            other => panic!("Status reply expected, got {other:?}"),
+        }
+
+        assert!(matches!(
+            filters.handle_with_ops(&connect_req(), "test", ops),
+            Reply::Ok
+        ));
+        match filters.handle_with_ops(&Request::Status, "test", ops) {
+            Reply::Status { tun_active, .. } => assert!(
+                !tun_active,
+                "the sweep removed the permits; Status must not report a tunnel"
+            ),
+            other => panic!("Status reply expected, got {other:?}"),
+        }
     }
 
     /// Disconnect wipes by provider enumeration FIRST (covering orphaned
