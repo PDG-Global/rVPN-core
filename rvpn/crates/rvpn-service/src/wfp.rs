@@ -1060,14 +1060,24 @@ fn install_leak_blocks_with_ops(
     // re-adopt is stale — the old server's permit, a dead attempt's LUID
     // permits. Deleting them now (after the replacements are in place)
     // keeps the machine protected throughout. Best effort per key, like
-    // every delete path.
+    // every delete path. A sweep FAILURE is warn-and-succeed, never
+    // rollback: the new set is fully installed, so the session is
+    // protected; rolling back new−old would tear down the fresh blocks
+    // (fail open, the worse failure). The stale keys that could not be
+    // deleted — the old server's permit stays permitted off-tunnel — are
+    // cleared by the next Connect, a Disconnect, or --reset-filters.
     let new_set = blocks.filter_keys();
     let stale: Vec<GUID> = old_keys
         .iter()
         .filter(|key| !new_set.contains(*key))
         .copied()
         .collect();
-    sweep_keys(ops.sweep, &stale)?;
+    if let Err(e) = sweep_keys(ops.sweep, &stale) {
+        tracing::warn!(
+            "Connect sweep failed; {} stale rVPN filter(s) remain installed (the old server's permit stays allowed off-tunnel until the next Connect/Disconnect/--reset-filters): {e:#}",
+            stale.len()
+        );
+    }
     Ok(blocks)
 }
 
@@ -3694,6 +3704,59 @@ mod tests {
             "exactly B's freshly added server permit is rolled back; nothing adopted is deleted"
         );
         drop(events);
+    }
+
+    /// The sweep's delete failing must not fail the Connect (N3:
+    /// warn-and-succeed): the new session's set is fully installed, and
+    /// the stale keys it could not delete remain — the old server's
+    /// permit stays permitted until a later cleanup, but the kill switch
+    /// is never torn down.
+    #[test]
+    fn sweep_failure_is_warn_and_succeed() {
+        const SERVER_B: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset_fake_engine();
+
+        let session_a =
+            install_leak_blocks_with_ops(TEST_SERVER_IP, TEST_SERVER_PORT, installed_leak_ops())
+                .expect("session A installs");
+        let a_keys = installed_keys();
+        let total = a_keys.len();
+        drop(session_a);
+
+        fn stub_delete_fail(_engine: HANDLE, key: GUID) -> Result<()> {
+            bail!("injected WFP failure for {key:?}")
+        }
+        let mut ops = installed_leak_ops();
+        ops.sweep = WipeOps {
+            open: stub_open,
+            enumerate: stub_enumerate_installed,
+            delete: stub_delete_fail,
+            close: stub_close,
+        };
+        let session_b = install_leak_blocks_with_ops(SERVER_B, TEST_SERVER_PORT, ops)
+            .expect("a sweep failure does not fail the Connect");
+        let b_keys = installed_keys();
+        // B's full set is installed, PLUS the stale A keys the sweep could
+        // not delete (A's server permit — the only content-different key).
+        assert_eq!(
+            b_keys.len(),
+            total + 1,
+            "B's set plus the one unswept stale key"
+        );
+        let a_permit = {
+            let plan = ipv4_kill_switch_filter_plan(TEST_SERVER_IP, TEST_SERVER_PORT);
+            let index = plan
+                .iter()
+                .position(|f| f.name == "rVPN server permit")
+                .expect("the kill switch has a server permit");
+            derive_key(PLAN_IPV4_BLOCK, index as u32, &plan[index])
+        };
+        assert!(
+            b_keys.contains(&a_permit),
+            "the stale old-server permit remains, as warned"
+        );
+        drop(session_b);
     }
 
     /// Identical re-install of the SAME plan in the same boot (a leftover
