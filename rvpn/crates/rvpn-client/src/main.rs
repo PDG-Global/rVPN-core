@@ -126,6 +126,11 @@ struct Args {
     disconnect: bool,
 
     /// Subcommands
+    /// Show this client's identity-key fingerprint (matches the server's
+    /// admission list and the approval screens), then exit
+    #[arg(long)]
+    show_fingerprint: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -156,13 +161,6 @@ enum Commands {
         /// Number of historical entries to show
         #[arg(short, long, default_value_t = 5)]
         entries: usize,
-    },
-    /// Show this client's identity-key fingerprint (matches what the server
-    /// admission list and approval screens show)
-    ShowFingerprint {
-        /// Identity key file (default: the configured identity key)
-        #[arg(short, long)]
-        key: Option<PathBuf>,
     },
 }
 
@@ -243,11 +241,11 @@ async fn main() -> Result<()> {
         Some(Commands::Status { entries }) => {
             return show_status(entries).await;
         }
-        Some(Commands::ShowFingerprint { key }) => {
-            let path = key.unwrap_or_else(|| config.identity_key_file.clone());
-            return show_fingerprint(path);
-        }
         _ => {}
+    }
+
+    if args.show_fingerprint {
+        return show_fingerprint(config.identity_key_file.clone());
     }
 
     // Run in appropriate mode based on config
