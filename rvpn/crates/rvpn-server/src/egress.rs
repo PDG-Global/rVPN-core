@@ -1102,3 +1102,79 @@ mod tests {
         assert!(!cidr_contains(&(ip("10.200.0.0"), 24), ip("2606:4700::1")));
     }
 }
+
+/// Validate the `allowed_host_ports` opt-in (rvpn-core issue #57): TCP/UDP
+/// ports on the server's own addresses that TUN clients may reach.
+///
+/// Rules (Thomas's security ruling, #rVPN:#45):
+/// - default empty: nothing changes;
+/// - port 22 (SSH) and the rVPN listen port are refused unless
+///   `allow_reserved` is set — the exposure then is an explicit operator
+///   statement;
+/// - the returned list is sorted and deduplicated for deterministic rule
+///   assembly and startup logging.
+pub fn validate_allowed_host_ports(
+    ports: &[u16],
+    listen_port: u16,
+    allow_reserved: bool,
+) -> Result<Vec<u16>> {
+    let mut ports = ports.to_vec();
+    ports.sort_unstable();
+    ports.dedup();
+    for &port in &ports {
+        if port == 0 {
+            anyhow::bail!("allowed_host_ports contains port 0, which is not a valid service port");
+        }
+        if !allow_reserved && (port == 22 || port == listen_port) {
+            anyhow::bail!(
+                "allowed_host_ports contains reserved port {port} (SSH or the rVPN listen port); \
+                 refusing to start. Set network.allow_reserved_host_ports = true to override, \
+                 understanding this exposes that service to every connected VPN client"
+            );
+        }
+    }
+    Ok(ports)
+}
+
+#[cfg(test)]
+mod host_ports_tests {
+    use super::validate_allowed_host_ports;
+
+    #[test]
+    fn empty_list_is_the_default_and_valid() {
+        assert_eq!(validate_allowed_host_ports(&[], 443, false).unwrap(), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn list_is_sorted_and_deduplicated() {
+        assert_eq!(
+            validate_allowed_host_ports(&[8080, 32400, 8080], 443, false).unwrap(),
+            vec![8080, 32400]
+        );
+    }
+
+    #[test]
+    fn ssh_is_refused_without_the_override() {
+        let err = validate_allowed_host_ports(&[22], 443, false).unwrap_err();
+        assert!(err.to_string().contains("reserved port 22"));
+    }
+
+    #[test]
+    fn listen_port_is_refused_without_the_override() {
+        let err = validate_allowed_host_ports(&[443], 443, false).unwrap_err();
+        assert!(err.to_string().contains("reserved port 443"));
+    }
+
+    #[test]
+    fn reserved_ports_pass_with_the_explicit_override() {
+        assert_eq!(
+            validate_allowed_host_ports(&[22, 443], 443, true).unwrap(),
+            vec![22, 443]
+        );
+    }
+
+    #[test]
+    fn port_zero_is_never_valid() {
+        assert!(validate_allowed_host_ports(&[0], 443, true).is_err());
+    }
+}

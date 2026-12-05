@@ -92,7 +92,7 @@ async fn main() -> Result<()> {
 }
 
 /// Run the VPN server
-async fn run_server(config: ServerConfig) -> Result<()> {
+async fn run_server(mut config: ServerConfig) -> Result<()> {
     info!("Starting R-VPN Server on {}", config.bind_address);
 
     // Deny relays and raw TUN egress to the host's own interface addresses —
@@ -123,6 +123,29 @@ async fn run_server(config: ServerConfig) -> Result<()> {
     )
     .context("Host egress policy initialization failed; refusing to accept clients")?;
     rvpn_server::egress::spawn_host_egress_refresh();
+
+    // allowed_host_ports opt-in (rvpn-core issue #57): validate against the
+    // listen port before any firewall rule is written, and log the effective
+    // list so the exposure is visible at startup.
+    let listen_port: u16 = config
+        .bind_address
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse().ok())
+        .context("bind_address must end in a port number")?;
+    let host_ports = rvpn_server::egress::validate_allowed_host_ports(
+        &config.network.allowed_host_ports,
+        listen_port,
+        config.network.allow_reserved_host_ports,
+    )
+    .context("Invalid allowed_host_ports configuration")?;
+    if !host_ports.is_empty() {
+        info!(
+            "allowed_host_ports: TUN clients may reach these host ports: {:?}",
+            host_ports
+        );
+    }
+    // Firewall assembly reads the validated, deduplicated list.
+    config.network.allowed_host_ports = host_ports;
 
     // Initialize TUN server if configured (must be done before creating handlers)
     let tun_server = rvpn_server::tun_server::TunServer::new(&config.tun)?;

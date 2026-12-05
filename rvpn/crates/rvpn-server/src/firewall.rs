@@ -72,6 +72,7 @@ pub fn setup_tun_egress(config: &ServerConfig) -> Result<()> {
             &config.network.public_addresses,
             allow_c2c,
             &allowed_ranges,
+            &config.network.allowed_host_ports,
         )
     }
 
@@ -85,6 +86,7 @@ pub fn setup_tun_egress(config: &ServerConfig) -> Result<()> {
             &config.network.public_addresses,
             allow_c2c,
             &allowed_ranges,
+            &config.network.allowed_host_ports,
             Path::new(PF_ANCHOR_PATH),
         )
     }
@@ -146,6 +148,7 @@ fn setup_linux_firewall(
     public_addresses: &[std::net::IpAddr],
     allow_c2c: bool,
     allowed_ranges: &[Cidr],
+    host_ports: &[u16],
 ) -> Result<()> {
     validate_interface(tun_interface)?;
     setup_linux_filter_family(
@@ -157,6 +160,7 @@ fn setup_linux_firewall(
         public_addresses,
         allow_c2c,
         allowed_ranges,
+        host_ports,
     )?;
     setup_linux_filter_family(
         runner,
@@ -167,6 +171,7 @@ fn setup_linux_firewall(
         public_addresses,
         allow_c2c,
         allowed_ranges,
+        host_ports,
     )?;
 
     if nat_enabled {
@@ -187,8 +192,34 @@ fn setup_linux_filter_family(
     public_addresses: &[std::net::IpAddr],
     allow_c2c: bool,
     allowed_ranges: &[Cidr],
+    host_ports: &[u16],
 ) -> Result<()> {
     ensure_owned_chain(runner, program, &[], INPUT_CHAIN)?;
+    // allowed_host_ports opt-in (rvpn-core issue #57): open exactly these
+    // TCP/UDP ports on the server's own addresses to TUN clients, ahead of
+    // the blanket host drop below. Empty by default — ruleset identical to
+    // before. Validation (reserved ports) happens in main before this runs.
+    for port in host_ports {
+        for proto in ["tcp", "udp"] {
+            run_checked(
+                runner,
+                program,
+                &[
+                    "-w",
+                    "-A",
+                    INPUT_CHAIN,
+                    "-i",
+                    tun_interface,
+                    "-p",
+                    proto,
+                    "--dport",
+                    &port.to_string(),
+                    "-j",
+                    "ACCEPT",
+                ],
+            )?;
+        }
+    }
     run_checked(
         runner,
         program,
@@ -508,6 +539,7 @@ fn setup_freebsd_firewall(
     public_addresses: &[std::net::IpAddr],
     allow_c2c: bool,
     allowed_ranges: &[Cidr],
+    host_ports: &[u16],
     anchor_path: &Path,
 ) -> Result<()> {
     validate_interface(tun_interface)?;
@@ -551,6 +583,7 @@ fn setup_freebsd_firewall(
         public_addresses,
         allow_c2c,
         allowed_ranges,
+        host_ports,
     );
     validate_and_load_pf_anchor(runner, anchor_path, &rendered)
 }
@@ -598,6 +631,7 @@ fn render_pf_anchor(
     public_addresses: &[std::net::IpAddr],
     allow_c2c: bool,
     allowed_ranges: &[Cidr],
+    host_ports: &[u16],
 ) -> String {
     let mut rendered = format!("tun_if = \"{tun_interface}\"\ntun_net = \"{subnet}\"\n");
     if nat_enabled {
@@ -611,6 +645,16 @@ fn render_pf_anchor(
     // addresses (the TUN gateway included) are not in the special-use
     // ranges — block them explicitly so TUN clients cannot reach SSH or any
     // other service on the server itself.
+    // allowed_host_ports opt-in (rvpn-core issue #57): open exactly these
+    // TCP/UDP ports on the server's own addresses, ahead of the (self) block.
+    // Empty by default — the rendered anchor is identical to before.
+    for port in host_ports {
+        for proto in ["tcp", "udp"] {
+            rendered.push_str(&format!(
+                "pass in quick on $tun_if proto {proto} from $tun_net to (self) port {port} keep state\n"
+            ));
+        }
+    }
     rendered.push_str("block in quick on $tun_if from any to (self)\n");
     // Configured public addresses (1:1 NAT) are not on any interface, so
     // (self) cannot see them — block each one explicitly.
@@ -800,8 +844,8 @@ esac
     #[test]
     fn linux_rules_are_owned_idempotent_and_fail_closed() {
         let mut fake = FakeBinaries::new(IPTABLES_FAKE);
-        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &[], false, &[]).unwrap();
-        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &[], false, &[]).unwrap();
+        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &[], false, &[], &[]).unwrap();
+        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &[], false, &[], &[]).unwrap();
         let log = fake.log();
         assert!(log.contains("iptables -w -A RVPN_FORWARD -i tun0 -d 100.64.0.0/10 -j DROP"));
         assert!(log.contains("ip6tables -w -A RVPN_FORWARD -i tun0 -d 64:ff9b::/96 -j DROP"));
@@ -824,7 +868,7 @@ esac
     #[test]
     fn nat_disabled_still_installs_containment_without_masquerade() {
         let mut fake = FakeBinaries::new(IPTABLES_FAKE);
-        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", false, &[], false, &[]).unwrap();
+        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", false, &[], false, &[], &[]).unwrap();
         let log = fake.log();
         assert!(log.contains("RVPN_INPUT -i tun0 -j DROP"));
         assert!(!log.contains("MASQUERADE"));
@@ -834,7 +878,7 @@ esac
     #[test]
     fn linux_ipv6_from_tun_is_never_forwarded() {
         let mut fake = FakeBinaries::new(IPTABLES_FAKE);
-        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &[], false, &[]).unwrap();
+        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &[], false, &[], &[]).unwrap();
         let log = fake.log();
         // IPv4 is source-bound to the client pool; IPv6 has no pool yet, so
         // the ip6tables family must not contain any ACCEPT from the TUN
@@ -857,7 +901,7 @@ esac
             "8.8.8.8".parse().unwrap(),
             "2606:4700:4700::1111".parse().unwrap(),
         ];
-        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, public, false, &[]).unwrap();
+        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, public, false, &[], &[]).unwrap();
         let log = fake.log();
         assert!(log.contains("iptables -w -A RVPN_FORWARD -i tun0 -d 8.8.8.8 -j DROP"));
         assert!(
@@ -871,7 +915,7 @@ esac
     fn linux_command_failure_aborts_setup() {
         let script = "#!/bin/sh\nprintf '%s %s\\n' \"$0\" \"$*\" >> commands.log\nexit 1\n";
         let mut fake = FakeBinaries::new(script);
-        let error = setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &[], false, &[])
+        let error = setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &[], false, &[], &[])
             .unwrap_err()
             .to_string();
         assert!(error.contains("iptables"));
@@ -934,6 +978,7 @@ esac
             &[],
             false,
             &[],
+                &[],
             &anchor,
         )
         .unwrap();
@@ -977,6 +1022,7 @@ esac
             public,
             false,
             &[],
+                &[],
             &anchor,
         )
         .unwrap();
@@ -1008,6 +1054,7 @@ esac
                 &[],
                 false,
                 &[],
+                    &[],
                 &anchor,
             )
             .unwrap_err();
@@ -1025,6 +1072,7 @@ esac
             &[],
             false,
             &[],
+                &[],
             &anchor,
         )
         .unwrap_err()
@@ -1046,6 +1094,7 @@ esac
             &[],
             false,
             &[],
+                &[],
             &anchor,
         )
         .unwrap_err();
@@ -1066,6 +1115,7 @@ esac
                 &[],
                 false,
                 &[],
+                    &[],
                 &anchor,
             )
             .unwrap_err();
@@ -1089,6 +1139,7 @@ esac
             &[],
             false,
             &[],
+                &[],
             &anchor,
         )
         .unwrap();
@@ -1103,7 +1154,7 @@ esac
     #[test]
     fn linux_c2c_accept_precedes_special_use_drops() {
         let mut fake = FakeBinaries::new(IPTABLES_FAKE);
-        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &[], true, &[]).unwrap();
+        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &[], true, &[], &[]).unwrap();
         let log = fake.log();
         let accept = log
             .find("iptables -w -A RVPN_FORWARD -i tun0 -o tun0 -s 10.200.0.0/24 -d 10.200.0.0/24 -j ACCEPT")
@@ -1122,7 +1173,7 @@ esac
     #[test]
     fn linux_flag_off_adds_no_exemption_rules() {
         let mut fake = FakeBinaries::new(IPTABLES_FAKE);
-        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &[], false, &[]).unwrap();
+        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &[], false, &[], &[]).unwrap();
         let log = fake.log();
         assert!(!log.contains("-o tun0 -s 10.200.0.0/24 -d 10.200.0.0/24 -j ACCEPT"));
         // Containment unchanged: every special-use drop still present.
@@ -1142,6 +1193,7 @@ esac
             &[],
             false,
             &ranges,
+            &[],
         )
         .unwrap();
         let log = fake.log();
@@ -1187,6 +1239,7 @@ esac
             &[],
             false,
             &ranges,
+            &[],
         )
         .unwrap();
         let log = fake.log();
@@ -1203,7 +1256,7 @@ esac
     fn linux_public_address_drops_precede_exemptions() {
         let mut fake = FakeBinaries::new(IPTABLES_FAKE);
         let public: Vec<std::net::IpAddr> = vec!["203.0.113.5".parse().unwrap()];
-        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &public, true, &[]).unwrap();
+        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &public, true, &[], &[]).unwrap();
         let log = fake.log();
         let host_drop = log
             .find("iptables -w -A RVPN_FORWARD -i tun0 -d 203.0.113.5 -j DROP")
@@ -1223,7 +1276,7 @@ esac
         // with the client-to-client flag ON as well, since the exemption is
         // tun->tun only and must never become segment->tun port forwarding.
         let mut fake = FakeBinaries::new(IPTABLES_FAKE);
-        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &[], true, &[]).unwrap();
+        setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &[], true, &[], &[]).unwrap();
         let log = fake.log();
         let reply = log
             .find("iptables -w -A RVPN_FORWARD -o tun0 -m conntrack --ctstate ESTABLISHED,RELATED -d 10.200.0.0/24 -j ACCEPT")
@@ -1256,6 +1309,7 @@ esac
             &public,
             true,
             &ranges,
+            &[],
         );
         let self_block = rules.find("to (self)").expect("(self) block");
         let public_block = rules.find("to 203.0.113.5").expect("public block");
@@ -1286,10 +1340,84 @@ esac
             &[],
             false,
             &[],
+            &[],
         );
         assert!(!rules.contains("to $tun_net keep state"));
         assert!(!rules.contains("192.168.1.0/24"));
         assert!(rules.contains("block in quick on $tun_if from any to 192.168.0.0/16"));
         assert!(rules.contains("pass in quick on $tun_if from $tun_net to any keep state"));
     }
+
+use super::*;
+
+#[test]
+fn linux_allowed_host_ports_open_ahead_of_the_blanket_drop() {
+    let mut fake = FakeBinaries::new(IPTABLES_FAKE);
+    setup_linux_firewall(
+        &mut fake,
+        "tun0",
+        "10.200.0.0/24",
+        true,
+        &[],
+        false,
+        &[],
+        &[32400],
+    )
+    .unwrap();
+    let log = fake.log();
+    let tcp = log
+        .find("iptables -w -A RVPN_INPUT -i tun0 -p tcp --dport 32400 -j ACCEPT")
+        .expect("tcp accept rule");
+    let udp = log
+        .find("iptables -w -A RVPN_INPUT -i tun0 -p udp --dport 32400 -j ACCEPT")
+        .expect("udp accept rule");
+    let drop = log
+        .find("iptables -w -A RVPN_INPUT -i tun0 -j DROP")
+        .expect("blanket drop");
+    assert!(tcp < drop && udp < drop, "port accepts ahead of the drop");
+}
+
+#[test]
+fn linux_empty_host_ports_adds_no_input_accept() {
+    let mut fake = FakeBinaries::new(IPTABLES_FAKE);
+    setup_linux_firewall(&mut fake, "tun0", "10.200.0.0/24", true, &[], false, &[], &[])
+        .unwrap();
+    let log = fake.log();
+    assert!(!log.contains("RVPN_INPUT -i tun0 -p"), "no per-port rules when empty");
+}
+
+#[test]
+fn pf_allowed_host_ports_pass_ahead_of_the_self_block() {
+    let rules = render_pf_anchor(
+        "tun0",
+        "10.200.0.0/24",
+        Some("vtnet0"),
+        true,
+        &[],
+        false,
+        &[],
+        &[32400],
+    );
+    let pass = rules
+        .find("pass in quick on $tun_if proto tcp from $tun_net to (self) port 32400")
+        .expect("tcp pass rule");
+    assert!(rules.contains("proto udp from $tun_net to (self) port 32400"));
+    let self_block = rules.find("to (self)").expect("(self) block");
+    assert!(pass < self_block, "host-port pass ahead of the (self) block");
+}
+
+#[test]
+fn pf_empty_host_ports_keep_the_anchor_unchanged() {
+    let with = render_pf_anchor(
+        "tun0",
+        "10.200.0.0/24",
+        Some("vtnet0"),
+        true,
+        &[],
+        false,
+        &[],
+        &[],
+    );
+    assert!(!with.contains("port"), "no port rules when empty");
+}
 }

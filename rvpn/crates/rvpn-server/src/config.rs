@@ -305,6 +305,25 @@ pub struct NetworkConfig {
     /// after startup (refreshed every 60s).
     #[serde(default)]
     pub allowed_internal_ranges: Vec<String>,
+
+    /// TCP/UDP ports on the server's OWN addresses that TUN clients may reach
+    /// (register: rvpn-core issue #57 — homelab services like Plex or Pi-hole
+    /// running on the same box as rvpn-server). Default empty: the host stays
+    /// fully unreachable, as before. Each listed port opens that port — and
+    /// only that port — on every host interface address, ahead of the
+    /// host-address drops (special-use drops still win). The server refuses
+    /// to start if the list contains 22 (SSH) or the rVPN listen port unless
+    /// `allow_reserved_host_ports` is set. The effective list is logged at
+    /// startup. Applies to the raw TUN path (iptables INPUT chain, pf
+    /// anchor); the SOCKS/DNS relay path stays host-denied.
+    #[serde(default)]
+    pub allowed_host_ports: Vec<u16>,
+
+    /// Escape hatch for `allowed_host_ports`: permit 22 or the rVPN listen
+    /// port in the list. Off by default; setting it is an explicit operator
+    /// statement that the exposure is understood.
+    #[serde(default)]
+    pub allow_reserved_host_ports: bool,
 }
 
 impl Default for NetworkConfig {
@@ -316,6 +335,8 @@ impl Default for NetworkConfig {
             public_addresses: Vec::new(),
             allow_client_to_client: false,
             allowed_internal_ranges: Vec::new(),
+            allowed_host_ports: Vec::new(),
+            allow_reserved_host_ports: false,
         }
     }
 }
