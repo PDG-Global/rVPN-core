@@ -1573,3 +1573,48 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnValidateIdent
     logcat_info!("[Android_TUN_FFI] rvpnValidateIdentity() - identity is valid");
     0
 }
+
+/// Fingerprint of a 32-byte identity public key as a JSON string
+/// `{"full": "...", "short": "..."}` — the same strings the server's
+/// admission list and the approval screens show (rvpn-core #47). Returns
+/// null on bad input.
+///
+/// # Safety
+/// Standard JNI rules: `env_ptr`/`_class` from the JVM; `key` is a
+/// jbyteArray holding exactly 32 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnIdentityFingerprint(
+    env_ptr: *mut RawJNIEnv,
+    _class: jclass,
+    key: jni::objects::JByteArray,
+) -> jobject {
+    use rvpn_core::fingerprint::{fingerprint_of, short_fingerprint};
+
+    let mut env = make_env(env_ptr);
+    let _ = env.exception_clear();
+
+    let bytes = match env.convert_byte_array(key) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = env.exception_clear();
+            return std::ptr::null_mut();
+        }
+    };
+    let identity_key: &[u8; 32] = match bytes.as_slice().try_into() {
+        Ok(k) => k,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let full = fingerprint_of(identity_key);
+    let json = format!(
+        "{{\"full\":\"{}\",\"short\":\"{}\"}}",
+        full,
+        short_fingerprint(&full)
+    );
+    match env.new_string(json) {
+        Ok(s) => s.into_raw(),
+        Err(_) => {
+            let _ = env.exception_clear();
+            std::ptr::null_mut()
+        }
+    }
+}

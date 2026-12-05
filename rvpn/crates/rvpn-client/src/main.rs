@@ -157,6 +157,13 @@ enum Commands {
         #[arg(short, long, default_value_t = 5)]
         entries: usize,
     },
+    /// Show this client's identity-key fingerprint (matches what the server
+    /// admission list and approval screens show)
+    ShowFingerprint {
+        /// Identity key file (default: the configured identity key)
+        #[arg(short, long)]
+        key: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -235,6 +242,10 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Status { entries }) => {
             return show_status(entries).await;
+        }
+        Some(Commands::ShowFingerprint { key }) => {
+            let path = key.unwrap_or_else(|| config.identity_key_file.clone());
+            return show_fingerprint(path);
         }
         _ => {}
     }
@@ -1582,4 +1593,29 @@ mod tests {
         let (_tx, rx) = tokio::sync::watch::channel(false);
         assert!(!park_for_disconnect_if_blocked(false, &rx).await);
     }
+}
+
+/// Print this client's identity-key fingerprint — the same string the
+/// server's admission log and the approval screens show (rvpn-core #47).
+fn show_fingerprint(key_path: PathBuf) -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use rvpn_core::fingerprint::{fingerprint_of, short_fingerprint};
+
+    let content = std::fs::read_to_string(&key_path)
+        .with_context(|| format!("Cannot read identity key file {:?}", key_path))?;
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.len() < 3 || lines[0] != "R-VPN-IDENTITY-v1" {
+        anyhow::bail!("Invalid key file format");
+    }
+    let verifying_key_b64 = lines[1];
+    let key_bytes = BASE64.decode(verifying_key_b64)?;
+    let identity_key: [u8; 32] = key_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Identity public key must be 32 bytes"))?;
+
+    let fp = fingerprint_of(&identity_key);
+    println!("Fingerprint: {}", fp);
+    println!("Short:       {}", short_fingerprint(&fp));
+    Ok(())
 }

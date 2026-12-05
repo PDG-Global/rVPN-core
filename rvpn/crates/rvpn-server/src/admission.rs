@@ -141,14 +141,7 @@ fn now_unix() -> u64 {
 }
 
 /// SHA-256 fingerprint of a client identity key, full hex.
-pub fn fingerprint_of(identity_key: &[u8; 32]) -> String {
-    hex::encode(Sha256::digest(identity_key))
-}
-
-/// Short form for display (first 16 hex chars).
-pub fn short_fingerprint(fp: &str) -> String {
-    fp.chars().take(16).collect()
-}
+pub use rvpn_core::fingerprint::{fingerprint_of, short_fingerprint};
 
 /// Strip control characters from an operator label before printing it
 /// (nit: labels must not smuggle terminal escapes into operator output).

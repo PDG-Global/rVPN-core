@@ -166,3 +166,39 @@ mod tests {
         assert!(config.trust_on_first_use);
     }
 }
+
+/// Fingerprint of a 32-byte identity public key, as JSON
+/// `{"full": "...", "short": "..."}` — the same strings the server's
+/// admission list and the approval screens show (rvpn-core #47). Free the
+/// returned string with `rvpn_free_string`.
+///
+/// # Safety
+/// `key_ptr` must point to exactly `key_len` readable bytes; `key_len` must
+/// be 32 or this returns null.
+#[no_mangle]
+pub unsafe extern "C" fn rvpn_identity_fingerprint(
+    key_ptr: *const u8,
+    key_len: usize,
+) -> *mut std::ffi::c_char {
+    use rvpn_core::fingerprint::{fingerprint_of, short_fingerprint};
+    use std::ffi::CString;
+
+    if key_ptr.is_null() || key_len != 32 {
+        return std::ptr::null_mut();
+    }
+    let key_bytes = std::slice::from_raw_parts(key_ptr, key_len);
+    let identity_key: &[u8; 32] = match key_bytes.try_into() {
+        Ok(key) => key,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let full = fingerprint_of(identity_key);
+    let json = format!(
+        "{{\"full\":\"{}\",\"short\":\"{}\"}}",
+        full,
+        short_fingerprint(&full)
+    );
+    match CString::new(json) {
+        Ok(c_str) => c_str.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
