@@ -3,7 +3,7 @@
 //
 //! Client admission control for rvpn-server (deny-by-default allow-list).
 //!
-//! Model (Thomas, #rVPN:#32): an unknown client identity key is refused at
+//! Model (Thomas): an unknown client identity key is refused at
 //! the handshake with ONE outward refusal shape for unknown and revoked keys
 //! alike — an outsider must never learn whether a key was ever approved.
 //! Admission runs only after the client has PROVED it holds its identity key
@@ -39,7 +39,7 @@ use tracing::{debug, info, warn};
 
 /// The handshake error code sent for a refused client key (unknown OR
 /// revoked — identical either way). Clients map this to their
-/// "waiting for approval" state (Victoria, #rVPN:3865ad67).
+/// "waiting for approval" state (Victoria).
 pub const ADMISSION_REFUSAL_CODE: u16 = rvpn_core::crypto::admission::REFUSAL_CODE;
 
 /// The refusal message body. Fixed and detail-free by design: it must not

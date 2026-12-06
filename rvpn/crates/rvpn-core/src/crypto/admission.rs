@@ -1,7 +1,7 @@
 // Copyright (C) 2024-2025 PDG Global Limited (Hong Kong)
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-//! Admission key-confirmation MAC (S1, #rVPN:#32).
+//! Admission key-confirmation MAC (S1).
 //!
 //! The server's admission check must only ever answer a client that has
 //! PROVED it holds the identity key it claims. DH maths alone proves

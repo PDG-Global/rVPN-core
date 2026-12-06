@@ -2,7 +2,7 @@
 # reason and a review date. Anything NOT listed here fails the audit job, so
 # new advisories turn CI red immediately. Review by 2026-12-17.
 #
-# Groups (triage per the 2026-11-17 audit of v1.3.7, #rVPN thread 386ce86d):
+# Groups (triage per the 2026-11-17 audit of v1.3.7):
 # A. rustls 0.22.4 — RESOLVED by the 0.22 → 0.23 workspace migration
 #    (rustls 0.23.46 only; the fork-pinned rustls-acme is retired for
 #    rustls-acme 0.15.4). The two advisory lines are deleted in the same
