@@ -22,7 +22,7 @@ All notable changes to rVPN are documented in this file.
   reconnect window. (#49)
 - **Server-side client admission control.** A deny-by-default allow-list
   with a learn-then-enforce mode: the server can first observe which
-  client identities connect, then enforce the list. (#37, task #rVPN:#32)
+  client identities connect, then enforce the list. (#37)
 - **Ratchet v2 wire format.** Headers authenticate as additional
   authenticated data and the ratchet commits only after verification. The
   v2 format is negotiated per session, so mixed old/new client-server
@@ -66,7 +66,7 @@ All notable changes to rVPN are documented in this file.
   signed release manifest fail-closed against a compiled-in release key and
   refuses versions below its rollback floor (`RVPN_MIN_VERSION`). (#20)
 - **Opt-in client-to-client traffic and internal-range exemptions for TUN
-  mode** (register C24, task #rVPN:#18). The containment introduced in
+  mode** (register C24). The containment introduced in
   v1.3.7 also blocked clients on the same server from reaching each other
   (LAN games, file sharing, local services). Two new `[server.network]`
   settings restore that capability deliberately, default off:

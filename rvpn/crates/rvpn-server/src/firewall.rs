@@ -1098,7 +1098,7 @@ esac
         assert!(!fake.log().contains("route -n get default"));
     }
 
-    // ---- C24: opt-in client egress exemptions (task #rVPN:#18) ----
+    // ---- C24: opt-in client egress exemptions ----
 
     #[test]
     fn linux_c2c_accept_precedes_special_use_drops() {

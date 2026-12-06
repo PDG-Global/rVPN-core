@@ -97,8 +97,8 @@ fn fmt_cidr(cidr: &Cidr) -> String {
     format!("{}/{}", cidr.0, cidr.1)
 }
 
-/// Opt-in exemptions to the client uplink egress boundary (register C24,
-/// task #rVPN:#18). Defaults are the strict v1.3.7+ containment: no
+/// Opt-in exemptions to the client uplink egress boundary (register C24).
+/// Defaults are the strict v1.3.7+ containment: no
 /// client-to-client, no internal ranges. Both settings apply to the raw TUN
 /// uplink filter, the iptables RVPN_FORWARD chain and the pf anchor; the
 /// server's own relay paths ([`is_blocked_egress`]) never consult them.
@@ -934,7 +934,7 @@ mod tests {
         assert_eq!(permitted_tun_destination(&bad_v6_len), None);
     }
 
-    // ---- C24: opt-in client egress exemptions (task #rVPN:#18) ----
+    // ---- C24: opt-in client egress exemptions ----
 
     fn c2c_policy(allow: bool, ranges: &[&str]) -> ClientEgressPolicy {
         let ranges: Vec<String> = ranges.iter().map(|text| text.to_string()).collect();
