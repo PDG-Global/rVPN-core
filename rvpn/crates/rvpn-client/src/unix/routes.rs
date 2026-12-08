@@ -4,7 +4,7 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 /// The two IPv4 covering routes: the whole v4 space without touching the
@@ -390,7 +390,10 @@ fn read_state(path: &Path, allow_non_root_owner: bool) -> Result<State> {
 /// Crash-restore from the state file. `make_ops` builds the platform ops
 /// from the persisted state (Linux needs the recorded tun name to revert
 /// the per-link DNS; macOS ignores it).
-pub fn restore_from_state_file<O: NetOps>(state_path: &Path, make_ops: impl Fn(&State) -> O) {
+pub fn restore_from_state_file<O: NetOps>(
+    state_path: &Path,
+    make_ops: impl Fn(&State) -> O,
+) -> bool {
     restore_from_state_file_inner(state_path, make_ops, false)
 }
 
@@ -444,6 +447,35 @@ pub fn acquire_state_lock(state_path: &Path) -> Result<std::fs::File> {
     Ok(f)
 }
 
+/// Restore directly from an in-memory DNS-only record: the loop-exit
+/// fallback when the state file can't be read (its rewrite failed — the
+/// error is logged at write time), so a stranded exit never keeps the
+/// block and tunnel DNS just because a best-effort write didn't land.
+pub fn restore_from_carried<O: NetOps>(ops: &O, carried: &DnsCarried, state_path: &Path) {
+    let mut removed_any = false;
+    if !carried.dns_we_set.is_empty() {
+        if let Err(e) = ops.restore_dns(&carried.backup, &carried.dns_we_set) {
+            tracing::error!("loop-exit DNS restore failed: {:#}", e);
+        } else {
+            removed_any = true;
+        }
+    }
+    if let Err(e) = ops.remove_floor() {
+        tracing::debug!("no leftover blocking floor to remove: {:#}", e);
+    } else {
+        removed_any = true;
+    }
+    if removed_any {
+        if let Err(e) = std::fs::remove_file(state_path) {
+            tracing::debug!(
+                "could not remove {} after loop-exit restore: {:#}",
+                state_path.display(),
+                e
+            );
+        }
+    }
+}
+
 /// Startup cleanup: ALWAYS remove our own blocking floor by name
 /// (anchor/table), even when there is no state file — a crash in the
 /// unlink gap of a previous run leaves the block installed with no
@@ -459,7 +491,7 @@ fn restore_from_state_file_inner<O: NetOps>(
     state_path: &Path,
     make_ops: impl Fn(&State) -> O,
     test_mode: bool,
-) {
+) -> bool {
     let state = match read_state(state_path, test_mode) {
         Ok(s) => s,
         Err(e) => {
@@ -471,7 +503,7 @@ fn restore_from_state_file_inner<O: NetOps>(
                     e
                 );
             }
-            return;
+            return false;
         }
     };
     let ops = make_ops(&state);
@@ -512,6 +544,9 @@ fn restore_from_state_file_inner<O: NetOps>(
     // reboot (startup removes leftovers by name, but DNS would still be
     // stale).
     let _ = std::fs::remove_file(state_path);
+    // A valid state record was read and acted on: the caller can skip its
+    // in-memory fallback.
+    true
 }
 
 /// Apply fail-closed routes + DNS. On any failure, everything already

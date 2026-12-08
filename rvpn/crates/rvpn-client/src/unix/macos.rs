@@ -28,9 +28,16 @@ fn run(argv: &[&str]) -> Result<String> {
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
-/// run_stdin() variant returning the child's STDERR: pfctl prints parse
-/// errors there.
-fn run_stdin_stderr(argv: &[&str], input: &str) -> Result<String> {
+/// Output of a stdin-fed command.
+struct RunStdinOut {
+    stdout: String,
+    stderr: String,
+}
+
+/// run() variant feeding `input` to stdin and returning BOTH streams:
+/// pfctl's parse diagnostics go to stderr, its normalized rules to
+/// stdout, and both matter.
+fn run_stdin_both(argv: &[&str], input: &str) -> Result<RunStdinOut> {
     let (bin, args) = argv.split_first().context("empty argv")?;
     let mut child = Command::new(bin)
         .args(args)
@@ -49,15 +56,31 @@ fn run_stdin_stderr(argv: &[&str], input: &str) -> Result<String> {
     let out = child
         .wait_with_output()
         .with_context(|| format!("wait for {}", bin))?;
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     if !out.status.success() {
         bail!(
             "{} failed with status {}: {}",
             bin,
             out.status,
-            String::from_utf8_lossy(&out.stderr)
+            stderr.trim()
         );
     }
-    Ok(String::from_utf8_lossy(&out.stderr).to_string())
+    Ok(RunStdinOut {
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr,
+    })
+}
+
+/// Rule lines from `pfctl -nvf -` output: only `pass`/`block` rule
+/// statements count (verbose output may carry header lines). This is the
+/// normalized form `-sr` shows after the load.
+fn normalized_rule_lines(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("pass ") || l.starts_with("block "))
+        .map(str::to_string)
+        .collect()
 }
 
 /// run() variant returning STDERR: `pfctl -E` prints the enable token
@@ -318,7 +341,11 @@ impl NetOps for MacOsOps {
                         "Empty",
                     ]) {
                         failed.push(service.clone());
-                        tracing::warn!("mid-session service restore for {} failed: {:#}", service, e);
+                        tracing::warn!(
+                            "mid-session service restore for {} failed: {:#}",
+                            service,
+                            e
+                        );
                     }
                 }
                 _ => {}
@@ -390,16 +417,6 @@ impl NetOps for MacOsOps {
     /// and verified afterwards.
     fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64> {
         let rules = floor_rules(relays, tun_name);
-        // `pfctl -f -` can print a parse error to stderr and STILL exit 0
-        // (verified on this Mac with a bad icmp6-type name) — non-empty
-        // stderr is a failure, exit status alone is not enough.
-        let stderr_out = run_stdin_stderr(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-f", "-"], &rules)?;
-        if !stderr_out.trim().is_empty() {
-            bail!(
-                "pfctl -f - reported errors on stderr — floor ruleset not loaded: {}",
-                stderr_out.trim()
-            );
-        }
         // The MAIN ruleset must actually evaluate our anchor. A
         // custom or flushed pf.conf without the com.apple/* wildcard
         // reference leaves the floor silently inert while we report
@@ -413,14 +430,44 @@ impl NetOps for MacOsOps {
                 "main pf ruleset does not evaluate anchor com.apple/* — refusing to install the floor"
             );
         }
-        // Verify: the anchor must carry EVERY rule we wrote, not just one
-        // — a partial parse (one bad line drops the rest) would leave gaps
-        // the block line alone hides.
+        // pf REWRITES rule text on parse (`from any` is added, port lists
+        // become `port =`, flags/keep-state are appended, an icmp6-type
+        // list expands to one rule per type), so comparing `-sr` to the
+        // input text fails on every connect. Get the expected normalized
+        // form from pf itself: `-nvf -` parses WITHOUT loading and prints
+        // the same normalized text `-sr` will show.
+        let norm = run_stdin_both(
+            &["/sbin/pfctl", "-a", "com.apple/rvpn", "-nvf", "-"],
+            &rules,
+        )?;
+        // stderr is where parse errors go — non-empty stderr is a
+        // failure, exit status alone is not enough.
+        if !norm.stderr.trim().is_empty() {
+            bail!(
+                "pfctl -nvf - reported errors on stderr — floor ruleset not loadable: {}",
+                norm.stderr.trim()
+            );
+        }
+        let expected = normalized_rule_lines(&norm.stdout);
+        if expected.is_empty() {
+            bail!("pfctl -nvf - produced no rules from our floor ruleset");
+        }
+        // Load the ruleset atomically. `pfctl -f -` can print a parse
+        // error to stderr and STILL exit 0 (verified with a bad
+        // icmp6-type name) — non-empty stderr is a failure.
+        let load_out = run_stdin_both(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-f", "-"], &rules)?;
+        if !load_out.stderr.trim().is_empty() {
+            let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
+            bail!(
+                "pfctl -f - reported errors on stderr — floor ruleset not loaded: {}",
+                load_out.stderr.trim()
+            );
+        }
+        // Verify: every normalized rule we loaded must be present in
+        // `-sr`. A partial parse (one bad line drops the rest) would
+        // otherwise hide behind a single matching line.
         let shown = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-sr"])?;
-        for line in rules.lines() {
-            if line.starts_with('#') || line.is_empty() {
-                continue;
-            }
+        for line in &expected {
             if !shown.contains(line) {
                 let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
                 bail!(
@@ -542,6 +589,41 @@ mod tests {
     /// it cannot parse, and the install path's only caller-visible signal
     /// is pfctl's exit status. Notably: pf's icmp6-type names are
     /// neighbrsol/neighbradv (checked against /sbin/pfctl on a real Mac).
+    /// Recorded `pfctl -nvf -` output for our ruleset (recorded on the
+    /// dev Mac): pf rewrites rule text on parse, so the verify must
+    /// compare against THIS form, not the input text.
+    #[test]
+    fn normalized_rules_extracted_from_recorded_nvf_output() {
+        let recorded = "pass out quick on lo0 inet all flags S/SA keep state
+pass out quick on utun8 inet all flags S/SA keep state
+pass out quick inet from any to 203.0.113.7 flags S/SA keep state
+pass out quick inet proto udp from any port = 68 to any port = 67 flags S/SA keep state
+pass out quick inet proto udp from any port = 546 to any port = 547 flags S/SA keep state
+pass out quick inet6 proto ipv6-icmp all icmp6-type routersol flags S/SA keep state
+pass out quick inet6 proto ipv6-icmp all icmp6-type routeradv flags S/SA keep state
+pass out quick inet6 proto ipv6-icmp all icmp6-type neighbrsol flags S/SA keep state
+pass out quick inet6 proto ipv6-icmp all icmp6-type neighbradv flags S/SA keep state
+pass out quick inet6 proto ipv6-icmp from any to fe80::/10 flags S/SA keep state
+block return out quick inet all
+block return out quick inet6 all
+";
+        let lines = normalized_rule_lines(recorded);
+        assert_eq!(lines.len(), 12, "every normalized rule extracted");
+        assert!(lines.iter().any(|l| l == "block return out quick inet all"));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("port = 68 to any port = 67"))
+        );
+        assert!(lines.iter().any(|l| l.contains("icmp6-type neighbrsol")));
+        assert!(lines.iter().any(|l| l.contains("from any to fe80::/10")));
+        // The input-text forms are NOT what pf shows: byte-comparing
+        // floor_rules() against -sr would fail on every connect.
+        let input = floor_rules(&["203.0.113.7".parse().unwrap()], "utun8");
+        assert!(input.contains("port 68 to any port 67"));
+        assert!(!recorded.contains("port 68 to any port 67"));
+    }
+
     #[test]
     fn floor_rules_parse_shape() {
         let rules = floor_rules(

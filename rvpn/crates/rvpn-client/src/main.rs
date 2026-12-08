@@ -1432,13 +1432,40 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             "exiting with DNS and the blocking floor still held from a failed reconnect — restoring"
         );
         #[cfg(target_os = "macos")]
-        crate::unix::routes::restore_from_state_file(&crate::unix::routes::state_path(), |_| {
-            crate::unix::macos::MacOsOps
-        });
+        let restored_from_file = crate::unix::routes::restore_from_state_file(
+            &crate::unix::routes::state_path(),
+            |_| crate::unix::macos::MacOsOps,
+        );
         #[cfg(target_os = "linux")]
-        crate::unix::routes::restore_from_state_file(&crate::unix::routes::state_path(), |state| {
-            crate::unix::linux::LinuxOps::new(state.tun_name.clone())
-        });
+        let restored_from_file = crate::unix::routes::restore_from_state_file(
+            &crate::unix::routes::state_path(),
+            |state| crate::unix::linux::LinuxOps::new(state.tun_name.clone()),
+        );
+        // The state file's DNS-only rewrite is best-effort: when it never
+        // landed (write error is logged at write time), restore from the
+        // in-memory carried record instead — a stranded exit must never
+        // keep the block and tunnel DNS over a best-effort write.
+        if !restored_from_file {
+            #[cfg(target_os = "macos")]
+            {
+                let ops = crate::unix::macos::MacOsOps;
+                crate::unix::routes::restore_from_carried(
+                    &ops,
+                    dns_carried.as_ref().expect("checked above"),
+                    &crate::unix::routes::state_path(),
+                );
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let carried = dns_carried.as_ref().expect("checked above");
+                let ops = crate::unix::linux::LinuxOps::new(carried.tun_name.clone());
+                crate::unix::routes::restore_from_carried(
+                    &ops,
+                    carried,
+                    &crate::unix::routes::state_path(),
+                );
+            }
+        }
         dns_carried = None;
     }
 
