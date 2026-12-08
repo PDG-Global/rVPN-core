@@ -203,4 +203,51 @@ impl NetOps for LinuxOps {
         }
         Ok(())
     }
+    fn resolves_via_tun(&self, addr: IpAddr, tun_name: &str) -> Result<bool> {
+        let family = if addr.is_ipv6() { "-6" } else { "-4" };
+        let out = run(&["ip", family, "route", "get", &addr.to_string()])?;
+        for tok in out.split_whitespace().collect::<Vec<_>>().windows(2) {
+            if tok[0] == "dev" {
+                return Ok(tok[1] == tun_name);
+            }
+        }
+        bail!("ip route get {} printed no dev token", addr)
+    }
+
+    fn dns_matches(&self, expected: &[IpAddr]) -> Result<bool> {
+        let expected_strs: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+        match detect_dns_mechanism()? {
+            DnsMechanism::Resolvectl => {
+                let out = run(&["resolvectl", "dns", &self.tun_name])?;
+                let have: Vec<String> = out
+                    .split_whitespace()
+                    .filter(|t| t.parse::<IpAddr>().is_ok())
+                    .map(|t| t.to_string())
+                    .collect();
+                Ok(have == expected_strs)
+            }
+            DnsMechanism::Resolvconf => {
+                let out = run(&["resolvconf", "-l"])?;
+                // Find the section for our tun link and compare its
+                // nameserver lines.
+                let mut in_section = false;
+                let mut have: Vec<String> = Vec::new();
+                for line in out.lines() {
+                    if line.contains(&self.tun_name) {
+                        in_section = true;
+                        continue;
+                    }
+                    if in_section && !line.starts_with("nameserver") {
+                        in_section = false;
+                    }
+                    if in_section {
+                        if let Some(ns) = line.trim().strip_prefix("nameserver") {
+                            have.push(ns.trim().to_string());
+                        }
+                    }
+                }
+                Ok(have == expected_strs)
+            }
+        }
+    }
 }

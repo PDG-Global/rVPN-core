@@ -189,6 +189,25 @@ impl NetOps for MacOsOps {
         }
         Ok(())
     }
+    fn resolves_via_tun(&self, addr: IpAddr, tun_name: &str) -> Result<bool> {
+        let out = run(&["route", "-n", "get", &addr.to_string()])?;
+        for line in out.lines() {
+            if let Some(iface) = line.trim().strip_prefix("interface:") {
+                return Ok(iface.trim() == tun_name);
+            }
+        }
+        bail!("route -n get {} printed no interface line", addr)
+    }
+
+    fn dns_matches(&self, expected: &[IpAddr]) -> Result<bool> {
+        for service in active_services()? {
+            let current = get_dns_servers(&service)?.unwrap_or_default();
+            if current != expected {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Active network services (skips disabled, marked with `*`).

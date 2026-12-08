@@ -14,6 +14,14 @@ pub const V4_COVERING: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
 /// v6 traffic must blackhole, never leak direct.
 pub const V6_COVERING: [&str; 2] = ["::/1", "8000::/1"];
 
+/// Fixed probe addresses for the post-install leak verify and the watchdog
+/// (a well-known v4 and v6 test address; they only need to ROUTE, not
+/// answer).
+pub const PROBE_V4: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
+pub const PROBE_V6: IpAddr = IpAddr::V6(std::net::Ipv6Addr::new(
+    0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111,
+));
+
 /// Everything needed to set up tunnel routing on unix.
 pub struct RouteConfig {
     /// Every address the relay host resolves to (all A and AAAA records),
@@ -50,6 +58,16 @@ pub trait NetOps {
     /// Restore from the snapshot, but only where the current value is still
     /// the one we set; user changes meanwhile are left alone and logged.
     fn restore_dns(&self, backup: &DnsBackup, still_ours: &[IpAddr]) -> Result<()>;
+
+    /// Post-install leak verify: true when `addr` resolves via `tun_name`.
+    /// Used right after apply (test addresses must resolve via the tun, the
+    /// relay addresses must NOT) and by the watchdog.
+    fn resolves_via_tun(&self, addr: IpAddr, tun_name: &str) -> Result<bool>;
+
+    /// True when the current DNS configuration is still exactly what we set
+    /// (per service/link). A drifted value means macOS/Linux re-pointed DNS
+    /// (e.g. network-service change) and the watchdog reapplies.
+    fn dns_matches(&self, expected: &[IpAddr]) -> Result<bool>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -91,6 +109,10 @@ pub struct State {
     pub covering_installed: Vec<String>,
     /// Relay addresses whose host route was installed.
     pub host_routes_installed: Vec<IpAddr>,
+    /// Whether the session has an IPv6 lease (v6 probes expect the tun only
+    /// then; without it the v6 covering routes are blackholes).
+    #[serde(default)]
+    pub has_v6_lease: bool,
 }
 
 const STATE_VERSION: u32 = 1;
@@ -340,6 +362,7 @@ pub fn apply_with_ops<O: NetOps>(
         dns_we_set: cfg.dns_servers.clone(),
         covering_installed: Vec::new(),
         host_routes_installed: Vec::new(),
+        has_v6_lease: cfg.has_v6_lease,
     };
 
     // Host routes first: the relay must escape the tunnel before the
@@ -382,6 +405,47 @@ pub fn apply_with_ops<O: NetOps>(
     }
 
     write_state(state_path, &state)?;
+
+    // Post-install leak verify: the test addresses must resolve via the
+    // tun, and every relay address must NOT (it must still escape via the
+    // original gateway). A mismatch means the covering/host routes did not
+    // land the way the state says — roll back and refuse the connect.
+    let mut probes: Vec<(IpAddr, bool)> = vec![(PROBE_V4, true)];
+    if cfg.has_v6_lease {
+        probes.push((PROBE_V6, true));
+    }
+    for relay in &cfg.relay_addrs {
+        probes.push((*relay, false));
+    }
+    for (addr, expect_tun) in probes {
+        match ops.resolves_via_tun(addr, &cfg.tun_name) {
+            Ok(via) if via == expect_tun => {}
+            Ok(via) => {
+                rollback(&ops, &state);
+                let _ = std::fs::remove_file(state_path);
+                bail!(
+                    "leak verify failed: {} resolves via {}, expected {} — refusing to connect",
+                    addr,
+                    if via {
+                        "the tunnel"
+                    } else {
+                        "the physical interface"
+                    },
+                    if expect_tun {
+                        "the tunnel"
+                    } else {
+                        "the physical interface"
+                    },
+                );
+            }
+            Err(e) => {
+                rollback(&ops, &state);
+                let _ = std::fs::remove_file(state_path);
+                return Err(e).with_context(|| format!("leak verify probe for {}", addr));
+            }
+        }
+    }
+
     Ok(RouteGuard {
         ops,
         state_path: state_path.to_path_buf(),
@@ -389,7 +453,84 @@ pub fn apply_with_ops<O: NetOps>(
     })
 }
 
+/// DNS watchdog state handed to the async watchdog loop (a copy — the guard
+/// owns the ops; the watchdog gets its own ops instance).
+#[derive(Debug, Clone)]
+pub struct WatchdogSnapshot {
+    pub tun_name: String,
+    pub dns_we_set: Vec<IpAddr>,
+    /// Relay addresses must keep resolving via the physical interface.
+    pub relay_addrs: Vec<IpAddr>,
+    pub has_v6_lease: bool,
+}
+
+impl<O: NetOps> RouteGuard<O> {
+    /// Snapshot for the watchdog (DNS drift reapply + leak re-verify).
+    pub fn watchdog_snapshot(&self) -> WatchdogSnapshot {
+        WatchdogSnapshot {
+            tun_name: self.state.tun_name.clone(),
+            dns_we_set: self.state.dns_we_set.clone(),
+            relay_addrs: self.state.relay_addrs.clone(),
+            has_v6_lease: self.state.has_v6_lease,
+        }
+    }
+}
+
+/// Every 2s: if DNS drifted off our servers (macOS network-service change,
+/// resolvectl overwrite), reapply; if a probe address no longer resolves
+/// via the tun or a relay address starts resolving via it, the session can
+/// no longer be trusted — report loudly and end the run (never self-heal
+/// routes, mirroring the Windows watchdog).
+pub async fn watchdog<O: NetOps>(snapshot: WatchdogSnapshot, ops: O) -> anyhow::Result<()> {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+    loop {
+        interval.tick().await;
+        match ops.dns_matches(&snapshot.dns_we_set) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!("DNS drifted off the tunnel servers; reapplying");
+                if let Err(e) = ops.set_dns(&snapshot.dns_we_set) {
+                    return Err(e).context("watchdog DNS reapply failed");
+                }
+            }
+            Err(e) => {
+                return Err(e).context("watchdog DNS check failed");
+            }
+        }
+        let mut probes: Vec<(IpAddr, bool)> = vec![(PROBE_V4, true)];
+        if snapshot.has_v6_lease {
+            probes.push((PROBE_V6, true));
+        }
+        for relay in &snapshot.relay_addrs {
+            probes.push((*relay, false));
+        }
+        for (addr, expect_tun) in probes {
+            let via = ops
+                .resolves_via_tun(addr, &snapshot.tun_name)
+                .with_context(|| format!("watchdog probe for {}", addr))?;
+            if via != expect_tun {
+                anyhow::bail!(
+                    "watchdog: {} now resolves via {} — session no longer trusted",
+                    addr,
+                    if via {
+                        "the tunnel"
+                    } else {
+                        "the physical interface"
+                    },
+                );
+            }
+        }
+    }
+}
+
 fn rollback<O: NetOps>(ops: &O, state: &State) {
+    // DNS first when it was captured: a refused connect must never leave
+    // the system pointed at tunnel servers (that is a leak in the other
+    // direction — and breaks resolution once the routes are gone).
+    // An empty backup (failure before capture) makes restore a no-op.
+    if !state.dns_backup.entries.is_empty() {
+        let _ = ops.restore_dns(&state.dns_backup, &state.dns_we_set);
+    }
     for prefix in &state.covering_installed {
         let _ = ops.del_covering_route(prefix);
     }
@@ -409,6 +550,10 @@ mod tests {
         log: Arc<Mutex<Vec<String>>>,
         fail_on: Arc<Mutex<Option<String>>>,
         gateway: Gateway,
+        /// When set, resolves_via_tun returns this for every address
+        /// (drives the leak-verify failure tests).
+        probe_via: Arc<Mutex<Option<bool>>>,
+        dns_drifted: Arc<Mutex<bool>>,
     }
 
     impl MockOps {
@@ -416,6 +561,8 @@ mod tests {
             Self {
                 log: Arc::new(Mutex::new(Vec::new())),
                 fail_on: Arc::new(Mutex::new(None)),
+                probe_via: Arc::new(Mutex::new(None)),
+                dns_drifted: Arc::new(Mutex::new(false)),
                 gateway: Gateway {
                     ip: IpAddr::from([192, 168, 1, 1]),
                     iface: "en0".into(),
@@ -472,6 +619,19 @@ mod tests {
         }
         fn restore_dns(&self, _: &DnsBackup, _: &[IpAddr]) -> Result<()> {
             self.record("restore_dns")
+        }
+        fn resolves_via_tun(&self, addr: IpAddr, _tun_name: &str) -> Result<bool> {
+            self.log.lock().unwrap().push(format!("probe {}", addr));
+            if let Some(v) = *self.probe_via.lock().unwrap() {
+                return Ok(v);
+            }
+            // Default: the fixed probe addresses resolve via the tun, relay
+            // addresses do not.
+            Ok(addr == PROBE_V4 || addr == PROBE_V6)
+        }
+
+        fn dns_matches(&self, _expected: &[IpAddr]) -> Result<bool> {
+            Ok(!*self.dns_drifted.lock().unwrap())
         }
     }
 
@@ -563,6 +723,48 @@ mod tests {
     }
 
     #[test]
+    fn leak_verify_probe_mismatch_rolls_back() {
+        let ops = MockOps::new();
+        *ops.probe_via.lock().unwrap() = Some(false); // nothing resolves via the tun
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let err = match apply_with_ops(cfg(), &state, ops.clone()) {
+            Ok(_) => panic!("apply must refuse"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("leak verify failed"), "{err}");
+        // Rolled back: DNS restored, routes deleted.
+        let got = ops.entries();
+        assert!(got.contains(&"restore_dns".to_string()), "{:?}", got);
+        assert!(
+            got.contains(&"del_cover 0.0.0.0/1".to_string()),
+            "{:?}",
+            got
+        );
+        assert!(
+            got.contains(&"del_host 203.0.113.7".to_string()),
+            "{:?}",
+            got
+        );
+        assert!(!state.exists(), "no state file left behind");
+    }
+
+    #[test]
+    fn leak_verify_relay_via_tun_rolls_back() {
+        let ops = MockOps::new();
+        *ops.probe_via.lock().unwrap() = Some(true); // EVERYTHING resolves via the tun
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let err = match apply_with_ops(cfg(), &state, ops.clone()) {
+            Ok(_) => panic!("apply must refuse"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("leak verify failed"), "{err}");
+        let got = ops.entries();
+        assert!(got.contains(&"restore_dns".to_string()), "{:?}", got);
+    }
+
+    #[test]
     fn crash_mid_apply_restores_on_next_start() {
         // Simulate a crash: apply half, write a state file describing the
         // half, drop nothing (process died), then run crash recovery.
@@ -587,6 +789,7 @@ mod tests {
             dns_we_set: vec![IpAddr::from([10, 200, 0, 1])],
             covering_installed: vec!["0.0.0.0/1".into()],
             host_routes_installed: vec![IpAddr::from([203, 0, 113, 7])],
+            has_v6_lease: false,
         };
         write_state(&state_path, &crashed).unwrap();
         restore_from_state_file_inner(&state_path, |_| ops.clone(), true);
@@ -641,6 +844,7 @@ mod tests {
             dns_we_set: vec![],
             covering_installed: vec![],
             host_routes_installed: vec![],
+            has_v6_lease: false,
         };
         write_state(&state_path, &crashed).unwrap();
         std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o666)).unwrap();

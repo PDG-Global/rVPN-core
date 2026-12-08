@@ -1095,8 +1095,23 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             _route_guard.watchdog_luid(),
             crate::windows::routes::WIN32_WATCHDOG_OPS,
         );
-        #[cfg(not(windows))]
-        let watchdog = std::future::pending::<anyhow::Result<()>>();
+        // Unix: same contract — re-verify every 2s that DNS is still ours
+        // (macOS network-service changes silently re-point it; the watchdog
+        // reapplies) and that the probe addresses still resolve via the tun
+        // while the relay addresses still escape it (a drift reports loudly
+        // and surfaces as a disconnect; routes are never self-healed).
+        #[cfg(target_os = "macos")]
+        let watchdog = crate::unix::routes::watchdog(
+            unix_route_guard.as_ref().expect("guard set before run").watchdog_snapshot(),
+            crate::unix::macos::MacOsOps,
+        );
+        #[cfg(target_os = "linux")]
+        let watchdog = crate::unix::routes::watchdog(
+            unix_route_guard.as_ref().expect("guard set before run").watchdog_snapshot(),
+            crate::unix::linux::LinuxOps::new(
+                unix_route_guard.as_ref().expect("guard set before run").tun_name().to_string(),
+            ),
+        );
         let run_result = tokio::select! {
             result = tun_device.run(tunnel, local_shutdown_rx) => {
                 Some(result)
