@@ -127,6 +127,37 @@ impl IpPool {
         Some(ip)
     }
 
+    /// Allocate a NEW address for a client that already has a lease with
+    /// a live session (a second concurrent connection on one identity):
+    /// the sticky IP stays with the live session, this connection gets a
+    /// distinct address, and the pool is never allowed to hand one live
+    /// address to two sessions.
+    fn allocate_fresh(&self, client_id: &str) -> Option<IpAddr> {
+        let mut available = self.available.lock().unwrap();
+        let mut allocated = self.allocated.lock().unwrap();
+        let ip = available.pop()?;
+        let now = Instant::now();
+        allocated.insert(
+            ip,
+            LeaseEntry {
+                client_id: client_id.to_string(),
+                granted_at: now,
+                expires_at: now + self.lease_duration,
+            },
+        );
+        Some(ip)
+    }
+
+    /// The IP currently leased to `client_id`, if any.
+    fn lease_of(&self, client_id: &str) -> Option<IpAddr> {
+        self.allocated
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, e)| e.client_id == client_id)
+            .map(|(ip, _)| *ip)
+    }
+
     /// Release an IP address back to the pool
     /// Returns true if the IP was successfully released, false if it wasn't allocated
     fn release(&self, ip: IpAddr) -> bool {
@@ -173,7 +204,10 @@ impl IpPool {
         let mut available = self.available.lock().unwrap();
         for ip in &reclaimed {
             if let Some(entry) = allocated.remove(ip) {
-                debug!("Reclaimed expired lease {} (was leased to {})", ip, entry.client_id);
+                debug!(
+                    "Reclaimed expired lease {} (was leased to {})",
+                    ip, entry.client_id
+                );
                 available.push(*ip);
             }
         }
@@ -339,13 +373,17 @@ impl TunServer {
             if owner != client_id {
                 // Another client now owns this IP — skip cleanup to avoid
                 // corrupting the new connection's state
-                debug!("Skipping unregister for IP {} — owned by {}, not {}",
-                      client_ip, owner, client_id);
+                debug!(
+                    "Skipping unregister for IP {} — owned by {}, not {}",
+                    client_ip, owner, client_id
+                );
                 return Ok(());
             }
         } else {
-            debug!("Unregister for IP {} ({}): no pool lease (already reclaimed)",
-                   client_ip, client_id);
+            debug!(
+                "Unregister for IP {} ({}): no pool lease (already reclaimed)",
+                client_ip, client_id
+            );
         }
 
         // Remove the sender only if the registered sender still belongs to
@@ -356,15 +394,22 @@ impl TunServer {
         match senders.get(&client_ip) {
             Some(existing) if existing.same_channel(sender) => {
                 senders.remove(&client_ip);
-                debug!("Unregistered client {} (IP {}) from TUN server", client_id, client_ip);
+                debug!(
+                    "Unregistered client {} (IP {}) from TUN server",
+                    client_id, client_ip
+                );
             }
             Some(_) => {
-                debug!("Skipping unregister for IP {} ({}): sender belongs to a newer connection",
-                       client_ip, client_id);
+                debug!(
+                    "Skipping unregister for IP {} ({}): sender belongs to a newer connection",
+                    client_ip, client_id
+                );
             }
             None => {
-                debug!("Unregister for IP {} ({}): no sender registered",
-                       client_ip, client_id);
+                debug!(
+                    "Unregister for IP {} ({}): no sender registered",
+                    client_ip, client_id
+                );
             }
         }
         Ok(())
@@ -376,7 +421,20 @@ impl TunServer {
         // First reclaim expired leases that have no active session
         self.reclaim_expired_leases().await;
 
-        match self.ip_pool.allocate(client_id) {
+        // Sticky only when the previous session is gone: a second
+        // CONCURRENT connection on one identity must get its own
+        // address, never the live session's (task: two simultaneous
+        // clients on one account were both handed 10.200.0.3).
+        let sticky_is_live = match self.ip_pool.lease_of(client_id) {
+            Some(ip) => self.client_senders.read().await.contains_key(&ip),
+            None => false,
+        };
+        let allocated = if sticky_is_live {
+            self.ip_pool.allocate_fresh(client_id)
+        } else {
+            self.ip_pool.allocate(client_id)
+        };
+        match allocated {
             Some(ip) => {
                 debug!("Allocated IP {} to client {}", ip, client_id);
                 Ok(ip)
@@ -546,7 +604,6 @@ impl TunServer {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,38 +631,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_unregister_does_not_evict_new_connection() {
+    async fn concurrent_sessions_of_one_identity_get_distinct_ips() {
+        // Regression for the duplicate-IP bug: a second connection on
+        // the same identity while the first session is LIVE must not
+        // be handed the live session's address.
         let ts = TunServer::new(&test_config()).unwrap();
-        let ip = ts.allocate_ip("ik:alice").await.unwrap();
+        let ip1 = ts.allocate_ip("ik:alice").await.unwrap();
+        let (tx1, _rx1) = mpsc::channel::<Vec<u8>>(1);
+        ts.register_client(ip1, tx1.clone()).await.unwrap();
 
-        let (tx_old, _rx_old) = mpsc::channel::<Vec<u8>>(1);
-        ts.register_client(ip, tx_old.clone()).await.unwrap();
-
-        // Fast reconnect: same identity reclaims the same IP and registers
-        // a new sender, overwriting the old registration.
         let ip2 = ts.allocate_ip("ik:alice").await.unwrap();
-        assert_eq!(ip, ip2);
-        let (tx_new, _rx_new) = mpsc::channel::<Vec<u8>>(1);
-        ts.register_client(ip, tx_new.clone()).await.unwrap();
-
-        // The OLD connection's teardown must not evict the new sender.
-        ts.unregister_client(ip, "ik:alice", &tx_old).await.unwrap();
+        assert_ne!(ip1, ip2, "a live session's IP is never reissued");
+        // The first session's downlink is untouched.
         {
             let senders = ts.client_senders.read().await;
-            let current = senders
-                .get(&ip)
-                .expect("new sender must survive stale unregister");
-            assert!(current.same_channel(&tx_new));
+            assert!(senders.get(&ip1).unwrap().same_channel(&tx1));
         }
+        let (tx2, _rx2) = mpsc::channel::<Vec<u8>>(1);
+        ts.register_client(ip2, tx2.clone()).await.unwrap();
 
-        // The lease must survive too: a third connect still gets the same IP.
-        let ip3 = ts.allocate_ip("ik:alice").await.unwrap();
-        assert_eq!(ip, ip3);
+        // The older session ends: its sender is removed, the newer one
+        // stays, and no traffic can be delivered to the dead address.
+        ts.unregister_client(ip1, "ik:alice", &tx1).await.unwrap();
+        {
+            let senders = ts.client_senders.read().await;
+            assert!(!senders.contains_key(&ip1), "dead session's sender removed");
+            assert!(senders.get(&ip2).unwrap().same_channel(&tx2));
+        }
+    }
 
-        // The NEW connection's own teardown removes its registration.
-        ts.unregister_client(ip, "ik:alice", &tx_new).await.unwrap();
-        let senders = ts.client_senders.read().await;
-        assert!(!senders.contains_key(&ip));
+    #[tokio::test]
+    async fn reconnect_after_a_clean_teardown_keeps_the_sticky_ip() {
+        // No live sender: a reconnecting identity reclaims its address.
+        let ts = TunServer::new(&test_config()).unwrap();
+        let ip1 = ts.allocate_ip("ik:alice").await.unwrap();
+        let (tx1, _rx1) = mpsc::channel::<Vec<u8>>(1);
+        ts.register_client(ip1, tx1.clone()).await.unwrap();
+        ts.unregister_client(ip1, "ik:alice", &tx1).await.unwrap();
+
+        let ip2 = ts.allocate_ip("ik:alice").await.unwrap();
+        assert_eq!(ip1, ip2, "sticky across a reconnect gap");
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_pool_refuses_rather_than_reusing_a_live_address() {
+        let ts = TunServer::new(&test_config()).unwrap();
+        // /24: usable hosts are .2 through .253 — 252 leases.
+        let mut granted = 0;
+        for i in 0..300 {
+            match ts.allocate_ip(&format!("ik:{i}")).await {
+                Ok(_) => granted += 1,
+                Err(_) => break,
+            }
+        }
+        assert_eq!(granted, 252, "exactly the pool, then refusal");
+        // A refused allocation changed nothing: a new identity still fails.
+        assert!(ts.allocate_ip("ik:one-more").await.is_err());
     }
 
     #[tokio::test]
