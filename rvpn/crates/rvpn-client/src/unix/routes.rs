@@ -390,14 +390,34 @@ pub fn restore_from_state_file<O: NetOps>(state_path: &Path, make_ops: impl Fn(&
 /// session holds it (the restore would tear the live session's routes and
 /// DNS down). The pid is also recorded in the state file for operators.
 pub fn acquire_state_lock(state_path: &Path) -> Result<std::fs::File> {
+    // Root-only: a local user must not be able to hold the lock and stop
+    // rvpn from starting. The dir is 0700 and the file 0600 (flock works
+    // on a read-only fd, so permissive defaults would be a lock-out), and
+    // the file opens with O_NOFOLLOW like the state file.
+    unsafe {
+        if libc::geteuid() != 0 {
+            bail!("the instance lock requires root");
+        }
+    }
     let dir = state_path
         .parent()
         .with_context(|| format!("state path {} has no parent dir", state_path.display()))?;
     std::fs::create_dir_all(dir).with_context(|| format!("create state dir {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 0700 {}", dir.display()))?;
+    }
     let lock_path = dir.join("lock");
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = opts
         .open(&lock_path)
         .with_context(|| format!("open instance lock {}", lock_path.display()))?;
     #[cfg(unix)]
@@ -413,6 +433,40 @@ pub fn acquire_state_lock(state_path: &Path) -> Result<std::fs::File> {
         }
     }
     Ok(f)
+}
+
+/// Full restore from a carried DNS-only record: used when the loop
+/// exits WITHOUT a guard (a reconnect attempt failed and the retry
+/// never landed) but DNS and the floor are still held. Undo exactly what
+/// a stopped session would: restore DNS from the backup, remove the
+/// floor, release the pf token, remove the state file.
+pub fn restore_from_carried<O: NetOps>(ops: &O, carried: &DnsCarried, state_path: &Path) {
+    let backup = carried.backup.clone();
+    let mut state = State {
+        version: STATE_VERSION,
+        pid: std::process::id(),
+        relay_addrs: Vec::new(),
+        tun_name: String::new(),
+        gateway: Gateway {
+            ip: IpAddr::from([0, 0, 0, 0]),
+            iface: String::new(),
+        },
+        dns_backup: backup,
+        dns_we_set: carried.dns_we_set.clone(),
+        covering_installed: Vec::new(),
+        host_routes_installed: Vec::new(),
+        has_v6_lease: false,
+        gateway_v6: None,
+        floor_installed: true,
+        floor_token: carried.floor_token,
+    };
+    let _ = ops.restore_dns(&state.dns_backup, &state.dns_we_set);
+    state.floor_installed = false;
+    let _ = ops.remove_floor();
+    if carried.floor_token != 0 {
+        let _ = ops.release_floor(carried.floor_token);
+    }
+    let _ = std::fs::remove_file(state_path);
 }
 
 /// Startup cleanup: ALWAYS remove our own blocking floor by name

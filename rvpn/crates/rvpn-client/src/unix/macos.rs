@@ -82,6 +82,54 @@ fn run_stdin(argv: &[&str], input: &str) -> Result<String> {
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
+/// run() variant returning STDERR: `pfctl -E` prints the enable token
+/// on stderr, not stdout.
+fn run_stderr(argv: &[&str]) -> Result<String> {
+    let (bin, args) = argv.split_first().context("empty argv")?;
+    let out = Command::new(bin)
+        .args(args)
+        .output()
+        .with_context(|| format!("run {}", bin))?;
+    if !out.status.success() {
+        bail!(
+            "{} failed with status {}: {}",
+            bin,
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stderr).to_string())
+}
+
+/// The blocking-floor ruleset. Pass rules come FIRST (quick), so the
+/// block at the end only catches what is not already passed; DHCP
+/// renewals and IPv6 neighbour discovery are passed, or a long session
+/// loses its lease or its v6 gateway. All other LAN traffic is blocked
+/// while connected (deliberate). Kept as a pure function so tests can
+/// assert the exact generated text.
+fn floor_rules(relays: &[IpAddr], tun_name: &str) -> String {
+    let mut rules = String::new();
+    rules.push_str("# rvpn blocking floor — managed by the client; do not edit.\n");
+    rules.push_str("pass out quick on lo0 inet all\n");
+    rules.push_str("pass out quick on lo0 inet6 all\n");
+    rules.push_str(&format!("pass out quick on {} inet all\n", tun_name));
+    rules.push_str(&format!("pass out quick on {} inet6 all\n", tun_name));
+    rules.push_str("pass out quick inet proto udp from any port 68 to any port 67\n");
+    rules.push_str("pass out quick inet6 proto udp from any port 546 to any port 547\n");
+    rules.push_str("pass out quick inet6 to fe80::/10\n");
+    // pf's icmp6-type names are neighbrsol/neighbradv (NOT neighborsol/
+    // neighboradv — those do not parse).
+    rules.push_str(
+        "pass out quick inet6 proto ipv6-icmp icmp6-type { routersol, routeradv, neighbrsol, neighbradv }\n",
+    );
+    for relay in relays {
+        let family = if relay.is_ipv4() { "inet" } else { "inet6" };
+        rules.push_str(&format!("pass out quick {} to {}\n", family, relay));
+    }
+    rules.push_str("block return out quick inet all\n");
+    rules.push_str("block return out quick inet6 all\n");
+    rules
+}
 
 impl NetOps for MacOsOps {
     fn default_gateway(&self) -> Result<Gateway> {
@@ -363,44 +411,56 @@ impl NetOps for MacOsOps {
     /// noted in the PR body. The ruleset is loaded atomically from stdin
     /// and verified afterwards.
     fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64> {
-        let mut rules = String::new();
-        rules.push_str("# rvpn blocking floor — managed by the client; do not edit.\n");
-        rules.push_str("pass out quick on lo0 inet all\n");
-        rules.push_str("pass out quick on lo0 inet6 all\n");
-        rules.push_str(&format!("pass out quick on {} inet all\n", tun_name));
-        rules.push_str(&format!("pass out quick on {} inet6 all\n", tun_name));
-        // DHCP renewals keep working during the session.
-        rules.push_str("pass out quick inet proto udp from any port 68 to any port 67\n");
-        rules.push_str("pass out quick inet6 proto udp from any port 546 to any port 547\n");
-        // IPv6 neighbour discovery + link-local, or the v6 gateway dies.
-        rules.push_str("pass out quick inet6 to fe80::/10\n");
-        rules.push_str(
-            "pass out quick inet6 proto ipv6-icmp icmp6-type { routersol, routeradv, neighborsol, neighboradv }\n",
-        );
-        for relay in relays {
-            let family = if relay.is_ipv4() { "inet" } else { "inet6" };
-            rules.push_str(&format!("pass out quick {} to {}\n", family, relay));
-        }
-        rules.push_str("block return out quick inet all\n");
-        rules.push_str("block return out quick inet6 all\n");
+        let rules = floor_rules(relays, tun_name);
         run_stdin(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-f", "-"], &rules)?;
+        // S-c: the MAIN ruleset must actually evaluate our anchor. A
+        // custom or flushed pf.conf without the com.apple/* wildcard
+        // reference leaves the floor silently inert while we report
+        // fail-closed — refuse instead.
+        let main_rules = run(&["/sbin/pfctl", "-sr"])?;
+        if !main_rules.contains("anchor \"com.apple/*\"") {
+            // S-d: the load already succeeded — remove what we installed
+            // so a refused connect never leaves an unrecorded block.
+            let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
+            bail!(
+                "main pf ruleset does not evaluate anchor com.apple/* — refusing to install the floor"
+            );
+        }
         // Verify: the anchor must actually carry our rules afterwards.
         let shown = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-sr"])?;
         if !shown.contains("block return out quick inet all") {
+            let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
             bail!("pf floor verify failed: com.apple/rvpn shows no block rule");
         }
         // Enable pf if it is not already running and return the token WE
         // created (0 when pf was already enabled — the token belongs to
-        // whoever enabled it and must not be released by us). The token is
-        // persisted by the caller in the state file and released on
+        // whoever enabled it and must not be released by us). The token
+        // is persisted by the caller in the state file and released on
         // restore with pfctl -X.
+        // B3: `pfctl -E` prints the token on STDERR, not stdout, and
+        // `pfctl -s info` has no token line — capture it here directly.
         let info = run(&["/sbin/pfctl", "-s", "info"])?;
         if !info.contains("Status: Enabled") {
-            run(&["/sbin/pfctl", "-E"])?;
-            self.pf_enable_token()
+            let enable_out = run_stderr(&["/sbin/pfctl", "-E"])?;
+            let token = enable_out
+                .lines()
+                .find_map(|l| {
+                    l.trim()
+                        .strip_prefix("Token")
+                        .map(|t| t.trim().trim_start_matches(':').trim().to_string())
+                })
+                .and_then(|t| t.parse::<u64>().ok())
+                .unwrap_or(0);
+            Ok(token)
         } else {
             Ok(0)
         }
+    }
+
+    /// Release the pf enable token captured when WE enabled pf.
+    fn release_floor(&self, token: u64) -> Result<()> {
+        run(&["/sbin/pfctl", "-X", &token.to_string()])?;
+        Ok(())
     }
 
     fn remove_floor(&self) -> Result<()> {
@@ -461,4 +521,57 @@ fn get_dns_servers(service: &str) -> Result<Option<Vec<IpAddr>>> {
         return Ok(None);
     }
     Ok(Some(ips))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins the exact generated ruleset text: pf silently refuses rules
+    /// it cannot parse, and the install path's only caller-visible signal
+    /// is pfctl's exit status. Notably: pf's icmp6-type names are
+    /// neighbrsol/neighbradv (checked against /sbin/pfctl on a real Mac).
+    #[test]
+    fn floor_rules_parse_shape() {
+        let rules = floor_rules(
+            &[
+                IpAddr::from([203, 0, 113, 7]),
+                IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]),
+            ],
+            "utun5",
+        );
+        // Pass rules FIRST, block LAST — the block must be the final two
+        // lines or the passes never match.
+        let lines: Vec<&str> = rules.lines().collect();
+        assert_eq!(lines[lines.len() - 2], "block return out quick inet all");
+        assert_eq!(lines[lines.len() - 1], "block return out quick inet6 all");
+        assert!(lines.iter().any(|l| *l == "pass out quick on lo0 inet all"));
+        assert!(
+            lines
+                .iter()
+                .any(|l| *l == "pass out quick on utun5 inet all")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| *l == "pass out quick on utun5 inet6 all")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| *l == "pass out quick inet proto udp from any port 68 to any port 67")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| *l == "pass out quick inet6 to fe80::/10")
+        );
+        // The icmp6-type names pf actually parses.
+        assert!(rules.contains("neighbrsol"), "{rules}");
+        assert!(rules.contains("neighbradv"), "{rules}");
+        assert!(!rules.contains("neighborsol"), "{rules}");
+        assert!(!rules.contains("neighboradv"), "{rules}");
+        assert!(rules.contains("pass out quick inet to 203.0.113.7"));
+        assert!(rules.contains("pass out quick inet6 to 2001:db8::1"));
+    }
 }

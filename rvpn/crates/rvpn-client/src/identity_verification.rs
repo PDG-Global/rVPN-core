@@ -18,7 +18,7 @@ use tracing::{error, info, warn};
 use std::os::unix::fs::OpenOptionsExt;
 
 use rvpn_core::crypto::X3DHPublicBundle;
-use rvpn_core::identity_pin::{encode_identity_pin, pins_match, ParsedPin};
+use rvpn_core::identity_pin::{ParsedPin, encode_identity_pin, pins_match};
 
 /// Resolve the server's identity-X25519 key for X3DH from a ServerHello,
 /// mirroring the mobile client's rules (`rvpn-mobile/src/server_hello.rs`):
@@ -137,7 +137,7 @@ impl KnownHosts {
             Ok(content) => content,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => {
-                return Err(e).context(format!("Failed to read known hosts file: {:?}", path))
+                return Err(e).context(format!("Failed to read known hosts file: {:?}", path));
             }
         };
 
@@ -480,8 +480,8 @@ mod tests {
             identity_key_version: 1,
             rotation_signature: None,
             identity_x25519_signature: None,
-           capabilities: 0,
-}
+            capabilities: 0,
+        }
     }
 
     fn signed_disk_bundle() -> X3DHPublicBundle {

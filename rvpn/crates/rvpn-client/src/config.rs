@@ -5,10 +5,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(target_os = "android"))]
-use rvpn_tls::TlsFingerprint;
 #[cfg(target_os = "android")]
 use crate::tls_fingerprint_stub::TlsFingerprint;
+#[cfg(not(target_os = "android"))]
+use rvpn_tls::TlsFingerprint;
 
 /// Main client configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -723,9 +723,9 @@ fn default_dns_proxy_listen() -> String {
 
 fn default_dns_proxy_nameservers() -> Vec<String> {
     vec![
-        "223.5.5.5:53".to_string(),   // AliDNS (China — fastest for CN users)
-        "1.1.1.1:53".to_string(),     // CloudFlare
-        "8.8.8.8:53".to_string(),     // Google
+        "223.5.5.5:53".to_string(), // AliDNS (China — fastest for CN users)
+        "1.1.1.1:53".to_string(),   // CloudFlare
+        "8.8.8.8:53".to_string(),   // Google
     ]
 }
 
@@ -764,14 +764,17 @@ ips     = ["8.8.8.8/32", "1.1.1.1"]
         assert_eq!(cfg.server_address, "wss://hk.example.com");
         assert_eq!(cfg.extra_servers.len(), 1);
         assert_eq!(cfg.extra_servers[0].name, "sg");
-        assert_eq!(
-            cfg.extra_servers[0].address,
-            "wss://sg.example.com"
-        );
+        assert_eq!(cfg.extra_servers[0].address, "wss://sg.example.com");
 
         let sg = cfg.routing.get("sg").expect("routing.sg block present");
-        assert_eq!(sg.domains, vec!["google.com".to_string(), "*.google.com".to_string()]);
-        assert_eq!(sg.ips, vec!["8.8.8.8/32".to_string(), "1.1.1.1".to_string()]);
+        assert_eq!(
+            sg.domains,
+            vec!["google.com".to_string(), "*.google.com".to_string()]
+        );
+        assert_eq!(
+            sg.ips,
+            vec!["8.8.8.8/32".to_string(), "1.1.1.1".to_string()]
+        );
     }
 
     #[test]

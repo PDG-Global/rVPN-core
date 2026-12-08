@@ -117,7 +117,6 @@ fn run_stdin(argv: &[&str], input: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-
 /// Which DNS mechanism the system offers. resolvectl wins when both exist.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum DnsMechanism {
@@ -400,7 +399,13 @@ impl NetOps for LinuxOps {
     fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64> {
         let nft = bin(NFT_CANDIDATES)?;
         let mut rules = String::new();
-        rules.push_str("destroy table inet rvpn_floor\n");
+        // `destroy` needs nft >=1.0.7 and kernel >=6.3 (Ubuntu 22.04,
+        // Debian 12 and RHEL 9 do not have it) — use the portable idiom:
+        // add (a no-op when the table exists), delete (clears the old
+        // contents), then redeclare the full table, all in one atomic
+        // -f - transaction.
+        rules.push_str("add table inet rvpn_floor\n");
+        rules.push_str("delete table inet rvpn_floor\n");
         rules.push_str("table inet rvpn_floor {\n");
         rules.push_str("    chain output {\n");
         rules.push_str("        type filter hook output priority 0; policy drop;\n");
@@ -437,13 +442,20 @@ impl NetOps for LinuxOps {
 
     fn resolves_via_tun(&self, addr: IpAddr, tun_name: &str) -> Result<bool> {
         let family = if addr.is_ipv6() { "-6" } else { "-4" };
-        let out = run(&[
+        let out = match run(&[
             bin(IP_CANDIDATES)?,
             family,
             "route",
             "get",
             &addr.to_string(),
-        ])?;
+        ]) {
+            Ok(o) => o,
+            // A blackholed destination (the no-lease v6 covering route)
+            // makes `ip route get` fail with EINVAL — that IS the
+            // blackhole working, i.e. "not via the tun", not a probe
+            // failure.
+            Err(_) => return Ok(false),
+        };
         for tok in out.split_whitespace().collect::<Vec<_>>().windows(2) {
             if tok[0] == "dev" {
                 return Ok(tok[1] == tun_name);

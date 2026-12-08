@@ -17,8 +17,8 @@
 // Public API elements may not all be used yet - they're provided for comprehensive instrumentation
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::info;
@@ -36,12 +36,12 @@ impl Default for HistogramConfig {
         // 10us, 50us, 100us, 250us, 500us, 1ms, 2.5ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s
         Self {
             buckets: vec![
-                10, 50, 100, 250, 500,      // Sub-millisecond
-                1_000, 2_500, 5_000,        // Milliseconds
-                10_000, 25_000, 50_000,     // Tens of milliseconds
-                100_000, 250_000, 500_000,  // Hundreds of milliseconds
-                1_000_000, 2_500_000, 5_000_000, // Seconds
-                10_000_000,                 // 10 seconds
+                10, 50, 100, 250, 500, // Sub-millisecond
+                1_000, 2_500, 5_000, // Milliseconds
+                10_000, 25_000, 50_000, // Tens of milliseconds
+                100_000, 250_000, 500_000, // Hundreds of milliseconds
+                1_000_000, 2_500_000, 5_000_000,  // Seconds
+                10_000_000, // 10 seconds
             ],
         }
     }
@@ -410,10 +410,14 @@ impl ThroughputMetrics {
 
         // Update last values for next calculation
         *self.last_update.write().await = now;
-        self.last_bytes_sent.store(current_bytes_sent, Ordering::Relaxed);
-        self.last_bytes_received.store(current_bytes_received, Ordering::Relaxed);
-        self.last_messages_sent.store(current_messages_sent, Ordering::Relaxed);
-        self.last_messages_received.store(current_messages_received, Ordering::Relaxed);
+        self.last_bytes_sent
+            .store(current_bytes_sent, Ordering::Relaxed);
+        self.last_bytes_received
+            .store(current_bytes_received, Ordering::Relaxed);
+        self.last_messages_sent
+            .store(current_messages_sent, Ordering::Relaxed);
+        self.last_messages_received
+            .store(current_messages_received, Ordering::Relaxed);
 
         ThroughputRates {
             bytes_sent_per_sec: if elapsed_secs > 0.0 {
@@ -1141,7 +1145,7 @@ pub struct MetricsSnapshot {
     pub connection_health: ConnectionHealth,
     /// Connection uptime in seconds
     pub connection_uptime_secs: u64,
-    
+
     // Throughput
     /// Total bytes sent
     pub bytes_sent_total: u64,
@@ -1159,7 +1163,7 @@ pub struct MetricsSnapshot {
     pub messages_sent_per_sec: f64,
     /// Current messages received per second
     pub messages_received_per_sec: f64,
-    
+
     // Latency (in microseconds)
     /// DNS lookup latency p50
     pub dns_lookup_p50_us: u64,
@@ -1181,7 +1185,7 @@ pub struct MetricsSnapshot {
     pub routing_decision_p50_us: u64,
     /// Routing decision latency p99
     pub routing_decision_p99_us: u64,
-    
+
     // Resource usage
     /// Active SOCKS5 connections
     pub active_connections: u64,
@@ -1191,7 +1195,7 @@ pub struct MetricsSnapshot {
     pub reorder_buffer_depth: u64,
     /// Memory usage in bytes
     pub memory_usage_bytes: u64,
-    
+
     // Errors
     /// Total error count
     pub total_errors: u64,
@@ -1205,7 +1209,7 @@ pub struct MetricsSnapshot {
     pub routing_errors: u64,
     /// Timeout errors
     pub timeout_errors: u64,
-    
+
     // Crypto performance
     /// Total encryption operations
     pub encrypt_count: u64,
@@ -1217,7 +1221,7 @@ pub struct MetricsSnapshot {
     pub avg_decrypt_time_us: f64,
     /// Messages skipped (ratchet gaps)
     pub messages_skipped: u64,
-    
+
     // SOCKS5
     /// Total SOCKS5 connections
     pub socks5_connections_total: u64,
@@ -1227,13 +1231,13 @@ pub struct MetricsSnapshot {
     pub socks5_connections_bypassed: u64,
     /// SOCKS5 connections blocked
     pub socks5_connections_blocked: u64,
-    
+
     // DNS
     /// DNS lookup hit rate (0.0 to 1.0)
     pub dns_cache_hit_rate: f64,
     /// DNS cache size
     pub dns_cache_size: u64,
-    
+
     // Split tunnel
     /// Total routing decisions
     pub routing_decisions_total: u64,
@@ -1243,7 +1247,7 @@ pub struct MetricsSnapshot {
     pub routing_decisions_bypass: u64,
     /// Routing decisions to block
     pub routing_decisions_block: u64,
-    
+
     // Legacy fields for backward compatibility with stats.rs
     /// Messages sent (alias for messages_sent_total)
     pub messages_sent: u64,
@@ -1267,35 +1271,35 @@ pub struct MetricsSnapshot {
 pub struct Metrics {
     // Core throughput metrics
     pub throughput: ThroughputMetrics,
-    
+
     // Latency metrics for all operations
     pub latency: LatencyMetrics,
-    
+
     // Resource utilization
     pub resources: ResourceMetrics,
-    
+
     // Error tracking
     pub errors: ErrorMetrics,
-    
+
     // Crypto performance
     pub crypto: CryptoMetrics,
-    
+
     // SOCKS5 proxy metrics
     pub socks5: Socks5Metrics,
-    
+
     // DNS resolver metrics
     pub dns: DnsMetrics,
-    
+
     // Split tunnel metrics
     pub split_tunnel: SplitTunnelMetrics,
-    
+
     // WebSocket metrics
     pub websocket: WebSocketMetrics,
-    
+
     // Connection health
     connection_health: RwLock<ConnectionHealth>,
     connection_start: RwLock<Option<Instant>>,
-    
+
     // Legacy fields for backward compatibility
     messages_received: AtomicU64,
     messages_sent: AtomicU64,
@@ -1334,7 +1338,7 @@ impl Metrics {
     }
 
     // Legacy API methods for backward compatibility
-    
+
     /// Increment messages received counter (legacy)
     pub fn increment_messages_received(&self) {
         self.messages_received.fetch_add(1, Ordering::Relaxed);
@@ -1358,7 +1362,8 @@ impl Metrics {
 
     /// Set current reorder buffer depth (legacy)
     pub fn set_reorder_buffer_depth(&self, depth: usize) {
-        self.reorder_buffer_depth.store(depth as u64, Ordering::Relaxed);
+        self.reorder_buffer_depth
+            .store(depth as u64, Ordering::Relaxed);
         self.resources.reorder_buffer_depth.set(depth as u64);
     }
 
@@ -1375,13 +1380,13 @@ impl Metrics {
     /// Set connection health status
     pub async fn set_connection_health(&self, health: ConnectionHealth) {
         let mut current = self.connection_health.write().await;
-        
+
         // Track connection start time
         if health == ConnectionHealth::Connected && *current != ConnectionHealth::Connected {
             let mut start = self.connection_start.write().await;
             *start = Some(Instant::now());
         }
-        
+
         *current = health;
     }
 
@@ -1428,13 +1433,13 @@ impl Metrics {
     pub async fn snapshot(&self) -> MetricsSnapshot {
         // Calculate throughput rates
         let rates = self.throughput.rates().await;
-        
+
         // Update WebSocket connection duration
         self.websocket.update_connection_duration().await;
-        
+
         // Update memory usage
         self.resources.update_memory_usage();
-        
+
         // Calculate uptime
         let uptime_secs = if let Some(start) = *self.connection_start.read().await {
             start.elapsed().as_secs()
@@ -1446,7 +1451,7 @@ impl Metrics {
             timestamp: chrono::Utc::now(),
             connection_health: *self.connection_health.read().await,
             connection_uptime_secs: uptime_secs,
-            
+
             // Throughput
             bytes_sent_total: self.throughput.bytes_sent.get(),
             bytes_received_total: self.throughput.bytes_received.get(),
@@ -1456,7 +1461,7 @@ impl Metrics {
             bytes_received_per_sec: rates.bytes_received_per_sec,
             messages_sent_per_sec: rates.messages_sent_per_sec,
             messages_received_per_sec: rates.messages_received_per_sec,
-            
+
             // Latency
             dns_lookup_p50_us: self.latency.dns_lookup.percentile(50.0),
             dns_lookup_p99_us: self.latency.dns_lookup.percentile(99.0),
@@ -1468,44 +1473,47 @@ impl Metrics {
             websocket_send_p99_us: self.latency.websocket_send.percentile(99.0),
             routing_decision_p50_us: self.latency.routing_decision.percentile(50.0),
             routing_decision_p99_us: self.latency.routing_decision.percentile(99.0),
-            
+
             // Resources
             active_connections: self.resources.active_connections.get(),
             active_proxy_connections: self.resources.active_proxy_connections.get(),
             reorder_buffer_depth: self.resources.reorder_buffer_depth.get(),
             memory_usage_bytes: self.resources.memory_usage_bytes.get(),
-            
+
             // Errors
             total_errors: self.errors.total_errors.get(),
             dns_errors: self.errors.dns_errors.get(),
-            crypto_errors: self.errors.crypto_encrypt_errors.get() + self.errors.crypto_decrypt_errors.get(),
-            websocket_errors: self.errors.websocket_send_errors.get() + self.errors.websocket_receive_errors.get() + self.errors.websocket_connection_errors.get(),
+            crypto_errors: self.errors.crypto_encrypt_errors.get()
+                + self.errors.crypto_decrypt_errors.get(),
+            websocket_errors: self.errors.websocket_send_errors.get()
+                + self.errors.websocket_receive_errors.get()
+                + self.errors.websocket_connection_errors.get(),
             routing_errors: self.errors.routing_errors.get(),
             timeout_errors: self.errors.timeout_errors.get(),
-            
+
             // Crypto
             encrypt_count: self.crypto.encrypt_count.get(),
             decrypt_count: self.crypto.decrypt_count.get(),
             avg_encrypt_time_us: self.crypto.avg_encrypt_time_us(),
             avg_decrypt_time_us: self.crypto.avg_decrypt_time_us(),
             messages_skipped: self.crypto.messages_skipped.get(),
-            
+
             // SOCKS5
             socks5_connections_total: self.socks5.connections_accepted.get(),
             socks5_connections_tunneled: self.socks5.connections_tunneled.get(),
             socks5_connections_bypassed: self.socks5.connections_bypassed.get(),
             socks5_connections_blocked: self.socks5.connections_blocked.get(),
-            
+
             // DNS
             dns_cache_hit_rate: self.dns.cache_hit_rate(),
             dns_cache_size: self.dns.cache_size.get(),
-            
+
             // Split tunnel
             routing_decisions_total: self.split_tunnel.decisions_total.get(),
             routing_decisions_tunnel: self.split_tunnel.decisions_tunnel.get(),
             routing_decisions_bypass: self.split_tunnel.decisions_bypass.get(),
             routing_decisions_block: self.split_tunnel.decisions_block.get(),
-            
+
             // Legacy fields for backward compatibility
             messages_sent: self.throughput.messages_sent.get(),
             messages_received: self.throughput.messages_received.get(),
@@ -1529,7 +1537,7 @@ impl Metrics {
         self.dns.reset();
         self.split_tunnel.reset();
         self.websocket.reset().await;
-        
+
         self.messages_received.store(0, Ordering::Relaxed);
         self.messages_sent.store(0, Ordering::Relaxed);
         self.decrypt_latency.reset();
@@ -1563,7 +1571,7 @@ impl Metrics {
     /// Log comprehensive metrics
     pub async fn log_comprehensive_metrics(&self) {
         let snapshot = self.snapshot().await;
-        
+
         info!(
             "=== R-VPN Performance Metrics ===\n\
             Connection: health={}, uptime={}s\n\
@@ -1623,7 +1631,10 @@ pub fn global_metrics() -> Option<Arc<Metrics>> {
 
 /// Start the metrics reporting task
 /// Logs metrics every `interval_secs` seconds
-pub fn start_metrics_reporting(metrics: Arc<Metrics>, interval_secs: u64) -> tokio::task::JoinHandle<()> {
+pub fn start_metrics_reporting(
+    metrics: Arc<Metrics>,
+    interval_secs: u64,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1664,8 +1675,13 @@ macro_rules! time_encrypt {
         let start = std::time::Instant::now();
         let result = $block;
         let elapsed = start.elapsed();
-        $metrics.latency.encryption.record(elapsed.as_micros() as u64);
-        $metrics.crypto.record_encryption(elapsed.as_micros() as u64);
+        $metrics
+            .latency
+            .encryption
+            .record(elapsed.as_micros() as u64);
+        $metrics
+            .crypto
+            .record_encryption(elapsed.as_micros() as u64);
         result
     }};
 }
@@ -1678,8 +1694,13 @@ macro_rules! time_decrypt_full {
         let result = $block;
         let elapsed = start.elapsed();
         $metrics.record_decrypt_latency(elapsed);
-        $metrics.latency.decryption.record(elapsed.as_micros() as u64);
-        $metrics.crypto.record_decryption(elapsed.as_micros() as u64);
+        $metrics
+            .latency
+            .decryption
+            .record(elapsed.as_micros() as u64);
+        $metrics
+            .crypto
+            .record_decryption(elapsed.as_micros() as u64);
         result
     }};
 }
@@ -1691,8 +1712,14 @@ macro_rules! time_dns_lookup {
         let start = std::time::Instant::now();
         let result = $block;
         let elapsed = start.elapsed();
-        $metrics.latency.dns_lookup.record(elapsed.as_micros() as u64);
-        $metrics.dns.record_lookup(result.is_ok() && elapsed.as_millis() < 1, elapsed.as_micros() as u64);
+        $metrics
+            .latency
+            .dns_lookup
+            .record(elapsed.as_micros() as u64);
+        $metrics.dns.record_lookup(
+            result.is_ok() && elapsed.as_millis() < 1,
+            elapsed.as_micros() as u64,
+        );
         result
     }};
 }
@@ -1704,7 +1731,10 @@ macro_rules! time_routing_decision {
         let start = std::time::Instant::now();
         let result = $block;
         let elapsed = start.elapsed();
-        $metrics.latency.routing_decision.record(elapsed.as_micros() as u64);
+        $metrics
+            .latency
+            .routing_decision
+            .record(elapsed.as_micros() as u64);
         result
     }};
 }
@@ -1716,8 +1746,13 @@ macro_rules! time_websocket_send {
         let start = std::time::Instant::now();
         let result = $block;
         let elapsed = start.elapsed();
-        $metrics.latency.websocket_send.record(elapsed.as_micros() as u64);
-        $metrics.websocket.record_send_latency(elapsed.as_micros() as u64);
+        $metrics
+            .latency
+            .websocket_send
+            .record(elapsed.as_micros() as u64);
+        $metrics
+            .websocket
+            .record_send_latency(elapsed.as_micros() as u64);
         result
     }};
 }
@@ -1729,41 +1764,49 @@ mod tests {
     #[test]
     fn test_histogram() {
         let hist = Histogram::new();
-        
+
         // Record many values to make percentiles more predictable
         for _ in 0..100 {
-            hist.record(500);   // 500us -> bucket 1 (500)
+            hist.record(500); // 500us -> bucket 1 (500)
         }
         for _ in 0..50 {
-            hist.record(1000);  // 1ms -> bucket 2 (1000)
+            hist.record(1000); // 1ms -> bucket 2 (1000)
         }
         for _ in 0..10 {
             hist.record(10000); // 10ms -> bucket 5 (10000)
         }
-        
+
         assert_eq!(hist.count(), 160);
         // p50 should be around 500-1000us range
         let p50 = hist.percentile(50.0);
-        assert!((100..=2000).contains(&p50), "p50 should be between 100-2000us, got {}", p50);
+        assert!(
+            (100..=2000).contains(&p50),
+            "p50 should be between 100-2000us, got {}",
+            p50
+        );
         // p99 should be in the higher buckets
         let p99 = hist.percentile(99.0);
         assert!(p99 >= 1000, "p99 should be >= 1000us, got {}", p99);
-        
+
         // Test average
         let avg = hist.average();
-        assert!(avg > 0 && avg < 10000, "average should be reasonable, got {}", avg);
+        assert!(
+            avg > 0 && avg < 10000,
+            "average should be reasonable, got {}",
+            avg
+        );
     }
 
     #[test]
     fn test_counter() {
         let counter = Counter::new();
-        
+
         counter.increment();
         counter.increment();
         counter.add(5);
-        
+
         assert_eq!(counter.get(), 7);
-        
+
         counter.reset();
         assert_eq!(counter.get(), 0);
     }
@@ -1771,19 +1814,19 @@ mod tests {
     #[test]
     fn test_gauge() {
         let gauge = Gauge::new();
-        
+
         gauge.set(100);
         assert_eq!(gauge.get(), 100);
-        
+
         gauge.increment();
         assert_eq!(gauge.get(), 101);
-        
+
         gauge.decrement();
         assert_eq!(gauge.get(), 100);
-        
+
         gauge.add(50);
         assert_eq!(gauge.get(), 150);
-        
+
         gauge.subtract(25);
         assert_eq!(gauge.get(), 125);
     }
@@ -1791,12 +1834,12 @@ mod tests {
     #[test]
     fn test_throughput_metrics() {
         let metrics = ThroughputMetrics::new();
-        
+
         metrics.record_bytes_sent(1000);
         metrics.record_bytes_received(2000);
         metrics.record_message_sent();
         metrics.record_message_received();
-        
+
         assert_eq!(metrics.bytes_sent.get(), 1000);
         assert_eq!(metrics.bytes_received.get(), 2000);
         assert_eq!(metrics.messages_sent.get(), 1);
@@ -1806,11 +1849,11 @@ mod tests {
     #[test]
     fn test_error_metrics() {
         let metrics = ErrorMetrics::new();
-        
+
         metrics.record_error(ErrorType::DnsResolution);
         metrics.record_error(ErrorType::CryptoEncryption);
         metrics.record_error(ErrorType::Timeout);
-        
+
         assert_eq!(metrics.total_errors.get(), 3);
         assert_eq!(metrics.dns_errors.get(), 1);
         assert_eq!(metrics.crypto_encrypt_errors.get(), 1);
@@ -1820,12 +1863,12 @@ mod tests {
     #[test]
     fn test_crypto_metrics() {
         let metrics = CryptoMetrics::new();
-        
+
         metrics.record_encryption(100);
         metrics.record_encryption(200);
         metrics.record_decryption(150);
         metrics.record_encrypt_error();
-        
+
         assert_eq!(metrics.encrypt_count.get(), 2);
         assert_eq!(metrics.decrypt_count.get(), 1);
         assert_eq!(metrics.encrypt_errors.get(), 1);
@@ -1836,11 +1879,11 @@ mod tests {
     #[test]
     fn test_dns_metrics() {
         let metrics = DnsMetrics::new();
-        
-        metrics.record_lookup(true, 500);  // cache hit
+
+        metrics.record_lookup(true, 500); // cache hit
         metrics.record_lookup(false, 10000); // cache miss
-        metrics.record_lookup(true, 600);  // cache hit
-        
+        metrics.record_lookup(true, 600); // cache hit
+
         assert_eq!(metrics.lookups_total.get(), 3);
         assert_eq!(metrics.cache_hits.get(), 2);
         assert_eq!(metrics.cache_misses.get(), 1);
@@ -1850,7 +1893,7 @@ mod tests {
     #[test]
     fn test_metrics_snapshot() {
         let metrics = Metrics::new();
-        
+
         // Simulate some activity
         metrics.increment_messages_received();
         metrics.increment_messages_sent();
@@ -1858,7 +1901,7 @@ mod tests {
         metrics.set_reorder_buffer_depth(10);
         metrics.increment_reorder_events();
         metrics.increment_dropped_messages(5);
-        
+
         // Note: snapshot() is async, so we can't easily test it here
         // but we can verify the individual components work
         assert_eq!(metrics.get_messages_received(), 1);
@@ -1871,20 +1914,33 @@ mod tests {
     #[tokio::test]
     async fn test_connection_health() {
         let metrics = Metrics::new();
-        
-        assert_eq!(metrics.get_connection_health().await, ConnectionHealth::Disconnected);
-        
-        metrics.set_connection_health(ConnectionHealth::Connected).await;
-        assert_eq!(metrics.get_connection_health().await, ConnectionHealth::Connected);
-        
-        metrics.set_connection_health(ConnectionHealth::Reconnecting).await;
-        assert_eq!(metrics.get_connection_health().await, ConnectionHealth::Reconnecting);
+
+        assert_eq!(
+            metrics.get_connection_health().await,
+            ConnectionHealth::Disconnected
+        );
+
+        metrics
+            .set_connection_health(ConnectionHealth::Connected)
+            .await;
+        assert_eq!(
+            metrics.get_connection_health().await,
+            ConnectionHealth::Connected
+        );
+
+        metrics
+            .set_connection_health(ConnectionHealth::Reconnecting)
+            .await;
+        assert_eq!(
+            metrics.get_connection_health().await,
+            ConnectionHealth::Reconnecting
+        );
     }
 
     #[test]
     fn test_histogram_stddev() {
         let hist = Histogram::new();
-        
+
         // Record values with known mean and stddev
         // Values: 100, 100, 100, 200, 200 (mean=140, stddev ~48.99)
         for _ in 0..3 {
@@ -1893,9 +1949,13 @@ mod tests {
         for _ in 0..2 {
             hist.record(200);
         }
-        
+
         let stddev = hist.stddev();
         // Should be approximately 49
-        assert!(stddev > 40 && stddev < 60, "stddev should be ~49, got {}", stddev);
+        assert!(
+            stddev > 40 && stddev < 60,
+            "stddev should be ~49, got {}",
+            stddev
+        );
     }
 }

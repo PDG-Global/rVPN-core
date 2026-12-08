@@ -845,7 +845,11 @@ fn render_chart(
     let _ = write!(
         svg,
         "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"#ffffff\" stroke=\"{}\" stroke-width=\"1\"/>",
-        pad_l, pad_t, w - 8.0 - pad_l, h - pad_t - pad_b, PLOT_BORDER
+        pad_l,
+        pad_t,
+        w - 8.0 - pad_l,
+        h - pad_t - pad_b,
+        PLOT_BORDER
     );
     svg.push_str(&axis.grid_and_labels(pad_t, baseline, h - 6.0, with_date));
     // y gridlines at 0 / mid / max
@@ -853,7 +857,11 @@ fn render_chart(
         let _ = write!(
             svg,
             "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{}\" stroke-width=\"1\"/>",
-            pad_l, y(v), w - 8.0, y(v), GRID
+            pad_l,
+            y(v),
+            w - 8.0,
+            y(v),
+            GRID
         );
         let _ = write!(
             svg,
@@ -1030,7 +1038,12 @@ fn mrtg_footer(in_pts: &[(f64, f64)], out_pts: &[(f64, f64)]) -> String {
          <tr><td class=\"in\">In</td><td>{}</td><td>{}</td><td>{}</td></tr>\
          <tr><td class=\"out\">Out</td><td>{}</td><td>{}</td><td>{}</td></tr>\
          </tbody></table>",
-        fmt_bps(ic), fmt_bps(ia), fmt_bps(im), fmt_bps(oc), fmt_bps(oa), fmt_bps(om)
+        fmt_bps(ic),
+        fmt_bps(ia),
+        fmt_bps(im),
+        fmt_bps(oc),
+        fmt_bps(oa),
+        fmt_bps(om)
     )
 }
 
@@ -1512,7 +1525,10 @@ mod tests {
         assert!(ip_allowed(&v4(192, 168, 10, 77), &allow));
         assert!(!ip_allowed(&v4(192, 168, 11, 1), &allow));
         assert!(!ip_allowed(&v4(8, 8, 8, 8), &allow));
-        assert!(ip_allowed(&std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), &allow));
+        assert!(ip_allowed(
+            &std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            &allow
+        ));
         assert!(!ip_allowed(&"2606:4700::1".parse().unwrap(), &allow));
     }
 

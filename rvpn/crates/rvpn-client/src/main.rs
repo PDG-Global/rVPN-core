@@ -564,7 +564,6 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     // root-owned and not group/world-writable (checked in read_state);
     // restore is only performed when we are root, since route/networksetup
     // mutations need it.
-    #[cfg(target_os = "macos")]
     // Take the instance lock BEFORE any startup restore, and hold it
     // for the process life — a second instance's crash-restore would tear
     // the live session's routes and DNS down. `_instance_lock` must stay
@@ -723,6 +722,10 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
 
     // Optionally start the stats dashboard (exits with the shutdown signal)
     start_dashboard(&config, Some(shutdown_rx.clone())).await;
+
+    // Deferred give-up error: set inside the loop, returned after the
+    // stranded-state cleanup below has run.
+    let mut give_up_err: Option<anyhow::Error> = None;
 
     // Main reconnection loop
     loop {
@@ -1385,11 +1388,12 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     // networking.
                     #[cfg(windows)]
                     park_for_disconnect_if_blocked(service_blocks_held, &shutdown_rx).await;
-                    return Err(anyhow::anyhow!(
+                    give_up_err = Some(anyhow::anyhow!(
                         "Tunnel disconnected after {} reconnection attempts: {:#}",
                         MAX_RECONNECT_ATTEMPTS,
                         e
                     ));
+                    break;
                 }
 
                 let delay = retry_delay(reconnect_attempts);
@@ -1410,6 +1414,28 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         }
     }
 
+    // Unix: a loop exit WITHOUT a route guard but WITH a carried DNS
+    // record means a reconnect attempt failed and the retry never landed —
+    // DNS is still pointed at the tunnel and the blocking floor is still
+    // loaded. Restore from the state file (rewritten DNS-only by the
+    // failed attempt's rollback), so stopping during the gap never
+    // strands the block or the tunnel DNS across a reboot.
+    #[cfg(unix)]
+    if unix_route_guard.is_none() && dns_carried.is_some() {
+        tracing::warn!(
+            "exiting with DNS and the blocking floor still held from a failed reconnect — restoring"
+        );
+        #[cfg(target_os = "macos")]
+        crate::unix::routes::restore_from_state_file(&crate::unix::routes::state_path(), |_| {
+            crate::unix::macos::MacOsOps
+        });
+        #[cfg(target_os = "linux")]
+        crate::unix::routes::restore_from_state_file(&crate::unix::routes::state_path(), |state| {
+            crate::unix::linux::LinuxOps::new(state.tun_name.clone())
+        });
+        dns_carried = None;
+    }
+
     // Windows: the session's WFP filters are service-owned and non-dynamic
     // — they survive this process — so a clean exit must ask the service
     // to remove them. A failure leaves the machine fail closed (offline)
@@ -1417,6 +1443,9 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     #[cfg(windows)]
     service_disconnect_if_held(service_blocks_held);
     info!("TUN mode shutdown complete");
+    if let Some(e) = give_up_err {
+        return Err(e);
+    }
     Ok(())
 }
 

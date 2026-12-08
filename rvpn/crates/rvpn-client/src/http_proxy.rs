@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
@@ -22,14 +22,14 @@ use tracing::{debug, info, warn};
 use rvpn_core::crypto::{IdentityKey, X3DHPublicBundle};
 
 use crate::config::{ClientConfig, HttpProxyConfig, ServerIdentityConfig, Socks5Mode};
+use crate::dns_cache::DnsResolver;
 use crate::proxy_common::{self, ProxyHandle};
 use crate::router::Router;
 use crate::server_pool::ServerPool;
-use crate::split_tunnel::{RoutingDecision, SplitTunnel};
-use rvpn_tls::TlsFingerprint;
 use crate::socks5_tunnel::Socks5Tunnel;
-use crate::dns_cache::DnsResolver;
+use crate::split_tunnel::{RoutingDecision, SplitTunnel};
 use crate::tunnel_pool::TunnelPools;
+use rvpn_tls::TlsFingerprint;
 
 /// HTTP/HTTPS Proxy server
 pub struct HttpProxy {
@@ -141,16 +141,8 @@ impl HttpProxy {
 
             let auth_config = if self.http_config.auth_enabled {
                 Some(AuthConfig {
-                    username: self
-                        .http_config
-                        .auth_username
-                        .clone()
-                        .unwrap_or_default(),
-                    password: self
-                        .http_config
-                        .auth_password
-                        .clone()
-                        .unwrap_or_default(),
+                    username: self.http_config.auth_username.clone().unwrap_or_default(),
+                    password: self.http_config.auth_password.clone().unwrap_or_default(),
                 })
             } else {
                 None
@@ -221,7 +213,10 @@ async fn handle_connection(
 
         let parts: Vec<&str> = request_line.splitn(3, ' ').collect();
         if parts.len() < 3 {
-            return Err(anyhow::anyhow!("Invalid HTTP request line: {}", request_line));
+            return Err(anyhow::anyhow!(
+                "Invalid HTTP request line: {}",
+                request_line
+            ));
         }
 
         let method = parts[0];
@@ -339,7 +334,8 @@ async fn handle_http_forward(
     proxy: &ProxyHandle,
 ) -> Result<bool> {
     // Extract host, port, path from URI or Host header
-    let (target_host, target_port, path) = if let Some(without_scheme) = uri.strip_prefix("http://") {
+    let (target_host, target_port, path) = if let Some(without_scheme) = uri.strip_prefix("http://")
+    {
         let (authority, path) = without_scheme
             .split_once('/')
             .map(|(a, p)| (a, format!("/{}", p)))
@@ -394,7 +390,9 @@ async fn handle_http_forward(
             info!("Blocking ad/tracker HTTP: {}:{}", target_host, target_port);
             let socket = reader.get_mut();
             let _ = socket
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             return Ok(true);
         }
@@ -409,7 +407,7 @@ async fn handle_http_forward(
                 target.write_all(b).await?;
             }
             crate::dashboard::record_bytes_up(
-                (request.len() + body.as_ref().map_or(0, |b| b.len())) as u64
+                (request.len() + body.as_ref().map_or(0, |b| b.len())) as u64,
             );
 
             let socket = reader.get_mut();
@@ -526,10 +524,7 @@ async fn forward_through_mux_tunnel(
 
 /// Relay an HTTP response from target to client, handling Content-Length and chunked encoding.
 /// Unlike `tokio::io::copy`, this reads exactly one response and returns, so keep-alive works.
-async fn relay_http_response(
-    target: &mut TcpStream,
-    client: &mut TcpStream,
-) -> Result<()> {
+async fn relay_http_response(target: &mut TcpStream, client: &mut TcpStream) -> Result<()> {
     use tokio::io::AsyncBufReadExt;
 
     let mut target_buf = BufReader::new(&mut *target);

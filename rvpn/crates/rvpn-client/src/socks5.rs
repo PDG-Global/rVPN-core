@@ -25,19 +25,19 @@ use anyhow::{Context as _, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
-use tracing::{info, debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use rvpn_core::crypto::{IdentityKey, X3DHPublicBundle};
 
 use crate::config::{ClientConfig, ServerIdentityConfig, Socks5Config, Socks5Mode};
+use crate::dns_cache::DnsResolver;
 use crate::proxy_common::{self, ProxyHandle};
 use crate::router::Router;
 use crate::server_pool::ServerPool;
-use crate::split_tunnel::SplitTunnel;
-use rvpn_tls::TlsFingerprint;
 use crate::socks5_tunnel::Socks5Tunnel;
-use crate::dns_cache::DnsResolver;
+use crate::split_tunnel::SplitTunnel;
 use crate::tunnel_pool::TunnelPools;
+use rvpn_tls::TlsFingerprint;
 
 /// SOCKS5 Proxy server
 pub struct Socks5Proxy {
@@ -113,7 +113,9 @@ impl Socks5Proxy {
             let (dom, ip) = router.rule_count();
             info!(
                 "Multi-server routing: {} extra server(s), {} domain rule(s), {} IP rule(s)",
-                pool.extra_count(), dom, ip
+                pool.extra_count(),
+                dom,
+                ip
             );
         }
 
@@ -147,18 +149,24 @@ impl Socks5Proxy {
         ));
         dns_resolver.start_cleanup_task();
 
-        let split_tunnel = match SplitTunnel::new(config.split_tunnel.clone(), Arc::clone(&dns_resolver)).await {
-            Ok(st) => Arc::new(st),
-            Err(e) => {
-                warn!("Failed to initialize split tunnel: {}. Using disabled mode.", e);
-                Arc::new(SplitTunnel::disabled())
-            }
-        };
+        let split_tunnel =
+            match SplitTunnel::new(config.split_tunnel.clone(), Arc::clone(&dns_resolver)).await {
+                Ok(st) => Arc::new(st),
+                Err(e) => {
+                    warn!(
+                        "Failed to initialize split tunnel: {}. Using disabled mode.",
+                        e
+                    );
+                    Arc::new(SplitTunnel::disabled())
+                }
+            };
 
         if config.split_tunnel.enabled {
             let stats = split_tunnel.get_stats().await;
-            info!("Split tunnel enabled: {} bypass networks, {} bypass domains",
-                  stats.bypass_networks_count, stats.bypass_domains_count);
+            info!(
+                "Split tunnel enabled: {} bypass networks, {} bypass domains",
+                stats.bypass_networks_count, stats.bypass_domains_count
+            );
         } else {
             info!("Split tunnel disabled - all traffic will go through VPN");
         }
@@ -185,23 +193,50 @@ impl Socks5Proxy {
     }
 
     // Accessors for sharing pre-loaded resources with other components (e.g. DnsProxy, HttpProxy)
-    pub fn server_host(&self) -> &str { &self.server_host }
-    pub fn server_port(&self) -> u16 { self.server_port }
-    pub fn server_path(&self) -> &str { &self.server_path }
-    pub fn tls_fingerprint(&self) -> TlsFingerprint { self.tls_fingerprint }
+    pub fn server_host(&self) -> &str {
+        &self.server_host
+    }
+    pub fn server_port(&self) -> u16 {
+        self.server_port
+    }
+    pub fn server_path(&self) -> &str {
+        &self.server_path
+    }
+    pub fn tls_fingerprint(&self) -> TlsFingerprint {
+        self.tls_fingerprint
+    }
     #[allow(dead_code)]
-    pub fn sni_hostname(&self) -> Option<&str> { self.sni_hostname.as_deref() }
-    pub fn identity_key(&self) -> Arc<IdentityKey> { Arc::clone(&self.identity_key) }
-    pub fn server_bundle(&self) -> Arc<X3DHPublicBundle> { Arc::clone(&self.server_bundle) }
-    pub fn split_tunnel(&self) -> Arc<SplitTunnel> { Arc::clone(&self.split_tunnel) }
-    pub fn dns_resolver(&self) -> Arc<DnsResolver> { Arc::clone(&self.dns_resolver) }
-    pub fn mux_tunnel(&self) -> Arc<Mutex<Option<Arc<Socks5Tunnel>>>> { Arc::clone(&self.mux_tunnel) }
-    pub fn tunnel_pools(&self) -> Option<Arc<TunnelPools>> { self.tunnel_pools.clone() }
-    pub fn pool(&self) -> Arc<ServerPool> { Arc::clone(&self.pool) }
-    pub fn router(&self) -> Arc<Router> { Arc::clone(&self.router) }
+    pub fn sni_hostname(&self) -> Option<&str> {
+        self.sni_hostname.as_deref()
+    }
+    pub fn identity_key(&self) -> Arc<IdentityKey> {
+        Arc::clone(&self.identity_key)
+    }
+    pub fn server_bundle(&self) -> Arc<X3DHPublicBundle> {
+        Arc::clone(&self.server_bundle)
+    }
+    pub fn split_tunnel(&self) -> Arc<SplitTunnel> {
+        Arc::clone(&self.split_tunnel)
+    }
+    pub fn dns_resolver(&self) -> Arc<DnsResolver> {
+        Arc::clone(&self.dns_resolver)
+    }
+    pub fn mux_tunnel(&self) -> Arc<Mutex<Option<Arc<Socks5Tunnel>>>> {
+        Arc::clone(&self.mux_tunnel)
+    }
+    pub fn tunnel_pools(&self) -> Option<Arc<TunnelPools>> {
+        self.tunnel_pools.clone()
+    }
+    pub fn pool(&self) -> Arc<ServerPool> {
+        Arc::clone(&self.pool)
+    }
+    pub fn router(&self) -> Arc<Router> {
+        Arc::clone(&self.router)
+    }
 
     pub async fn run(&self) -> Result<()> {
-        let listener = TcpListener::bind(self.listen_addr).await
+        let listener = TcpListener::bind(self.listen_addr)
+            .await
             .with_context(|| format!("Failed to bind SOCKS5 proxy to {}", self.listen_addr))?;
 
         info!("SOCKS5 proxy listening on {}", self.listen_addr);
@@ -289,7 +324,10 @@ async fn socks5_handshake(socket: &mut TcpStream) -> Result<String> {
     let nmethods = buf[1] as usize;
 
     if version != 0x05 {
-        return Err(anyhow::anyhow!("Invalid SOCKS version: expected 5, got {}", version));
+        return Err(anyhow::anyhow!(
+            "Invalid SOCKS version: expected 5, got {}",
+            version
+        ));
     }
 
     // Read methods
@@ -306,8 +344,13 @@ async fn socks5_handshake(socket: &mut TcpStream) -> Result<String> {
     let atyp = header[3];
 
     if cmd != 0x01 {
-        socket.write_all(&[0x05, 0x07, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]).await?;
-        return Err(anyhow::anyhow!("Only CONNECT command supported, got {}", cmd));
+        socket
+            .write_all(&[0x05, 0x07, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+            .await?;
+        return Err(anyhow::anyhow!(
+            "Only CONNECT command supported, got {}",
+            cmd
+        ));
     }
 
     let target = match atyp {
@@ -329,11 +372,17 @@ async fn socks5_handshake(socket: &mut TcpStream) -> Result<String> {
             let mut addr = [0u8; 16];
             socket.read_exact(&mut addr).await?;
             let _port = read_port(socket).await?;
-            socket.write_all(&[0x05, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]).await?;
-            return Err(anyhow::anyhow!("IPv6 address type not supported (server has no IPv6 upstream)"));
+            socket
+                .write_all(&[0x05, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+                .await?;
+            return Err(anyhow::anyhow!(
+                "IPv6 address type not supported (server has no IPv6 upstream)"
+            ));
         }
         _ => {
-            socket.write_all(&[0x05, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]).await?;
+            socket
+                .write_all(&[0x05, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+                .await?;
             return Err(anyhow::anyhow!("Invalid address type: {}", atyp));
         }
     };
@@ -348,7 +397,8 @@ async fn read_port(socket: &mut TcpStream) -> Result<u16> {
 }
 
 async fn send_socks5_success(socket: &mut TcpStream) -> Result<()> {
-    socket.write_all(&[0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]).await?;
+    socket
+        .write_all(&[0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        .await?;
     Ok(())
 }
-
