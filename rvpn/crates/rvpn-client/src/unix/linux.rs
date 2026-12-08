@@ -16,6 +16,34 @@ pub struct LinuxOps {
 }
 
 impl LinuxOps {
+    /// S3: /etc/resolv.conf must be the systemd-resolved stub (symlink to
+    /// /run/systemd/resolve/stub-resolv.conf, or a file pointing at
+    /// 127.0.0.53). Anything else means resolved never handles lookups and
+    /// per-link DNS cannot take effect — refuse instead of leaking.
+    fn verify_resolv_conf_is_stub() -> Result<()> {
+        let p = std::path::Path::new("/etc/resolv.conf");
+        if let Ok(target) = std::fs::read_link(p) {
+            let t = target.to_string_lossy();
+            if t.contains("systemd/resolve") {
+                return Ok(());
+            }
+            bail!(
+                "/etc/resolv.conf symlinks to {} — not the systemd-resolved stub; refusing to set link DNS",
+                t
+            );
+        }
+        let content = std::fs::read_to_string(p).context("read /etc/resolv.conf")?;
+        if content.lines().any(|l| l.trim() == "nameserver 127.0.0.53") {
+            Ok(())
+        } else {
+            bail!(
+                "/etc/resolv.conf is a static file without the resolved stub (127.0.0.53) — refusing to set link DNS"
+            )
+        }
+    }
+}
+
+impl LinuxOps {
     pub fn new(tun_name: String) -> Self {
         Self { tun_name }
     }
@@ -203,26 +231,11 @@ impl NetOps for LinuxOps {
     /// kernel treats a missing route as an error; a dead device already
     /// dropped its routes, so that is a no-op for us.
     fn del_covering_route(&self, prefix: &str, tun_name: &str) -> Result<()> {
-        let argv = if prefix.contains(':') {
-            [
-                bin(IP_CANDIDATES)?,
-                "-6",
-                "route",
-                "delete",
-                prefix,
-                "dev",
-                tun_name,
-            ]
-        } else {
-            [
-                bin(IP_CANDIDATES)?,
-                "route",
-                "delete",
-                prefix,
-                "dev",
-                tun_name,
-            ]
-        };
+        let mut argv: Vec<&str> = vec![bin(IP_CANDIDATES)?];
+        if prefix.contains(':') {
+            argv.push("-6");
+        }
+        argv.extend(["route", "delete", prefix, "dev", tun_name]);
         match run(&argv) {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -254,32 +267,6 @@ impl NetOps for LinuxOps {
         })
     }
 
-    /// S3: /etc/resolv.conf must be the systemd-resolved stub (symlink to
-    /// /run/systemd/resolve/stub-resolv.conf, or a file pointing at
-    /// 127.0.0.53). Anything else means resolved never handles lookups and
-    /// per-link DNS cannot take effect — refuse instead of leaking.
-    fn verify_resolv_conf_is_stub() -> Result<()> {
-        let p = std::path::Path::new("/etc/resolv.conf");
-        if let Ok(target) = std::fs::read_link(p) {
-            let t = target.to_string_lossy();
-            if t.contains("systemd/resolve") {
-                return Ok(());
-            }
-            bail!(
-                "/etc/resolv.conf symlinks to {} — not the systemd-resolved stub; refusing to set link DNS",
-                t
-            );
-        }
-        let content = std::fs::read_to_string(p).context("read /etc/resolv.conf")?;
-        if content.lines().any(|l| l.trim() == "nameserver 127.0.0.53") {
-            Ok(())
-        } else {
-            bail!(
-                "/etc/resolv.conf is a static file without the resolved stub (127.0.0.53) — refusing to set link DNS"
-            )
-        }
-    }
-
     fn set_dns(&self, servers: &[IpAddr]) -> Result<()> {
         let args: Vec<String> = servers.iter().map(|s| s.to_string()).collect();
         match detect_dns_mechanism()? {
@@ -289,7 +276,7 @@ impl NetOps for LinuxOps {
                 // manager's file) means resolved never sees the queries —
                 // they would keep going to the LAN resolver. Refuse instead
                 // of silently leaking.
-                verify_resolv_conf_is_stub()?;
+                Self::verify_resolv_conf_is_stub()?;
                 let mut argv = vec![bin(RESOLVECTL_CANDIDATES)?, "dns", &self.tun_name];
                 argv.extend(args.iter().map(|s| s.as_str()));
                 run(&argv)?;
