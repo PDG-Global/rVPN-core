@@ -30,7 +30,7 @@ fn run(argv: &[&str]) -> Result<String> {
 
 impl NetOps for MacOsOps {
     fn default_gateway(&self) -> Result<Gateway> {
-        let out = run(&["/usr/sbin/route", "-n", "get", "default"])?;
+        let out = run(&["/sbin/route", "-n", "get", "default"])?;
         let mut gw = None;
         let mut iface = None;
         for line in out.lines() {
@@ -44,6 +44,31 @@ impl NetOps for MacOsOps {
         match (gw, iface) {
             (Some(ip), Some(iface)) => Ok(Gateway { ip, iface }),
             _ => bail!("no default route found"),
+        }
+    }
+
+    fn default_gateway6(&self) -> Result<Option<Gateway>> {
+        // Same parse as default_gateway, against the v6 table. No v6
+        // default route is a normal case (v4-only network), so a failing
+        // lookup maps to None — a parse error still propagates.
+        let out = match run(&["/sbin/route", "-n", "get", "-inet6", "default"]) {
+            Ok(o) => o,
+            Err(_) => return Ok(None),
+        };
+        let mut gateway = None;
+        let mut iface = None;
+        for line in out.lines() {
+            let line = line.trim();
+            if let Some(v) = line.strip_prefix("gateway:") {
+                gateway = v.trim().parse::<IpAddr>().ok();
+            }
+            if let Some(v) = line.strip_prefix("interface:") {
+                iface = Some(v.trim().to_string());
+            }
+        }
+        match (gateway, iface) {
+            (Some(ip), Some(ifname)) => Ok(Some(Gateway { ip, iface: ifname })),
+            _ => Ok(None),
         }
     }
 
@@ -189,8 +214,58 @@ impl NetOps for MacOsOps {
         }
         Ok(())
     }
+    /// The blocking floor: an rvpn pf anchor. Everything leaving the host
+    /// is rejected except loopback, the tun device, and the relay addresses
+    /// — it survives the tun device going away, so the reconnect gap is
+    /// blocked (B1). The anchor namespaces our rules away from the user's
+    /// own pf config; if pf is not enabled we enable it (tracked: restore
+    /// disables it only when we enabled it).
+    fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<()> {
+        let mut rules = String::new();
+        rules.push_str("# rvpn blocking floor — managed by the client; do not edit.\n");
+        rules.push_str("block return out quick inet all\n");
+        rules.push_str("block return out quick inet6 all\n");
+        rules.push_str("pass out quick on lo0 inet all\n");
+        rules.push_str("pass out quick on lo0 inet6 all\n");
+        rules.push_str(&format!("pass out quick on {} inet all\n", tun_name));
+        rules.push_str(&format!("pass out quick on {} inet6 all\n", tun_name));
+        for relay in relays {
+            let family = if relay.is_ipv4() { "inet" } else { "inet6" };
+            rules.push_str(&format!("pass out quick {} to {}\n", family, relay));
+        }
+        let path = "/etc/pf.anchors/rvpn";
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+                .with_context(|| format!("write pf anchor {}", path))?;
+            f.write_all(rules.as_bytes())?;
+            f.sync_all()?;
+        }
+        run(&["/sbin/pfctl", "-a", "rvpn", "-f", path])?;
+        // Enable pf if it is not already running (restore disables it only
+        // when WE enabled it — tracked by the caller in the state file).
+        let info = run(&["/sbin/pfctl", "-s", "info"])?;
+        if !info.contains("Status: Enabled") {
+            run(&["/sbin/pfctl", "-E"])?;
+        }
+        Ok(())
+    }
+
+    fn remove_floor(&self) -> Result<()> {
+        run(&["/sbin/pfctl", "-a", "rvpn", "-F", "all"])?;
+        let _ = std::fs::remove_file("/etc/pf.anchors/rvpn");
+        Ok(())
+    }
+
     fn resolves_via_tun(&self, addr: IpAddr, tun_name: &str) -> Result<bool> {
-        let out = run(&["route", "-n", "get", &addr.to_string()])?;
+        let out = run(&["/sbin/route", "-n", "get", &addr.to_string()])?;
         for line in out.lines() {
             if let Some(iface) = line.trim().strip_prefix("interface:") {
                 return Ok(iface.trim() == tun_name);

@@ -20,6 +20,26 @@ impl LinuxOps {
     }
 }
 
+/// Absolute, root-owned paths for the binaries we run as root — never a
+/// PATH lookup (S1).
+const IP_CANDIDATES: &[&str] = &["/usr/sbin/ip", "/sbin/ip", "/bin/ip", "/usr/bin/ip"];
+const RESOLVECTL_CANDIDATES: &[&str] = &[
+    "/usr/bin/resolvectl",
+    "/usr/sbin/resolvectl",
+    "/bin/resolvectl",
+];
+const RESOLVCONF_CANDIDATES: &[&str] = &["/usr/sbin/resolvconf", "/sbin/resolvconf"];
+const NFT_CANDIDATES: &[&str] = &["/usr/sbin/nft", "/sbin/nft"];
+
+fn bin(candidates: &[&str]) -> Result<&'static str> {
+    for c in candidates {
+        if std::path::Path::new(c).exists() {
+            return Ok(c);
+        }
+    }
+    anyhow::bail!("none of {:?} exists on this host", candidates)
+}
+
 fn run(argv: &[&str]) -> Result<String> {
     let (bin, args) = argv.split_first().context("empty argv")?;
     let out = Command::new(bin)
@@ -45,19 +65,21 @@ enum DnsMechanism {
 }
 
 fn detect_dns_mechanism() -> Result<DnsMechanism> {
-    if Command::new("resolvectl")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    if bin(RESOLVECTL_CANDIDATES).is_ok()
+        && Command::new(bin(RESOLVECTL_CANDIDATES).unwrap())
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     {
         return Ok(DnsMechanism::Resolvectl);
     }
-    if Command::new("resolvconf")
-        .arg("--help")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    if bin(RESOLVCONF_CANDIDATES).is_ok()
+        && Command::new(bin(RESOLVCONF_CANDIDATES).unwrap())
+            .arg("--help")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     {
         return Ok(DnsMechanism::Resolvconf);
     }
@@ -71,7 +93,7 @@ fn detect_dns_mechanism() -> Result<DnsMechanism> {
 
 impl NetOps for LinuxOps {
     fn default_gateway(&self) -> Result<Gateway> {
-        let out = run(&["ip", "route", "show", "default"])?;
+        let out = run(&[bin(IP_CANDIDATES)?, "route", "show", "default"])?;
         for line in out.lines() {
             let mut parts = line.split_whitespace();
             if parts.next() != Some("default") {
@@ -93,13 +115,35 @@ impl NetOps for LinuxOps {
         bail!("no default route found")
     }
 
+    fn default_gateway6(&self) -> Result<Option<Gateway>> {
+        // No v6 default route is a normal case (v4-only network): None.
+        let out = run(&[bin(IP_CANDIDATES)?, "-6", "route", "show", "default"])?;
+        for line in out.lines() {
+            if let Some(rest) = line.strip_prefix("default") {
+                let mut via = None;
+                let mut dev = None;
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                for w in toks.windows(2) {
+                    if w[0] == "via" {
+                        via = w[1].parse::<IpAddr>().ok();
+                    }
+                    if w[0] == "dev" {
+                        dev = Some(w[1].to_string());
+                    }
+                }
+                if let (Some(ip), Some(ifname)) = (via, dev) {
+                    return Ok(Some(Gateway { ip, iface: ifname }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn add_host_route(&self, relay: IpAddr, gw: &Gateway) -> Result<()> {
         let relay_s = format!("{}/{}", relay, if relay.is_ipv4() { 32 } else { 128 });
         let gw_s = gw.ip.to_string();
-        let ip = if relay.is_ipv4() { "ip" } else { "ip" };
-        let _ = ip;
         let fam: &[&str] = if relay.is_ipv4() { &[] } else { &["-6"] };
-        let mut argv: Vec<&str> = vec!["ip"];
+        let mut argv: Vec<&str> = vec![bin(IP_CANDIDATES)?];
         argv.extend_from_slice(fam);
         argv.extend(["route", "add", &relay_s, "via", &gw_s, "dev", &gw.iface]);
         run(&argv).map(|_| ())
@@ -108,7 +152,7 @@ impl NetOps for LinuxOps {
     fn del_host_route(&self, relay: IpAddr) -> Result<()> {
         let relay_s = format!("{}/{}", relay, if relay.is_ipv4() { 32 } else { 128 });
         let fam: &[&str] = if relay.is_ipv4() { &[] } else { &["-6"] };
-        let mut argv: Vec<&str> = vec!["ip"];
+        let mut argv: Vec<&str> = vec![bin(IP_CANDIDATES)?];
         argv.extend_from_slice(fam);
         argv.extend(["route", "delete", &relay_s]);
         run(&argv).map(|_| ())
@@ -117,20 +161,37 @@ impl NetOps for LinuxOps {
     fn add_covering_route(&self, prefix: &str, tun_name: &str, v6_blackhole: bool) -> Result<()> {
         if prefix.contains(':') {
             if v6_blackhole {
-                run(&["ip", "-6", "route", "add", "blackhole", prefix]).map(|_| ())
+                run(&[
+                    bin(IP_CANDIDATES)?,
+                    "-6",
+                    "route",
+                    "add",
+                    "blackhole",
+                    prefix,
+                ])
+                .map(|_| ())
             } else {
-                run(&["ip", "-6", "route", "add", prefix, "dev", tun_name]).map(|_| ())
+                run(&[
+                    bin(IP_CANDIDATES)?,
+                    "-6",
+                    "route",
+                    "add",
+                    prefix,
+                    "dev",
+                    tun_name,
+                ])
+                .map(|_| ())
             }
         } else {
-            run(&["ip", "route", "add", prefix, "dev", tun_name]).map(|_| ())
+            run(&[bin(IP_CANDIDATES)?, "route", "add", prefix, "dev", tun_name]).map(|_| ())
         }
     }
 
     fn del_covering_route(&self, prefix: &str) -> Result<()> {
         if prefix.contains(':') {
-            run(&["ip", "-6", "route", "delete", prefix]).map(|_| ())
+            run(&[bin(IP_CANDIDATES)?, "-6", "route", "delete", prefix]).map(|_| ())
         } else {
-            run(&["ip", "route", "delete", prefix]).map(|_| ())
+            run(&[bin(IP_CANDIDATES)?, "route", "delete", prefix]).map(|_| ())
         }
     }
 
@@ -143,8 +204,8 @@ impl NetOps for LinuxOps {
         Ok(DnsBackup {
             entries: vec![DnsEntry {
                 scope: match mech {
-                    DnsMechanism::Resolvectl => "resolvectl".into(),
-                    DnsMechanism::Resolvconf => "resolvconf".into(),
+                    DnsMechanism::Resolvectl => bin(RESOLVECTL_CANDIDATES)?.into(),
+                    DnsMechanism::Resolvconf => bin(RESOLVCONF_CANDIDATES)?.into(),
                 },
                 original: None,
             }],
@@ -155,17 +216,17 @@ impl NetOps for LinuxOps {
         let args: Vec<String> = servers.iter().map(|s| s.to_string()).collect();
         match detect_dns_mechanism()? {
             DnsMechanism::Resolvectl => {
-                let mut argv = vec!["resolvectl", "dns", &self.tun_name];
+                let mut argv = vec![bin(RESOLVECTL_CANDIDATES)?, "dns", &self.tun_name];
                 argv.extend(args.iter().map(|s| s.as_str()));
                 run(&argv)?;
                 // Route ALL lookups to the tunnel link.
-                run(&["resolvectl", "domain", &self.tun_name, "~."])?;
+                run(&[bin(RESOLVECTL_CANDIDATES)?, "domain", &self.tun_name, "~."])?;
                 Ok(())
             }
             DnsMechanism::Resolvconf => {
                 // resolvconf reads the record from stdin — no shell, pipe via
                 // spawn with stdin.
-                let mut child = Command::new("resolvconf")
+                let mut child = Command::new(bin(RESOLVCONF_CANDIDATES)?)
                     .arg("-a")
                     .arg(&self.tun_name)
                     .stdin(std::process::Stdio::piped())
@@ -190,11 +251,11 @@ impl NetOps for LinuxOps {
     fn restore_dns(&self, backup: &DnsBackup, _still_ours: &[IpAddr]) -> Result<()> {
         for entry in &backup.entries {
             match entry.scope.as_str() {
-                "resolvectl" => {
-                    run(&["resolvectl", "revert", &self.tun_name])?;
+                name if name == bin(RESOLVECTL_CANDIDATES).unwrap_or("") => {
+                    run(&[bin(RESOLVECTL_CANDIDATES)?, "revert", &self.tun_name])?;
                 }
-                "resolvconf" => {
-                    run(&["resolvconf", "-d", &self.tun_name])?;
+                name if name == bin(RESOLVCONF_CANDIDATES).unwrap_or("") => {
+                    run(&[bin(RESOLVCONF_CANDIDATES)?, "-d", &self.tun_name])?;
                 }
                 other => {
                     tracing::warn!("unknown DNS mechanism {} in state — skipping", other);
@@ -203,9 +264,60 @@ impl NetOps for LinuxOps {
         }
         Ok(())
     }
+    /// The blocking floor: an nft output chain — loopback, the tun device,
+    /// and the relay addresses pass; everything else drops. It survives
+    /// the tun device going away, so the reconnect gap is blocked (B1).
+    /// A dedicated `inet rvpn` table keeps us out of the user's own nft
+    /// rules; the base chain's drop policy acts before their chains.
+    fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<()> {
+        let nft = bin(NFT_CANDIDATES)?;
+        run(&[nft, "add", "table", "inet", "rvpn"])?;
+        run(&[
+            nft,
+            "add",
+            "chain",
+            "inet",
+            "rvpn",
+            "output",
+            "{ type filter hook output priority 0; policy drop; }",
+        ])?;
+        run(&[
+            nft, "add", "rule", "inet", "rvpn", "output", "oif", "lo", "accept",
+        ])?;
+        run(&[
+            nft, "add", "rule", "inet", "rvpn", "output", "oifname", tun_name, "accept",
+        ])?;
+        for relay in relays {
+            let family = if relay.is_ipv4() { "ip" } else { "ip6" };
+            run(&[
+                nft,
+                "add",
+                "rule",
+                "inet",
+                "rvpn",
+                "output",
+                family,
+                "daddr",
+                &relay.to_string(),
+                "accept",
+            ])?;
+        }
+        Ok(())
+    }
+
+    fn remove_floor(&self) -> Result<()> {
+        run(&[bin(NFT_CANDIDATES)?, "delete", "table", "inet", "rvpn"])
+    }
+
     fn resolves_via_tun(&self, addr: IpAddr, tun_name: &str) -> Result<bool> {
         let family = if addr.is_ipv6() { "-6" } else { "-4" };
-        let out = run(&["ip", family, "route", "get", &addr.to_string()])?;
+        let out = run(&[
+            bin(IP_CANDIDATES)?,
+            family,
+            "route",
+            "get",
+            &addr.to_string(),
+        ])?;
         for tok in out.split_whitespace().collect::<Vec<_>>().windows(2) {
             if tok[0] == "dev" {
                 return Ok(tok[1] == tun_name);
@@ -218,7 +330,7 @@ impl NetOps for LinuxOps {
         let expected_strs: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
         match detect_dns_mechanism()? {
             DnsMechanism::Resolvectl => {
-                let out = run(&["resolvectl", "dns", &self.tun_name])?;
+                let out = run(&[bin(RESOLVECTL_CANDIDATES)?, "dns", &self.tun_name])?;
                 let have: Vec<String> = out
                     .split_whitespace()
                     .filter(|t| t.parse::<IpAddr>().is_ok())
@@ -227,7 +339,7 @@ impl NetOps for LinuxOps {
                 Ok(have == expected_strs)
             }
             DnsMechanism::Resolvconf => {
-                let out = run(&["resolvconf", "-l"])?;
+                let out = run(&[bin(RESOLVCONF_CANDIDATES)?, "-l"])?;
                 // Find the section for our tun link and compare its
                 // nameserver lines.
                 let mut in_section = false;

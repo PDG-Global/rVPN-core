@@ -632,6 +632,8 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     let mut unix_route_guard: Option<
         crate::unix::routes::RouteGuard<crate::unix::linux::LinuxOps>,
     > = None;
+    #[cfg(unix)]
+    let mut dns_carried: Option<crate::unix::routes::DnsCarried> = None;
 
     // TLS session resumption store for the single TUN-mode server. Held here
     // (outside the reconnect loop) so every reconnect offers the cached TLS
@@ -1031,13 +1033,15 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     continue;
                 }
             };
-            let same_device = unix_route_guard
-                .as_ref()
-                .is_some_and(|g| g.tun_name() == tun_name);
-            if !same_device {
+            // B1: never trust name equality — utun/tun names are reused and
+            // the kernel drops the old device's routes, so EVERY attempt
+            // reinstalls and re-verifies. The old guard's routes are stale
+            // (its device is closed); DNS never leaves the tunnel and the
+            // DnsBackup carries forward.
+            {
                 if let Some(old) = unix_route_guard.take() {
-                    info!("Reconnect landed on a new tun device ('{}' -> '{}'); swapping routes, DNS stays on the tunnel", old.tun_name(), tun_name);
-                    old.replace_for_reconnect();
+                    info!("Reinstalling routes on '{}' for this attempt (previous device '{}'; its routes died with it); DNS stays on the tunnel", tun_name, old.tun_name());
+                    dns_carried = Some(old.replace_for_reconnect());
                 }
                 let dns_servers: Vec<std::net::IpAddr> = tun_config
                     .dns_servers
@@ -1056,7 +1060,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 let ops = crate::unix::macos::MacOsOps;
                 #[cfg(target_os = "linux")]
                 let ops = crate::unix::linux::LinuxOps::new(tun_name);
-                match crate::unix::routes::apply_with_ops(cfg, &crate::unix::routes::state_path(), ops) {
+                match crate::unix::routes::apply_with_ops(cfg, &crate::unix::routes::state_path(), ops, dns_carried.take()) {
                     Ok(g) => {
                         unix_route_guard = Some(g);
                     }
