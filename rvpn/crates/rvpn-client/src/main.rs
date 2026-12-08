@@ -577,13 +577,16 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 e
             },
         )?;
-    crate::unix::routes::restore_from_state_file(&crate::unix::routes::state_path(), |_| {
-        crate::unix::macos::MacOsOps
-    });
-    // Always remove our own floor (pf anchor) by name: a previous run that
-    // crashed in the unlink gap leaves the block installed with no state
-    // file, and without this the user is offline until reboot.
-    crate::unix::routes::remove_leftover_floor(&crate::unix::macos::MacOsOps);
+    #[cfg(target_os = "macos")]
+    {
+        crate::unix::routes::restore_from_state_file(&crate::unix::routes::state_path(), |_| {
+            crate::unix::macos::MacOsOps
+        });
+        // Always remove our own floor (pf anchor) by name: a previous run
+        // that crashed in the unlink gap leaves the block installed with no
+        // state file, and without this the user is offline until reboot.
+        crate::unix::routes::remove_leftover_floor(&crate::unix::macos::MacOsOps);
+    }
     #[cfg(target_os = "linux")]
     crate::unix::routes::restore_from_state_file(&crate::unix::routes::state_path(), |state| {
         crate::unix::linux::LinuxOps::new(state.tun_name.clone())
