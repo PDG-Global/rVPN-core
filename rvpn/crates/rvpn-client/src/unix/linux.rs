@@ -85,6 +85,38 @@ fn run(argv: &[&str]) -> Result<String> {
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
+/// run() variant that feeds `input` to the child's stdin (nft -f - loads
+/// the ruleset atomically from stdin).
+fn run_stdin(argv: &[&str], input: &str) -> Result<String> {
+    let (bin, args) = argv.split_first().context("empty argv")?;
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawn {}", bin))?;
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().context("child stdin")?;
+        stdin
+            .write_all(input.as_bytes())
+            .with_context(|| format!("write stdin for {}", bin))?;
+    }
+    let out = child
+        .wait_with_output()
+        .with_context(|| format!("wait for {}", bin))?;
+    if !out.status.success() {
+        bail!(
+            "{} failed with status {}: {}",
+            bin,
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
 
 /// Which DNS mechanism the system offers. resolvectl wins when both exist.
 #[derive(Debug, Clone, Copy, PartialEq)]
