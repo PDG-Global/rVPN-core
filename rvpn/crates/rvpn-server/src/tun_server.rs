@@ -309,19 +309,6 @@ impl TunServer {
         Ok(())
     }
 
-    /// Register a client session (called when client connects)
-    /// Stores the mpsc sender that will be used to send encrypted packets back to the client
-    pub async fn register_client(
-        &self,
-        client_ip: IpAddr,
-        sender: mpsc::Sender<Vec<u8>>,
-    ) -> Result<()> {
-        let mut senders = self.client_senders.write().await;
-        senders.insert(client_ip, SessionEntry { sender, kill: None });
-        debug!("Registered client {} for TUN response routing", client_ip);
-        Ok(())
-    }
-
     /// Register a session with its kill switch (newest-wins): if the
     /// address already has a live session, the old session is fired
     /// and replaced — one identity (per-profile key) means two live
@@ -693,7 +680,10 @@ mod tests {
         let ts = TunServer::new(&test_config()).unwrap();
         let ip1 = ts.allocate_ip("ik:alice").await.unwrap();
         let (tx1, _rx1) = mpsc::channel::<Vec<u8>>(1);
-        ts.register_client(ip1, tx1.clone()).await.unwrap();
+        let (kill1, _k1) = tokio::sync::oneshot::channel::<()>();
+        ts.register_session(ip1, "ik:alice", tx1.clone(), kill1)
+            .await
+            .unwrap();
         ts.unregister_client(ip1, "ik:alice", &tx1).await.unwrap();
 
         let ip2 = ts.allocate_ip("ik:alice").await.unwrap();

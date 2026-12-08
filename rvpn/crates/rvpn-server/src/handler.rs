@@ -1898,7 +1898,7 @@ where
             debug!("About to register client {} with TUN server", allocated_ip);
             if let Some(ref ts) = tun_server {
                 debug!(
-                    "tun_server is Some, calling register_client for {}",
+                    "tun_server is Some, calling register_session for {}",
                     allocated_ip
                 );
                 let (takeover_kill_tx, takeover_kill_rx) = tokio::sync::oneshot::channel::<()>();
@@ -5021,14 +5021,6 @@ mod tun_source_tests {
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>>
         {
             self.packets.lock().unwrap().push(packet.to_vec());
-            Box::pin(async { Ok(()) })
-        }
-        fn register_client(
-            &self,
-            _client_ip: std::net::IpAddr,
-            _sender: tokio::sync::mpsc::Sender<Vec<u8>>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>>
-        {
             Box::pin(async { Ok(()) })
         }
         fn register_session(
