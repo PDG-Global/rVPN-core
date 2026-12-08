@@ -34,6 +34,15 @@ mod tun_writer {
             client_ip: IpAddr,
             sender: mpsc::Sender<Vec<u8>>,
         ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>>;
+        /// Newest-wins registration: a second live session on the same
+        /// identity is fired (its kill switch) and replaced.
+        fn register_session(
+            &self,
+            client_ip: IpAddr,
+            client_id: String,
+            sender: mpsc::Sender<Vec<u8>>,
+            kill: tokio::sync::oneshot::Sender<()>,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>>;
         fn unregister_client(
             &self,
             client_ip: IpAddr,
@@ -60,6 +69,15 @@ mod tun_writer {
             sender: mpsc::Sender<Vec<u8>>,
         ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
             (**self).register_client(client_ip, sender)
+        }
+        fn register_session(
+            &self,
+            client_ip: IpAddr,
+            client_id: String,
+            sender: mpsc::Sender<Vec<u8>>,
+            kill: tokio::sync::oneshot::Sender<()>,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+            (**self).register_session(client_ip, client_id, sender, kill)
         }
         fn unregister_client(
             &self,
@@ -97,6 +115,19 @@ mod tun_writer {
             Box::pin(async move {
                 let ts = self.read().await;
                 ts.register_client(client_ip, sender).await
+            })
+        }
+        fn register_session(
+            &self,
+            client_ip: IpAddr,
+            client_id: String,
+            sender: mpsc::Sender<Vec<u8>>,
+            kill: tokio::sync::oneshot::Sender<()>,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+            Box::pin(async move {
+                let ts = self.read().await;
+                ts.register_session(client_ip, &client_id, sender, kill)
+                    .await
             })
         }
         fn unregister_client(
@@ -141,6 +172,18 @@ mod tun_writer {
             sender: mpsc::Sender<Vec<u8>>,
         ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
             Box::pin(self.register_client(client_ip, sender))
+        }
+        fn register_session(
+            &self,
+            client_ip: IpAddr,
+            client_id: String,
+            sender: mpsc::Sender<Vec<u8>>,
+            kill: tokio::sync::oneshot::Sender<()>,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+            Box::pin(async move {
+                self.register_session(client_ip, &client_id, sender, kill)
+                    .await
+            })
         }
         fn unregister_client(
             &self,

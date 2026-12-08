@@ -32,6 +32,10 @@ pub struct TunServer {
     /// Channels for routing response packets from TUN to correct client
     /// Maps client IP -> sender that routes through session encryption
     client_senders: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<Vec<u8>>>>>,
+    /// Per-IP session kill switches: firing one ends that session (one
+    /// live connection per identity — a second session on the same
+    /// identity takes the address over and the old session is closed).
+    session_kills: Arc<RwLock<HashMap<IpAddr, tokio::sync::oneshot::Sender<()>>>>,
     /// IP address pool with DHCP-style lease management
     ip_pool: IpPool,
     /// Shutdown signal
@@ -125,37 +129,6 @@ impl IpPool {
             },
         );
         Some(ip)
-    }
-
-    /// Allocate a NEW address for a client that already has a lease with
-    /// a live session (a second concurrent connection on one identity):
-    /// the sticky IP stays with the live session, this connection gets a
-    /// distinct address, and the pool is never allowed to hand one live
-    /// address to two sessions.
-    fn allocate_fresh(&self, client_id: &str) -> Option<IpAddr> {
-        let mut available = self.available.lock().unwrap();
-        let mut allocated = self.allocated.lock().unwrap();
-        let ip = available.pop()?;
-        let now = Instant::now();
-        allocated.insert(
-            ip,
-            LeaseEntry {
-                client_id: client_id.to_string(),
-                granted_at: now,
-                expires_at: now + self.lease_duration,
-            },
-        );
-        Some(ip)
-    }
-
-    /// The IP currently leased to `client_id`, if any.
-    fn lease_of(&self, client_id: &str) -> Option<IpAddr> {
-        self.allocated
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(_, e)| e.client_id == client_id)
-            .map(|(ip, _)| *ip)
     }
 
     /// Release an IP address back to the pool
@@ -259,6 +232,7 @@ impl TunServer {
             config: config.clone(),
             device: None,
             client_senders: Arc::new(RwLock::new(HashMap::new())),
+            session_kills: Arc::new(RwLock::new(HashMap::new())),
             ip_pool,
             shutdown_tx: None,
         })
@@ -345,6 +319,42 @@ impl TunServer {
         Ok(())
     }
 
+    /// Register a session with its kill switch (newest-wins): if the
+    /// address already has a live session, the old session is fired
+    /// and replaced — one identity (per-profile key) means two live
+    /// sessions is a reconnect overlap or a copied key, never a normal
+    /// setup, so the newest connection wins and the takeover is
+    /// logged. The old session's own teardown cannot evict this
+    /// registration (same-channel check in unregister_client).
+    pub async fn register_session(
+        &self,
+        client_ip: IpAddr,
+        client_id: &str,
+        sender: mpsc::Sender<Vec<u8>>,
+        kill: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<()> {
+        let old_kill = {
+            let mut kills = self.session_kills.write().await;
+            kills.insert(client_ip, kill)
+        };
+        {
+            let mut senders = self.client_senders.write().await;
+            senders.insert(client_ip, sender);
+        }
+        if let Some(old) = old_kill {
+            // Identifiers stay out of INFO (the log-privacy suite
+            // enforces it); the takeover itself is worth a line.
+            info!("TUN session takeover: a newer connection replaced the old session");
+            debug!(
+                "TUN session takeover at {} for {}: newer connection replaces the old session",
+                client_ip, client_id
+            );
+            let _ = old.send(()); // already gone: nothing to fire
+        }
+        debug!("Registered session {} for TUN response routing", client_ip);
+        Ok(())
+    }
+
     /// Unregister a client session (called when client disconnects)
     /// Takes the session's own downlink sender to validate ownership: after a
     /// fast reconnect, the map holds the NEW connection's sender for the same
@@ -394,6 +404,7 @@ impl TunServer {
         match senders.get(&client_ip) {
             Some(existing) if existing.same_channel(sender) => {
                 senders.remove(&client_ip);
+                self.session_kills.write().await.remove(&client_ip);
                 debug!(
                     "Unregistered client {} (IP {}) from TUN server",
                     client_id, client_ip
@@ -421,20 +432,7 @@ impl TunServer {
         // First reclaim expired leases that have no active session
         self.reclaim_expired_leases().await;
 
-        // Sticky only when the previous session is gone: a second
-        // CONCURRENT connection on one identity must get its own
-        // address, never the live session's (task: two simultaneous
-        // clients on one account were both handed 10.200.0.3).
-        let sticky_is_live = match self.ip_pool.lease_of(client_id) {
-            Some(ip) => self.client_senders.read().await.contains_key(&ip),
-            None => false,
-        };
-        let allocated = if sticky_is_live {
-            self.ip_pool.allocate_fresh(client_id)
-        } else {
-            self.ip_pool.allocate(client_id)
-        };
-        match allocated {
+        match self.ip_pool.allocate(client_id) {
             Some(ip) => {
                 debug!("Allocated IP {} to client {}", ip, client_id);
                 Ok(ip)
@@ -631,33 +629,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_sessions_of_one_identity_get_distinct_ips() {
-        // Regression for the duplicate-IP bug: a second connection on
-        // the same identity while the first session is LIVE must not
-        // be handed the live session's address.
+    async fn a_concurrent_session_on_one_identity_takes_over() {
+        // Newest-wins: the second registration on the same address
+        // fires the first session's kill switch and owns the sender.
         let ts = TunServer::new(&test_config()).unwrap();
-        let ip1 = ts.allocate_ip("ik:alice").await.unwrap();
+        let ip = ts.allocate_ip("ik:alice").await.unwrap();
+
         let (tx1, _rx1) = mpsc::channel::<Vec<u8>>(1);
-        ts.register_client(ip1, tx1.clone()).await.unwrap();
+        let (kill1, mut kill1_rx) = tokio::sync::oneshot::channel::<()>();
+        ts.register_session(ip, "ik:alice", tx1.clone(), kill1)
+            .await
+            .unwrap();
 
-        let ip2 = ts.allocate_ip("ik:alice").await.unwrap();
-        assert_ne!(ip1, ip2, "a live session's IP is never reissued");
-        // The first session's downlink is untouched.
-        {
-            let senders = ts.client_senders.read().await;
-            assert!(senders.get(&ip1).unwrap().same_channel(&tx1));
-        }
         let (tx2, _rx2) = mpsc::channel::<Vec<u8>>(1);
-        ts.register_client(ip2, tx2.clone()).await.unwrap();
+        let (kill2, _kill2_rx) = tokio::sync::oneshot::channel::<()>();
+        ts.register_session(ip, "ik:alice", tx2.clone(), kill2)
+            .await
+            .unwrap();
 
-        // The older session ends: its sender is removed, the newer one
-        // stays, and no traffic can be delivered to the dead address.
-        ts.unregister_client(ip1, "ik:alice", &tx1).await.unwrap();
+        // Exactly one sender afterwards: the newer one.
         {
             let senders = ts.client_senders.read().await;
-            assert!(!senders.contains_key(&ip1), "dead session's sender removed");
-            assert!(senders.get(&ip2).unwrap().same_channel(&tx2));
+            assert_eq!(senders.len(), 1);
+            assert!(senders.get(&ip).unwrap().same_channel(&tx2));
         }
+        // The old session was told to end.
+        assert!(kill1_rx.try_recv().is_ok(), "takeover fired");
+
+        // The old session's late teardown must not remove the new
+        // registration (same-channel guard).
+        ts.unregister_client(ip, "ik:alice", &tx1).await.unwrap();
+        {
+            let senders = ts.client_senders.read().await;
+            assert!(
+                senders.get(&ip).unwrap().same_channel(&tx2),
+                "stale teardown evicted the live session"
+            );
+        }
+        // And the kill map still holds the live session's switch.
+        assert_eq!(ts.session_kills.read().await.len(), 1);
+
+        // The live session's own teardown clears both maps.
+        ts.unregister_client(ip, "ik:alice", &tx2).await.unwrap();
+        assert!(ts.client_senders.read().await.is_empty());
+        assert!(ts.session_kills.read().await.is_empty());
     }
 
     #[tokio::test]
