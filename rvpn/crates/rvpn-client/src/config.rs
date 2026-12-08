@@ -5,10 +5,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(target_os = "android"))]
-use rvpn_tls::TlsFingerprint;
 #[cfg(target_os = "android")]
 use crate::tls_fingerprint_stub::TlsFingerprint;
+#[cfg(not(target_os = "android"))]
+use rvpn_tls::TlsFingerprint;
 
 /// Main client configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -696,7 +696,7 @@ pub struct DnsProxyConfig {
     #[serde(default)]
     pub enabled: bool,
 
-    /// UDP listen address (e.g. "127.0.0.1:5353")
+    /// UDP listen address (e.g. "127.0.0.1:15353")
     #[serde(default = "default_dns_proxy_listen")]
     pub listen_address: String,
 
@@ -718,14 +718,18 @@ impl Default for DnsProxyConfig {
 }
 
 fn default_dns_proxy_listen() -> String {
-    "127.0.0.1:5353".to_string()
+    // NOT 5353: mDNSResponder (macOS) and Avahi/systemd-resolved mDNS
+    // (Linux) hold 5353. They bind with SO_REUSEPORT, so our plain bind
+    // either fails outright or, worse, silently splits queries with the
+    // mDNS listener. 15353 is unassigned.
+    "127.0.0.1:15353".to_string()
 }
 
 fn default_dns_proxy_nameservers() -> Vec<String> {
     vec![
-        "223.5.5.5:53".to_string(),   // AliDNS (China — fastest for CN users)
-        "1.1.1.1:53".to_string(),     // CloudFlare
-        "8.8.8.8:53".to_string(),     // Google
+        "223.5.5.5:53".to_string(), // AliDNS (China — fastest for CN users)
+        "1.1.1.1:53".to_string(),   // CloudFlare
+        "8.8.8.8:53".to_string(),   // Google
     ]
 }
 
@@ -742,6 +746,15 @@ fn default_tls_fingerprint() -> TlsFingerprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_proxy_default_port_is_not_mdns() {
+        // 5353 is mDNS (mDNSResponder/Avahi bind it with SO_REUSEPORT —
+        // silent query splitting). The default must stay off it.
+        let d = DnsProxyConfig::default();
+        assert_eq!(d.listen_address, "127.0.0.1:15353");
+        assert!(!d.listen_address.ends_with(":5353"));
+    }
 
     #[test]
     fn multi_server_toml_round_trips() {
@@ -764,14 +777,17 @@ ips     = ["8.8.8.8/32", "1.1.1.1"]
         assert_eq!(cfg.server_address, "wss://hk.example.com");
         assert_eq!(cfg.extra_servers.len(), 1);
         assert_eq!(cfg.extra_servers[0].name, "sg");
-        assert_eq!(
-            cfg.extra_servers[0].address,
-            "wss://sg.example.com"
-        );
+        assert_eq!(cfg.extra_servers[0].address, "wss://sg.example.com");
 
         let sg = cfg.routing.get("sg").expect("routing.sg block present");
-        assert_eq!(sg.domains, vec!["google.com".to_string(), "*.google.com".to_string()]);
-        assert_eq!(sg.ips, vec!["8.8.8.8/32".to_string(), "1.1.1.1".to_string()]);
+        assert_eq!(
+            sg.domains,
+            vec!["google.com".to_string(), "*.google.com".to_string()]
+        );
+        assert_eq!(
+            sg.ips,
+            vec!["8.8.8.8/32".to_string(), "1.1.1.1".to_string()]
+        );
     }
 
     #[test]
