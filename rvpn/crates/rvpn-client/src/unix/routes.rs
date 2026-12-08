@@ -53,7 +53,10 @@ pub trait NetOps {
     /// Add/remove the covering routes via the tun device. v6 routes are
     /// blackholed (rejected) when `v6_blackhole` is set.
     fn add_covering_route(&self, prefix: &str, tun_name: &str, v6_blackhole: bool) -> Result<()>;
-    fn del_covering_route(&self, prefix: &str) -> Result<()>;
+    /// Delete only if the route still belongs to OUR device: deleting by
+    /// prefix alone would remove another VPN's identical /1 routes. When
+    /// our tun is gone the kernel dropped the routes with it — skip.
+    fn del_covering_route(&self, prefix: &str, tun_name: &str) -> Result<()>;
     /// Snapshot the current DNS configuration (per service/link), then point
     /// DNS at the tunnel servers. Fails (and aborts the connect) when DNS
     /// cannot be set — never run routes-in-DNS-leaking.
@@ -169,7 +172,7 @@ impl<O: NetOps> RouteGuard<O> {
             tracing::warn!("DNS restore incomplete: {:#}", e);
         }
         for prefix in self.state.covering_installed.clone() {
-            if let Err(e) = self.ops.del_covering_route(&prefix) {
+            if let Err(e) = self.ops.del_covering_route(&prefix, &self.state.tun_name) {
                 tracing::warn!("failed to delete covering route {}: {:#}", prefix, e);
             }
         }
@@ -228,7 +231,7 @@ impl<O: NetOps> RouteGuard<O> {
         dns_only.host_routes_installed = Vec::new();
         let _ = write_state(&self.state_path, &dns_only);
         for prefix in self.state.covering_installed.clone() {
-            if let Err(e) = self.ops.del_covering_route(&prefix) {
+            if let Err(e) = self.ops.del_covering_route(&prefix, &self.state.tun_name) {
                 tracing::warn!(
                     "reconnect: failed to delete stale covering route {}: {:#}",
                     prefix,
@@ -382,6 +385,36 @@ pub fn restore_from_state_file<O: NetOps>(state_path: &Path, make_ops: impl Fn(&
     restore_from_state_file_inner(state_path, make_ops, false)
 }
 
+/// Instance lock: flock on `<state dir>/lock`, held for the whole process
+/// life. A second instance cannot even START a crash-restore while a live
+/// session holds it (the restore would tear the live session's routes and
+/// DNS down). The pid is also recorded in the state file for operators.
+pub fn acquire_state_lock(state_path: &Path) -> Result<std::fs::File> {
+    let dir = state_path
+        .parent()
+        .with_context(|| format!("state path {} has no parent dir", state_path.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create state dir {}", dir.display()))?;
+    let lock_path = dir.join("lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("open instance lock {}", lock_path.display()))?;
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::io::AsRawFd;
+        if libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 {
+            let err = std::io::Error::last_os_error();
+            bail!(
+                "another rvpn-client instance holds {} — refusing to start ({}).                  A crash-restore would tear the live session's routes and DNS down.",
+                lock_path.display(),
+                err
+            );
+        }
+    }
+    Ok(f)
+}
+
 /// Startup cleanup: ALWAYS remove our own blocking floor by name
 /// (anchor/table), even when there is no state file — a crash in the
 /// unlink gap of a previous run leaves the block installed with no
@@ -421,7 +454,7 @@ fn restore_from_state_file_inner<O: NetOps>(
         tracing::warn!("crash DNS restore incomplete: {:#}", e);
     }
     for prefix in &state.covering_installed {
-        if let Err(e) = ops.del_covering_route(prefix) {
+        if let Err(e) = ops.del_covering_route(prefix, &state.tun_name) {
             tracing::warn!("crash restore: failed to delete {}: {:#}", prefix, e);
         }
     }
@@ -633,6 +666,17 @@ pub fn apply_with_ops<O: NetOps>(
     let mut probes: Vec<(IpAddr, bool)> = vec![(PROBE_V4, true)];
     if cfg.has_v6_lease {
         probes.push((PROBE_V6, true));
+    } else {
+        // v6 without a lease is installed as a BLACKHOLE: the probe must
+        // NOT resolve via the tun (a route there would mean the blackhole
+        // never landed and v6 traffic escapes to the physical interface).
+        probes.push((PROBE_V6, false));
+    }
+    // The tunnel DNS server IPs themselves must resolve via the tun — if
+    // they escape to the physical interface, queries leak to the LAN
+    // resolver even while the covering routes are correct.
+    for dns in &cfg.dns_servers {
+        probes.push((*dns, true));
     }
     for relay in &cfg.relay_addrs {
         probes.push((*relay, false));
@@ -705,42 +749,66 @@ impl<O: NetOps> RouteGuard<O> {
 /// returns; the select! arm on it exists only for API symmetry with the
 /// Windows watchdog. NOTE: the Windows watchdog's drift-to-disconnect
 /// behaviour has this same fail-open gap — flagged for a follow-up.
-pub async fn watchdog<O: NetOps>(snapshot: WatchdogSnapshot, ops: O) -> anyhow::Result<()> {
+pub async fn watchdog<O: NetOps + Clone>(snapshot: WatchdogSnapshot, ops: O) -> anyhow::Result<()>
+where
+    O: Send + 'static,
+{
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
     let mut drift_reported = false;
     loop {
         interval.tick().await;
-        match ops.dns_matches(&snapshot.dns_we_set) {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::warn!("DNS drifted off the tunnel servers; reapplying");
-                if let Err(e) = ops.set_dns(&snapshot.dns_we_set) {
-                    tracing::error!("watchdog DNS reapply failed: {:#}", e);
-                }
-            }
-            Err(e) => {
-                tracing::warn!("watchdog DNS check failed: {:#}", e);
-            }
-        }
-        let mut probes: Vec<(IpAddr, bool)> = vec![(PROBE_V4, true)];
-        if snapshot.has_v6_lease {
-            probes.push((PROBE_V6, true));
-        }
-        for relay in &snapshot.relay_addrs {
-            probes.push((*relay, false));
-        }
-        let mut drifted = false;
-        for (addr, expect_tun) in probes {
-            match ops.resolves_via_tun(addr, &snapshot.tun_name) {
-                Ok(via) if via == expect_tun => {}
-                Ok(_) => {
-                    drifted = true;
+        // The ops run root-owned subprocesses; each tick's blocking work
+        // goes on the blocking pool so the runtime thread is never stalled
+        // behind a slow fork/exec.
+        let ops2 = ops.clone();
+        let snap = snapshot.clone();
+        let drifted = match tokio::task::spawn_blocking(move || {
+            match ops2.dns_matches(&snap.dns_we_set) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!("DNS drifted off the tunnel servers; reapplying");
+                    if let Err(e) = ops2.set_dns(&snap.dns_we_set) {
+                        tracing::error!("watchdog DNS reapply failed: {:#}", e);
+                    }
                 }
                 Err(e) => {
-                    tracing::warn!("watchdog probe for {} failed: {:#}", addr, e);
+                    tracing::warn!("watchdog DNS check failed: {:#}", e);
                 }
             }
-        }
+            let mut probes: Vec<(IpAddr, bool)> = vec![(PROBE_V4, true)];
+            if snap.has_v6_lease {
+                probes.push((PROBE_V6, true));
+            } else {
+                probes.push((PROBE_V6, false));
+            }
+            for dns in &snap.dns_we_set {
+                probes.push((*dns, true));
+            }
+            for relay in &snap.relay_addrs {
+                probes.push((*relay, false));
+            }
+            let mut drifted = false;
+            for (addr, expect_tun) in probes {
+                match ops2.resolves_via_tun(addr, &snap.tun_name) {
+                    Ok(via) if via == expect_tun => {}
+                    Ok(_) => {
+                        drifted = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!("watchdog probe for {} failed: {:#}", addr, e);
+                    }
+                }
+            }
+            drifted
+        })
+        .await
+        {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!("watchdog blocking task failed to join: {:#}", e);
+                false
+            }
+        };
         if drifted && !drift_reported {
             drift_reported = true;
             tracing::error!(
@@ -764,7 +832,7 @@ fn rollback<O: NetOps>(ops: &O, state: &State, state_path: &Path, keep_dns_and_f
         // and rewrite the DNS-only record. Full restore happens on stop,
         // give-up or signal.
         for prefix in &state.covering_installed {
-            let _ = ops.del_covering_route(prefix);
+            let _ = ops.del_covering_route(prefix, &state.tun_name);
         }
         for relay in &state.host_routes_installed {
             let _ = ops.del_host_route(*relay);
@@ -783,7 +851,7 @@ fn rollback<O: NetOps>(ops: &O, state: &State, state_path: &Path, keep_dns_and_f
         let _ = ops.restore_dns(&state.dns_backup, &state.dns_we_set);
     }
     for prefix in &state.covering_installed {
-        let _ = ops.del_covering_route(prefix);
+        let _ = ops.del_covering_route(prefix, &state.tun_name);
     }
     for relay in &state.host_routes_installed {
         let _ = ops.del_host_route(*relay);
@@ -867,8 +935,8 @@ mod tests {
                 if blackhole { " blackhole" } else { "" }
             ))
         }
-        fn del_covering_route(&self, prefix: &str) -> Result<()> {
-            self.record(&format!("del_cover {}", prefix))
+        fn del_covering_route(&self, prefix: &str, tun_name: &str) -> Result<()> {
+            self.record(&format!("del_cover {} dev {}", prefix, tun_name))
         }
         fn capture_dns(&self) -> Result<DnsBackup> {
             self.record("capture_dns")?;
@@ -894,9 +962,18 @@ mod tests {
             if let Some(v) = *self.probe_via.lock().unwrap() {
                 return Ok(v);
             }
-            // Default: the fixed probe addresses resolve via the tun, relay
-            // addresses do not.
-            Ok(addr == PROBE_V4 || addr == PROBE_V6)
+            // Default: the fixed probe addresses and the tunnel DNS IPs
+            // resolve via the tun; relay addresses do not. PROBE_V6 only
+            // resolves via the tun when a v6 gateway exists (lease case);
+            // without one the covering route is a blackhole and the probe
+            // must not resolve via the tun.
+            Ok(if addr == IpAddr::from([203, 0, 113, 7]) {
+                false
+            } else if addr == PROBE_V6 {
+                self.gateway6.lock().unwrap().is_some()
+            } else {
+                true
+            })
         }
 
         fn dns_matches(&self, _expected: &[IpAddr]) -> Result<bool> {
@@ -969,7 +1046,7 @@ mod tests {
         let got = ops.entries();
         assert!(got.contains(&"restore_dns".to_string()), "{:?}", got);
         assert!(
-            got.contains(&"del_cover 0.0.0.0/1".to_string()),
+            got.contains(&"del_cover 0.0.0.0/1 dev utun5".to_string()),
             "{:?}",
             got
         );
@@ -1003,7 +1080,7 @@ mod tests {
         // …routes cleared for the fresh apply. The FLOOR STAYS: it is the
         // whole point of the handoff — the gap between attempts is blocked.
         assert!(
-            got.contains(&"del_cover 0.0.0.0/1".to_string()),
+            got.contains(&"del_cover 0.0.0.0/1 dev utun5".to_string()),
             "{:?}",
             got
         );
@@ -1048,7 +1125,7 @@ mod tests {
         let got = ops.entries();
         assert!(got.contains(&"restore_dns".to_string()), "{:?}", got);
         assert!(
-            got.contains(&"del_cover 0.0.0.0/1".to_string()),
+            got.contains(&"del_cover 0.0.0.0/1 dev utun5".to_string()),
             "{:?}",
             got
         );
@@ -1110,7 +1187,7 @@ mod tests {
         let got = ops.entries();
         assert!(got.contains(&"restore_dns".to_string()), "{:?}", got);
         assert!(
-            got.contains(&"del_cover 0.0.0.0/1".to_string()),
+            got.contains(&"del_cover 0.0.0.0/1 dev utun5".to_string()),
             "{:?}",
             got
         );
@@ -1183,11 +1260,15 @@ mod tests {
         let got = ops.entries();
         // Every installed route was rolled back.
         assert!(
-            got.contains(&"del_cover 0.0.0.0/1".to_string()),
+            got.contains(&"del_cover 0.0.0.0/1 dev utun5".to_string()),
             "{:?}",
             got
         );
-        assert!(got.contains(&"del_cover 8000::/1".to_string()), "{:?}", got);
+        assert!(
+            got.contains(&"del_cover 8000::/1 dev utun5".to_string()),
+            "{:?}",
+            got
+        );
         assert!(
             got.contains(&"del_host 203.0.113.7".to_string()),
             "{:?}",

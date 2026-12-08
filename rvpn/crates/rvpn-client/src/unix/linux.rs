@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 
 use super::routes::{DnsBackup, DnsEntry, Gateway, NetOps};
 
+#[derive(Clone)]
 pub struct LinuxOps {
     tun_name: String,
 }
@@ -197,11 +198,42 @@ impl NetOps for LinuxOps {
         }
     }
 
-    fn del_covering_route(&self, prefix: &str) -> Result<()> {
-        if prefix.contains(':') {
-            run(&[bin(IP_CANDIDATES)?, "-6", "route", "delete", prefix]).map(|_| ())
+    /// Delete only if the route still belongs to OUR device (`dev
+    /// <tun>`), so another VPN's identical /1 routes are untouched. The
+    /// kernel treats a missing route as an error; a dead device already
+    /// dropped its routes, so that is a no-op for us.
+    fn del_covering_route(&self, prefix: &str, tun_name: &str) -> Result<()> {
+        let argv = if prefix.contains(':') {
+            [
+                bin(IP_CANDIDATES)?,
+                "-6",
+                "route",
+                "delete",
+                prefix,
+                "dev",
+                tun_name,
+            ]
         } else {
-            run(&[bin(IP_CANDIDATES)?, "route", "delete", prefix]).map(|_| ())
+            [
+                bin(IP_CANDIDATES)?,
+                "route",
+                "delete",
+                prefix,
+                "dev",
+                tun_name,
+            ]
+        };
+        match run(&argv) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                tracing::debug!(
+                    "covering route {} dev {} not removed (already gone or not ours): {:#}",
+                    prefix,
+                    tun_name,
+                    e
+                );
+                Ok(())
+            }
         }
     }
 
@@ -222,15 +254,60 @@ impl NetOps for LinuxOps {
         })
     }
 
+    /// S3: /etc/resolv.conf must be the systemd-resolved stub (symlink to
+    /// /run/systemd/resolve/stub-resolv.conf, or a file pointing at
+    /// 127.0.0.53). Anything else means resolved never handles lookups and
+    /// per-link DNS cannot take effect — refuse instead of leaking.
+    fn verify_resolv_conf_is_stub() -> Result<()> {
+        let p = std::path::Path::new("/etc/resolv.conf");
+        if let Ok(target) = std::fs::read_link(p) {
+            let t = target.to_string_lossy();
+            if t.contains("systemd/resolve") {
+                return Ok(());
+            }
+            bail!(
+                "/etc/resolv.conf symlinks to {} — not the systemd-resolved stub; refusing to set link DNS",
+                t
+            );
+        }
+        let content = std::fs::read_to_string(p).context("read /etc/resolv.conf")?;
+        if content.lines().any(|l| l.trim() == "nameserver 127.0.0.53") {
+            Ok(())
+        } else {
+            bail!(
+                "/etc/resolv.conf is a static file without the resolved stub (127.0.0.53) — refusing to set link DNS"
+            )
+        }
+    }
+
     fn set_dns(&self, servers: &[IpAddr]) -> Result<()> {
         let args: Vec<String> = servers.iter().map(|s| s.to_string()).collect();
         match detect_dns_mechanism()? {
             DnsMechanism::Resolvectl => {
+                // The link DNS only takes effect when /etc/resolv.conf is
+                // the systemd-resolved stub. A static file (or another
+                // manager's file) means resolved never sees the queries —
+                // they would keep going to the LAN resolver. Refuse instead
+                // of silently leaking.
+                verify_resolv_conf_is_stub()?;
                 let mut argv = vec![bin(RESOLVECTL_CANDIDATES)?, "dns", &self.tun_name];
                 argv.extend(args.iter().map(|s| s.as_str()));
                 run(&argv)?;
-                // Route ALL lookups to the tunnel link.
+                // Route ALL lookups to the tunnel link. If another link
+                // already owns "~." our domain command fails loudly instead
+                // of queries being captured by that link's DNS.
                 run(&[bin(RESOLVECTL_CANDIDATES)?, "domain", &self.tun_name, "~."])?;
+                // Verify the link actually took our servers.
+                let status = run(&[bin(RESOLVECTL_CANDIDATES)?, "status", &self.tun_name])?;
+                for srv in servers {
+                    if !status.contains(&srv.to_string()) {
+                        bail!(
+                            "resolvectl verify failed: {} not in link {} DNS after set — refusing to connect",
+                            srv,
+                            self.tun_name
+                        );
+                    }
+                }
                 Ok(())
             }
             DnsMechanism::Resolvconf => {
@@ -253,7 +330,23 @@ impl NetOps for LinuxOps {
                 if !status.success() {
                     bail!("resolvconf -a failed ({})", status);
                 }
-                Ok(())
+                // Verify: openresolv merges records and re-orders them —
+                // our servers must be the FIRST the resolver will query,
+                // otherwise lookups leak to the LAN resolver alongside us.
+                // A mismatch refuses the connect instead of leaking.
+                let merged = std::fs::read_to_string("/etc/resolv.conf")
+                    .context("read merged /etc/resolv.conf after resolvconf -a")?;
+                let first_ns = merged
+                    .lines()
+                    .find_map(|l| l.strip_prefix("nameserver"))
+                    .map(|r| r.trim().to_string());
+                match first_ns {
+                    Some(ns) if servers.iter().any(|s| s.to_string() == ns) => Ok(()),
+                    other => bail!(
+                        "resolvconf ordering leak: first resolver is {:?}, expected one of ours — refusing to connect",
+                        other
+                    ),
+                }
             }
         }
     }

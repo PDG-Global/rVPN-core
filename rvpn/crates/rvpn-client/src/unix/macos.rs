@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::routes::{DnsBackup, DnsEntry, Gateway, NetOps};
 
+#[derive(Clone)]
 pub struct MacOsOps;
 
 impl MacOsOps {
@@ -32,7 +33,6 @@ impl MacOsOps {
         run(&["/sbin/pfctl", "-X", &token.to_string()])?;
         Ok(())
     }
-
 }
 
 fn run(argv: &[&str]) -> Result<String> {
@@ -82,7 +82,6 @@ fn run_stdin(argv: &[&str], input: &str) -> Result<String> {
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
-
 
 impl NetOps for MacOsOps {
     fn default_gateway(&self) -> Result<Gateway> {
@@ -200,12 +199,43 @@ impl NetOps for MacOsOps {
         }
     }
 
-    fn del_covering_route(&self, prefix: &str) -> Result<()> {
-        if prefix.contains(':') {
-            run(&["/sbin/route", "-n", "delete", "-inet6", "-net", prefix]).map(|_| ())
+    /// Delete only if the route still belongs to OUR device: deleting by
+    /// prefix alone would remove another VPN's identical /1 routes. `route
+    /// -n get` reports the interface; a mismatch (another VPN's route, or
+    /// the kernel already dropped ours with the dead device) means SKIP,
+    /// not delete.
+    fn del_covering_route(&self, prefix: &str, tun_name: &str) -> Result<()> {
+        let get = if prefix.contains(':') {
+            run(&["/sbin/route", "-n", "get", "-inet6", prefix])
         } else {
-            run(&["/sbin/route", "-n", "delete", "-net", prefix]).map(|_| ())
+            run(&["/sbin/route", "-n", "get", prefix])
+        };
+        let owned = match &get {
+            Ok(out) => out
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("interface:"))
+                .map(|i| i.trim() == tun_name)
+                .unwrap_or(false),
+            // Route gone already (dead device dropped it) — nothing to do.
+            Err(_) => false,
+        };
+        if owned {
+            if prefix.contains(':') {
+                let _ = run(&["/sbin/route", "-n", "delete", "-inet6", "-net", prefix])?;
+            } else {
+                let _ = run(&["/sbin/route", "-n", "delete", "-net", prefix])?;
+            }
+            return Ok(());
         }
+        if get.is_ok() {
+            tracing::warn!(
+                "covering route {} is owned by another interface — leaving it alone",
+                prefix
+            );
+        } else {
+            tracing::debug!("covering route {} already gone with the device", prefix);
+        }
+        Ok(())
     }
 
     fn capture_dns(&self) -> Result<DnsBackup> {
@@ -234,11 +264,11 @@ impl NetOps for MacOsOps {
     }
 
     fn restore_dns(&self, backup: &DnsBackup, still_ours: &[IpAddr]) -> Result<()> {
-        // S7: continue per entry; only the aggregate failure propagates (the
+        // Continue per entry; only the aggregate failure propagates (the
         // caller keeps the state file when any entry failed, so a later
         // crash restore can retry the rest).
         let mut failed: Vec<String> = Vec::new();
-        // S6: a service that appeared mid-session has no backup entry but
+        // A service that appeared mid-session has no backup entry but
         // carries our DNS; resetting it to Empty (DHCP) is the sensible
         // restore — otherwise it would stay pointed at the tunnel resolver
         // after stop.
