@@ -21,7 +21,7 @@ impl LinuxOps {
 }
 
 /// Absolute, root-owned paths for the binaries we run as root — never a
-/// PATH lookup (S1).
+/// PATH lookup.
 const IP_CANDIDATES: &[&str] = &["/usr/sbin/ip", "/sbin/ip", "/bin/ip", "/usr/bin/ip"];
 const RESOLVECTL_CANDIDATES: &[&str] = &[
     "/usr/bin/resolvectl",
@@ -31,7 +31,7 @@ const RESOLVECTL_CANDIDATES: &[&str] = &[
 const RESOLVCONF_CANDIDATES: &[&str] = &["/usr/sbin/resolvconf", "/sbin/resolvconf"];
 const NFT_CANDIDATES: &[&str] = &["/usr/sbin/nft", "/sbin/nft"];
 
-fn bin(candidates: &[&str]) -> Result<&'static str> {
+fn bin(candidates: &[&'static str]) -> Result<&'static str> {
     for c in candidates {
         if std::path::Path::new(c).exists() {
             return Ok(c);
@@ -117,7 +117,17 @@ impl NetOps for LinuxOps {
 
     fn default_gateway6(&self) -> Result<Option<Gateway>> {
         // No v6 default route is a normal case (v4-only network): None.
-        let out = run(&[bin(IP_CANDIDATES)?, "-6", "route", "show", "default"])?;
+        // A disabled IPv6 stack makes `ip -6` fail outright — map that to
+        // None too instead of failing the apply (IPv6-disabled Linux counts
+        // as "no v6 gateway", i.e. already blocked by the covering
+        // blackhole).
+        let out = match run(&[bin(IP_CANDIDATES)?, "-6", "route", "show", "default"]) {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::debug!("ip -6 route failed (IPv6 disabled?): {:#}", e);
+                return Ok(None);
+            }
+        };
         for line in out.lines() {
             if let Some(rest) = line.strip_prefix("default") {
                 let mut via = None;
@@ -266,47 +276,51 @@ impl NetOps for LinuxOps {
     }
     /// The blocking floor: an nft output chain — loopback, the tun device,
     /// and the relay addresses pass; everything else drops. It survives
-    /// the tun device going away, so the reconnect gap is blocked (B1).
+    /// the tun device going away, so the reconnect gap is blocked.
     /// A dedicated `inet rvpn` table keeps us out of the user's own nft
     /// rules; the base chain's drop policy acts before their chains.
-    fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<()> {
+    /// Replaced atomically via stdin (`nft -f -` applies the whole input as
+    /// one transaction), so a reconnect re-install does not append duplicate
+    /// rules to a growing chain. `destroy` drops the old table silently if
+    /// it is absent. The table name is distinctive; DHCP renewals and IPv6
+    /// neighbour discovery are passed, or a long session loses its lease or
+    /// its v6 gateway.
+    fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64> {
         let nft = bin(NFT_CANDIDATES)?;
-        run(&[nft, "add", "table", "inet", "rvpn"])?;
-        run(&[
-            nft,
-            "add",
-            "chain",
-            "inet",
-            "rvpn",
-            "output",
-            "{ type filter hook output priority 0; policy drop; }",
-        ])?;
-        run(&[
-            nft, "add", "rule", "inet", "rvpn", "output", "oif", "lo", "accept",
-        ])?;
-        run(&[
-            nft, "add", "rule", "inet", "rvpn", "output", "oifname", tun_name, "accept",
-        ])?;
+        let mut rules = String::new();
+        rules.push_str("destroy table inet rvpn_floor\n");
+        rules.push_str("table inet rvpn_floor {\n");
+        rules.push_str("    chain output {\n");
+        rules.push_str("        type filter hook output priority 0; policy drop;\n");
+        rules.push_str("        oif \"lo\" accept\n");
+        rules.push_str(&format!("        oifname \"{}\" accept\n", tun_name));
+        rules.push_str("        udp sport 68 udp dport 67 accept\n");
+        rules.push_str("        udp sport 546 udp dport 547 accept\n");
+        rules.push_str("        ip6 daddr fe80::/10 accept\n");
+        rules.push_str("        icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n");
         for relay in relays {
-            let family = if relay.is_ipv4() { "ip" } else { "ip6" };
-            run(&[
-                nft,
-                "add",
-                "rule",
-                "inet",
-                "rvpn",
-                "output",
-                family,
-                "daddr",
-                &relay.to_string(),
-                "accept",
-            ])?;
+            let rule = if relay.is_ipv4() {
+                format!("        ip daddr {} accept\n", relay)
+            } else {
+                format!("        ip6 daddr {} accept\n", relay)
+            };
+            rules.push_str(&rule);
         }
-        Ok(())
+        rules.push_str("    }\n");
+        rules.push_str("}\n");
+        run_stdin(&[nft, "-f", "-"], &rules)?;
+        Ok(0)
     }
 
     fn remove_floor(&self) -> Result<()> {
-        run(&[bin(NFT_CANDIDATES)?, "delete", "table", "inet", "rvpn"])
+        // Tolerate "no such table": startup cleanup calls this even when no
+        // floor was ever installed (remove leftovers by name regardless of
+        // what the state file says). Also remove the legacy table name from
+        // the previous revision.
+        let nft = bin(NFT_CANDIDATES)?;
+        let _ = run(&[nft, "delete", "table", "inet", "rvpn_floor"]);
+        let _ = run(&[nft, "delete", "table", "inet", "rvpn"]);
+        Ok(())
     }
 
     fn resolves_via_tun(&self, addr: IpAddr, tun_name: &str) -> Result<bool> {

@@ -73,13 +73,21 @@ pub trait NetOps {
     /// (e.g. network-service change) and the watchdog reapplies.
     fn dns_matches(&self, expected: &[IpAddr]) -> Result<bool>;
 
-    /// The blocking floor (B1): reject everything leaving the host except
+    /// The blocking floor: reject everything leaving the host except
     /// via the tun device, the relay addresses, and loopback. Installed
     /// BEFORE the routes, it survives the tun device going away — the gap
     /// between reconnect attempts is blocked, not leaking. pf anchor on
     /// macOS, an nft output chain on Linux.
-    fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<()>;
+    /// Returns a token identifying the pf enablement WE created (0 =
+    /// platform has none or pf was already enabled by someone else); the
+    /// token is persisted in the state file and released on restore.
+    fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64>;
     fn remove_floor(&self) -> Result<()>;
+    /// Release the enable token returned by install_floor (macOS pfctl -X).
+    /// Default: platforms without a token concept do nothing.
+    fn release_floor(&self, _token: u64) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -133,6 +141,11 @@ pub struct State {
     /// restore path itself stays blocked until the very end).
     #[serde(default)]
     pub floor_installed: bool,
+    /// pf enable token created when WE enabled pf (0 = none / pf was
+    /// already enabled by someone else); released on restore with -X so pf
+    /// does not stay enabled forever.
+    #[serde(default)]
+    pub floor_token: u64,
 }
 
 const STATE_VERSION: u32 = 1;
@@ -165,19 +178,27 @@ impl<O: NetOps> RouteGuard<O> {
                 tracing::warn!("failed to delete host route {}: {:#}", relay, e);
             }
         }
-        let _ = std::fs::remove_file(&self.state_path);
         // The floor comes out LAST: until then, everything is still
-        // blocked, so the restore sequence itself cannot leak.
+        // blocked, so the restore sequence itself cannot leak. The state
+        // file is removed only AFTER the floor is gone: a crash between
+        // unlink and removal would leave the block installed with no
+        // record and the user offline until reboot.
         if self.state.floor_installed {
             if let Err(e) = self.ops.remove_floor() {
                 tracing::warn!("failed to remove the blocking floor: {:#}", e);
             }
+            if self.state.floor_token != 0 {
+                if let Err(e) = self.ops.release_floor(self.state.floor_token) {
+                    tracing::warn!("failed to release the pf enable token: {:#}", e);
+                }
+            }
         }
+        let _ = std::fs::remove_file(&self.state_path);
     }
 
-    /// The tun device name this guard holds (reconnect same-name fast
-    /// path: if a reconnect comes up on the same interface, the routes are
-    /// still correct and nothing is reapplied).
+    /// The tun device name this guard holds. Name equality is never
+    /// trusted for re-verify: every reconnect attempt reinstalls and
+    /// re-verifies regardless of the device name.
     pub fn tun_name(&self) -> &str {
         &self.state.tun_name
     }
@@ -186,12 +207,12 @@ impl<O: NetOps> RouteGuard<O> {
     /// restore here would leak queries to the physical interface between
     /// attempts), remove the stale routes (they reference the old, now
     /// closed tun device) and the state file, and defuse the Drop. The
-    /// caller immediately applies fresh routes + DNS for the new device,
-    /// so there is no unprotected window for traffic either: the covering
-    /// routes are gone only while the tun device itself is closed and
-    /// nothing can flow.
+    /// caller immediately applies fresh routes + DNS for the new device.
+    /// While the device is closed the blocking floor is what keeps traffic
+    /// from leaking — the floor is installed before any route work and
+    /// survives the device going away.
     /// Hand off for a reconnect onto a new tun device, WITHOUT losing the
-    /// original DNS backup (B2): the state file is rewritten FIRST (DNS
+    /// original DNS backup: the state file is rewritten FIRST (DNS
     /// only — the routes are about to go), then the stale routes are
     /// deleted, and the returned DnsCarried feeds the next apply. A crash
     /// mid-handoff restores DNS correctly; the next apply never re-captures
@@ -200,6 +221,7 @@ impl<O: NetOps> RouteGuard<O> {
         let carried = DnsCarried {
             backup: self.state.dns_backup.clone(),
             dns_we_set: self.state.dns_we_set.clone(),
+            floor_token: self.state.floor_token,
         };
         let mut dns_only = self.state.clone();
         dns_only.covering_installed = Vec::new();
@@ -234,6 +256,10 @@ impl<O: NetOps> RouteGuard<O> {
 pub struct DnsCarried {
     pub backup: DnsBackup,
     pub dns_we_set: Vec<IpAddr>,
+    /// Carried so a reconnect does not lose "who enabled pf": the floor
+    /// stays installed across the device swap and its token must survive
+    /// to the final restore.
+    pub floor_token: u64,
 }
 
 impl<O: NetOps> Drop for RouteGuard<O> {
@@ -356,6 +382,17 @@ pub fn restore_from_state_file<O: NetOps>(state_path: &Path, make_ops: impl Fn(&
     restore_from_state_file_inner(state_path, make_ops, false)
 }
 
+/// Startup cleanup: ALWAYS remove our own blocking floor by name
+/// (anchor/table), even when there is no state file — a crash in the
+/// unlink gap of a previous run leaves the block installed with no
+/// record, and without this the user is offline until reboot. Ops treat
+/// "no such anchor/table" as success.
+pub fn remove_leftover_floor<O: NetOps>(ops: &O) {
+    if let Err(e) = ops.remove_floor() {
+        tracing::debug!("no leftover blocking floor to remove: {:#}", e);
+    }
+}
+
 fn restore_from_state_file_inner<O: NetOps>(
     state_path: &Path,
     make_ops: impl Fn(&State) -> O,
@@ -397,7 +434,6 @@ fn restore_from_state_file_inner<O: NetOps>(
             );
         }
     }
-    let _ = std::fs::remove_file(state_path);
     if state.floor_installed {
         if let Err(e) = ops.remove_floor() {
             tracing::warn!(
@@ -405,7 +441,15 @@ fn restore_from_state_file_inner<O: NetOps>(
                 e
             );
         }
+        if state.floor_token != 0 {
+            let _ = ops.release_floor(state.floor_token);
+        }
     }
+    // The file goes away only AFTER the floor is gone: a crash in between
+    // leaves the block installed with no record and the user offline until
+    // reboot (startup removes leftovers by name, but DNS would still be
+    // stale).
+    let _ = std::fs::remove_file(state_path);
 }
 
 /// Apply fail-closed routes + DNS. On any failure, everything already
@@ -427,19 +471,33 @@ pub fn apply_with_ops<O: NetOps>(
     let gateway_v6 = ops
         .default_gateway6()
         .context("read IPv6 default gateway")?;
+    // Build the initial State from the carried handoff when reconnecting:
+    // the DNS backup, floor ownership and the pf token must survive the
+    // reconnect window, or a crash here loses them (the next capture would
+    // record tunnel DNS as "original"; pf would stay enabled with no token
+    // on disk). The first persist below already carries them.
+    let (dns_backup, floor_installed, floor_token) = match &carried {
+        Some(c) => (c.backup.clone(), true, c.floor_token),
+        None => (DnsBackup::default(), false, 0),
+    };
+    let dns_we_set = match &carried {
+        Some(c) => c.dns_we_set.clone(),
+        None => cfg.dns_servers.clone(),
+    };
     let mut state = State {
         version: STATE_VERSION,
         pid: std::process::id(),
         relay_addrs: cfg.relay_addrs.clone(),
         tun_name: cfg.tun_name.clone(),
         gateway: gateway.clone(),
-        dns_backup: DnsBackup::default(),
-        dns_we_set: cfg.dns_servers.clone(),
+        dns_backup,
+        dns_we_set,
         covering_installed: Vec::new(),
         host_routes_installed: Vec::new(),
         has_v6_lease: cfg.has_v6_lease,
         gateway_v6: gateway_v6.clone(),
-        floor_installed: false,
+        floor_installed,
+        floor_token,
     };
 
     // Persist intent BEFORE the first change, then persist the result
@@ -452,18 +510,32 @@ pub fn apply_with_ops<O: NetOps>(
     }
 
     // The blocking floor goes in FIRST: every later step of this apply —
-    // and the gap between reconnect attempts — is already covered.
-    match ops.install_floor(&cfg.relay_addrs, &cfg.tun_name) {
-        Ok(()) => {
-            state.floor_installed = true;
-            if let Err(e) = persist(&state) {
-                rollback(&ops, &state, state_path);
-                return Err(e).context("persist state after floor — refusing to connect");
-            }
+    // and the gap between reconnect attempts — is already covered. On a
+    // reconnect it is already installed (carried), so only a fresh session
+    // installs it. floor_installed is persisted BEFORE the install, so a
+    // crash in the gap is recorded, and again WITH the token afterwards.
+    if state.floor_installed {
+        tracing::debug!("blocking floor carried across reconnect — keeping it");
+    } else {
+        state.floor_installed = true;
+        if let Err(e) = persist(&state) {
+            state.floor_installed = false;
+            return Err(e).context("persist floor intent — refusing to connect");
         }
-        Err(e) => {
-            rollback(&ops, &state, state_path);
-            return Err(e).context("install blocking floor — refusing to connect");
+        match ops.install_floor(&cfg.relay_addrs, &cfg.tun_name) {
+            Ok(token) => {
+                state.floor_token = token;
+                if let Err(e) = persist(&state) {
+                    rollback(&ops, &state, state_path, carried.is_some());
+                    return Err(e).context("persist state after floor — refusing to connect");
+                }
+            }
+            Err(e) => {
+                state.floor_installed = false;
+                state.floor_token = 0;
+                rollback(&ops, &state, state_path, carried.is_some());
+                return Err(e).context("install blocking floor — refusing to connect");
+            }
         }
     }
 
@@ -490,12 +562,12 @@ pub fn apply_with_ops<O: NetOps>(
             Ok(()) => {
                 state.host_routes_installed.push(*relay);
                 if let Err(e) = persist(&state) {
-                    rollback(&ops, &state, state_path);
+                    rollback(&ops, &state, state_path, carried.is_some());
                     return Err(e).context("persist state after host route — refusing to connect");
                 }
             }
             Err(e) => {
-                rollback(&ops, &state, state_path);
+                rollback(&ops, &state, state_path, carried.is_some());
                 return Err(e).with_context(|| format!("add host route to {}", relay));
             }
         }
@@ -508,13 +580,13 @@ pub fn apply_with_ops<O: NetOps>(
             Ok(()) => {
                 state.covering_installed.push(prefix.to_string());
                 if let Err(e) = persist(&state) {
-                    rollback(&ops, &state, state_path);
+                    rollback(&ops, &state, state_path, carried.is_some());
                     return Err(e)
                         .context("persist state after covering route — refusing to connect");
                 }
             }
             Err(e) => {
-                rollback(&ops, &state, state_path);
+                rollback(&ops, &state, state_path, carried.is_some());
                 return Err(e).with_context(|| format!("add covering route {}", prefix));
             }
         }
@@ -525,36 +597,32 @@ pub fn apply_with_ops<O: NetOps>(
     // the routes). On a reconnect device swap the backup is CARRIED from the
     // previous session — re-capturing would record the tunnel DNS as
     // "original" and leave macOS pointing at the tunnel resolver on stop.
-    match &carried {
-        Some(c) => {
-            state.dns_backup = c.backup.clone();
-            state.dns_we_set = c.dns_we_set.clone();
-            if let Err(e) = persist(&state) {
-                rollback(&ops, &state, state_path);
-                return Err(e).context("persist carried DNS backup — refusing to connect");
-            }
-        }
-        None => match ops.capture_dns() {
+    // On a reconnect the backup came in with the initial state (carried);
+    // only a fresh session captures. Re-capturing here would record the
+    // tunnel DNS as "original" and leave macOS pointing at the tunnel
+    // resolver on stop.
+    if carried.is_none() {
+        match ops.capture_dns() {
             Ok(backup) => {
                 state.dns_backup = backup;
                 if let Err(e) = persist(&state) {
-                    rollback(&ops, &state, state_path);
+                    rollback(&ops, &state, state_path, false);
                     return Err(e).context("persist DNS backup — refusing to connect");
                 }
             }
             Err(e) => {
-                rollback(&ops, &state, state_path);
+                rollback(&ops, &state, state_path, false);
                 return Err(e).context("capture DNS configuration");
             }
-        },
+        }
     }
     if let Err(e) = ops.set_dns(&cfg.dns_servers) {
         let _ = ops.restore_dns(&state.dns_backup, &state.dns_we_set);
-        rollback(&ops, &state, state_path);
+        rollback(&ops, &state, state_path, carried.is_some());
         return Err(e).context("set tunnel DNS — refusing to connect (fail closed)");
     }
     if let Err(e) = persist(&state) {
-        rollback(&ops, &state, state_path);
+        rollback(&ops, &state, state_path, carried.is_some());
         return Err(e).context("persist state after set DNS — refusing to connect");
     }
 
@@ -573,7 +641,7 @@ pub fn apply_with_ops<O: NetOps>(
         match ops.resolves_via_tun(addr, &cfg.tun_name) {
             Ok(via) if via == expect_tun => {}
             Ok(via) => {
-                rollback(&ops, &state, state_path);
+                rollback(&ops, &state, state_path, carried.is_some());
                 bail!(
                     "leak verify failed: {} resolves via {}, expected {} — refusing to connect",
                     addr,
@@ -590,7 +658,7 @@ pub fn apply_with_ops<O: NetOps>(
                 );
             }
             Err(e) => {
-                rollback(&ops, &state, state_path);
+                rollback(&ops, &state, state_path, carried.is_some());
                 return Err(e).with_context(|| format!("leak verify probe for {}", addr));
             }
         }
@@ -688,7 +756,25 @@ pub async fn watchdog<O: NetOps>(snapshot: WatchdogSnapshot, ops: O) -> anyhow::
     }
 }
 
-fn rollback<O: NetOps>(ops: &O, state: &State, state_path: &Path) {
+fn rollback<O: NetOps>(ops: &O, state: &State, state_path: &Path, keep_dns_and_floor: bool) {
+    if keep_dns_and_floor {
+        // A failed reconnect ATTEMPT must not restore DNS or drop the
+        // floor: the client sleeps and retries, and between retries
+        // traffic would be in the clear. Undo only this attempt's routes
+        // and rewrite the DNS-only record. Full restore happens on stop,
+        // give-up or signal.
+        for prefix in &state.covering_installed {
+            let _ = ops.del_covering_route(prefix);
+        }
+        for relay in &state.host_routes_installed {
+            let _ = ops.del_host_route(*relay);
+        }
+        let mut dns_only = state.clone();
+        dns_only.covering_installed = Vec::new();
+        dns_only.host_routes_installed = Vec::new();
+        let _ = write_state(state_path, &dns_only);
+        return;
+    }
     // DNS first when it was captured: a refused connect must never leave
     // the system pointed at tunnel servers (that is a leak in the other
     // direction — and breaks resolution once the routes are gone).
@@ -702,12 +788,18 @@ fn rollback<O: NetOps>(ops: &O, state: &State, state_path: &Path) {
     for relay in &state.host_routes_installed {
         let _ = ops.del_host_route(*relay);
     }
+    // The floor comes out LAST and the state file is removed only AFTER it
+    // is gone: a crash between unlink and removal would leave the block
+    // installed with no record and the user offline until reboot.
+    if state.floor_installed {
+        let _ = ops.remove_floor();
+        if state.floor_token != 0 {
+            let _ = ops.release_floor(state.floor_token);
+        }
+    }
     // A CONTROLLED rollback undoes everything: the crash-recovery file goes
     // with it (it would otherwise describe an empty-but-present record).
     let _ = std::fs::remove_file(state_path);
-    if state.floor_installed {
-        let _ = ops.remove_floor();
-    }
 }
 
 #[cfg(test)]
@@ -811,7 +903,7 @@ mod tests {
             Ok(!*self.dns_drifted.lock().unwrap())
         }
 
-        fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<()> {
+        fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64> {
             if self.fail_on.lock().unwrap().as_deref() == Some("install_floor") {
                 anyhow::bail!("mock failure on install_floor");
             }
@@ -820,7 +912,7 @@ mod tests {
                 relays.len(),
                 tun_name
             ));
-            Ok(())
+            Ok(0)
         }
 
         fn remove_floor(&self) -> Result<()> {
@@ -925,7 +1017,7 @@ mod tests {
             "floor must survive the handoff: {:?}",
             got
         );
-        // The state file is rewritten DNS-only (B2): the carried backup
+        // The state file is rewritten DNS-only: the carried backup
         // survives, the route lists are empty, and a crash mid-handoff
         // restores DNS correctly.
         assert!(state.exists(), "DNS-only state rewritten");
@@ -1011,6 +1103,7 @@ mod tests {
             has_v6_lease: false,
             gateway_v6: None,
             floor_installed: false,
+            floor_token: 0,
         };
         write_state(&state_path, &crashed).unwrap();
         restore_from_state_file_inner(&state_path, |_| ops.clone(), true);
@@ -1068,6 +1161,7 @@ mod tests {
             has_v6_lease: false,
             gateway_v6: None,
             floor_installed: false,
+            floor_token: 0,
         };
         write_state(&state_path, &crashed).unwrap();
         std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o666)).unwrap();
@@ -1129,5 +1223,97 @@ mod tests {
         let mut c = cfg();
         c.relay_addrs = vec![];
         assert!(apply_with_ops(c, &dir.path().join("s.json"), ops, None).is_err());
+    }
+    #[test]
+    fn failed_reconnect_attempt_keeps_floor_and_dns() {
+        // A reconnect carries DNS+floor forward; if the attempt fails, the
+        // rollback must undo ONLY this attempt's routes — the floor stays,
+        // DNS stays (fail closed), and the DNS-only record is rewritten.
+        let ops = MockOps::new();
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let carried = DnsCarried {
+            backup: DnsBackup {
+                entries: vec![DnsEntry {
+                    scope: "Wi-Fi".into(),
+                    original: None,
+                }],
+            },
+            dns_we_set: vec![IpAddr::from([10, 200, 0, 1])],
+            floor_token: 7,
+        };
+        // MockOps fail_on matches the RECORDED op string ("add_cover …").
+        *ops.fail_on.lock().unwrap() = Some("add_cover".to_string());
+        let res = apply_with_ops(cfg(), &state_path, ops.clone(), Some(carried));
+        assert!(res.is_err());
+        let log = ops.log.lock().unwrap();
+        // No new floor install (carried), no DNS restore, no floor removal.
+        assert!(
+            !log.iter().any(|c| c.starts_with("install_floor")),
+            "{:?}",
+            *log
+        );
+        assert!(
+            !log.iter().any(|c| c.starts_with("restore_dns")),
+            "{:?}",
+            *log
+        );
+        assert!(
+            !log.iter().any(|c| c.starts_with("remove_floor")),
+            "{:?}",
+            *log
+        );
+        assert!(
+            !log.iter().any(|c| c.starts_with("capture_dns")),
+            "{:?}",
+            *log
+        );
+        // The state file survives as a DNS-only record with the carried backup.
+        let st = read_state(&state_path, true).expect("state file rewritten");
+        assert_eq!(st.dns_backup.entries.len(), 1);
+        assert!(st.covering_installed.is_empty());
+        assert!(st.host_routes_installed.is_empty());
+        assert!(st.floor_installed);
+        assert_eq!(st.floor_token, 7);
+    }
+
+    #[test]
+    fn reconnect_carried_skips_capture_and_floor_install() {
+        // Successful reconnect: the backup and token come from the handoff,
+        // capture_dns and install_floor are never called, and the final
+        // state keeps the carried backup and token.
+        let ops = MockOps::new();
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let carried = DnsCarried {
+            backup: DnsBackup {
+                entries: vec![DnsEntry {
+                    scope: "Wi-Fi".into(),
+                    original: None,
+                }],
+            },
+            dns_we_set: vec![IpAddr::from([10, 200, 0, 1])],
+            floor_token: 42,
+        };
+        let guard = apply_with_ops(cfg(), &state_path, ops.clone(), Some(carried)).expect("apply");
+        {
+            let log = ops.log.lock().unwrap();
+            assert!(
+                !log.iter().any(|c| c.starts_with("capture_dns")),
+                "{:?}",
+                *log
+            );
+            assert!(
+                !log.iter().any(|c| c.starts_with("install_floor")),
+                "{:?}",
+                *log
+            );
+        } // release the mock's log mutex BEFORE dropping the guard — the
+        // guard's restore logs through the same mutex and would deadlock.
+        let st = read_state(&state_path, true).expect("state");
+        assert_eq!(st.dns_backup.entries.len(), 1);
+        assert_eq!(st.floor_token, 42);
+        assert!(st.floor_installed);
+        drop(guard);
     }
 }

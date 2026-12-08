@@ -11,6 +11,30 @@ use super::routes::{DnsBackup, DnsEntry, Gateway, NetOps};
 
 pub struct MacOsOps;
 
+impl MacOsOps {
+    /// Read the pf enable token printed by `-E` (0 when pf was already
+    /// enabled — nothing for us to release later).
+    fn pf_enable_token(&self) -> Result<u64> {
+        let info = run(&["/sbin/pfctl", "-s", "info"])?;
+        for line in info.lines() {
+            if let Some(t) = line.trim().strip_prefix("Token") {
+                let tok = t.trim().trim_start_matches(':').trim();
+                if let Ok(n) = tok.parse::<u64>() {
+                    return Ok(n);
+                }
+            }
+        }
+        Ok(0)
+    }
+
+    /// Release the pf enable token captured when WE enabled pf.
+    fn pf_release(&self, token: u64) -> Result<()> {
+        run(&["/sbin/pfctl", "-X", &token.to_string()])?;
+        Ok(())
+    }
+
+}
+
 fn run(argv: &[&str]) -> Result<String> {
     let (bin, args) = argv.split_first().context("empty argv")?;
     let out = Command::new(bin)
@@ -27,6 +51,38 @@ fn run(argv: &[&str]) -> Result<String> {
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
+/// run() variant that feeds `input` to the child's stdin (pfctl -f - and
+/// nft -f - load their rules atomically from stdin).
+fn run_stdin(argv: &[&str], input: &str) -> Result<String> {
+    let (bin, args) = argv.split_first().context("empty argv")?;
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawn {}", bin))?;
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().context("child stdin")?;
+        stdin
+            .write_all(input.as_bytes())
+            .with_context(|| format!("write stdin for {}", bin))?;
+    }
+    let out = child
+        .wait_with_output()
+        .with_context(|| format!("wait for {}", bin))?;
+    if !out.status.success() {
+        bail!(
+            "{} failed with status {}: {}",
+            bin,
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
 
 impl NetOps for MacOsOps {
     fn default_gateway(&self) -> Result<Gateway> {
@@ -178,8 +234,49 @@ impl NetOps for MacOsOps {
     }
 
     fn restore_dns(&self, backup: &DnsBackup, still_ours: &[IpAddr]) -> Result<()> {
+        // S7: continue per entry; only the aggregate failure propagates (the
+        // caller keeps the state file when any entry failed, so a later
+        // crash restore can retry the rest).
+        let mut failed: Vec<String> = Vec::new();
+        // S6: a service that appeared mid-session has no backup entry but
+        // carries our DNS; resetting it to Empty (DHCP) is the sensible
+        // restore — otherwise it would stay pointed at the tunnel resolver
+        // after stop.
+        let known: Vec<&str> = backup.entries.iter().map(|e| e.scope.as_str()).collect();
+        for service in active_services()? {
+            if known.contains(&service.as_str()) {
+                continue;
+            }
+            let current = get_dns_servers(&service)?;
+            let ours: Vec<IpAddr> = still_ours.to_vec();
+            match current {
+                Some(cur) if cur == ours => {
+                    tracing::info!(
+                        "service {} appeared mid-session with our DNS — restoring to DHCP",
+                        service
+                    );
+                    if let Err(e) = run(&[
+                        "/usr/sbin/networksetup",
+                        "-setdnsservers",
+                        &service,
+                        "Empty",
+                    ]) {
+                        failed.push(service.clone());
+                        tracing::warn!("S6 restore for {} failed: {:#}", service, e);
+                    }
+                }
+                _ => {}
+            }
+        }
         for entry in &backup.entries {
-            let current = get_dns_servers(&entry.scope)?;
+            let current = match get_dns_servers(&entry.scope) {
+                Ok(c) => c,
+                Err(e) => {
+                    failed.push(entry.scope.clone());
+                    tracing::warn!("read current DNS for {} failed: {:#}", entry.scope, e);
+                    continue;
+                }
+            };
             let ours: Vec<IpAddr> = still_ours.to_vec();
             // Restore only if the current value is still the one we set;
             // a user change meanwhile is left alone and logged.
@@ -195,72 +292,91 @@ impl NetOps for MacOsOps {
                     continue;
                 }
             }
-            match &entry.original {
+            let result = match &entry.original {
                 Some(orig) => {
                     let args: Vec<String> = orig.iter().map(|s| s.to_string()).collect();
                     let mut argv = vec!["/usr/sbin/networksetup", "-setdnsservers", &entry.scope];
                     argv.extend(args.iter().map(|s| s.as_str()));
-                    run(&argv)?;
+                    run(&argv).map(|_| ())
                 }
-                None => {
-                    run(&[
-                        "/usr/sbin/networksetup",
-                        "-setdnsservers",
-                        &entry.scope,
-                        "Empty",
-                    ])?;
-                }
+                None => run(&[
+                    "/usr/sbin/networksetup",
+                    "-setdnsservers",
+                    &entry.scope,
+                    "Empty",
+                ])
+                .map(|_| ()),
+            };
+            if let Err(e) = result {
+                failed.push(entry.scope.clone());
+                tracing::warn!("restore DNS for {} failed: {:#}", entry.scope, e);
             }
+        }
+        if !failed.is_empty() {
+            anyhow::bail!("DNS restore incomplete for: {}", failed.join(", "));
         }
         Ok(())
     }
     /// The blocking floor: an rvpn pf anchor. Everything leaving the host
     /// is rejected except loopback, the tun device, and the relay addresses
     /// — it survives the tun device going away, so the reconnect gap is
-    /// blocked (B1). The anchor namespaces our rules away from the user's
+    /// blocked. The anchor namespaces our rules away from the user's
     /// own pf config; if pf is not enabled we enable it (tracked: restore
     /// disables it only when we enabled it).
-    fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<()> {
+    /// The blocking floor: rules in the com.apple/rvpn pf anchor (the stock
+    /// /etc/pf.conf wildcard `anchor "com.apple/*"` evaluates it — a plain
+    /// "rvpn" anchor is never consulted). Pass rules come FIRST (quick), so
+    /// the block rule at the end can only catch what is not already passed;
+    /// the block goes last. DHCP renewals and IPv6 neighbour discovery are
+    /// passed, or a long session loses its lease/gateway. All LAN traffic
+    /// IS blocked while connected (deliberate; printers/NAS go dark) —
+    /// noted in the PR body. The ruleset is loaded atomically from stdin
+    /// and verified afterwards.
+    fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64> {
         let mut rules = String::new();
         rules.push_str("# rvpn blocking floor — managed by the client; do not edit.\n");
-        rules.push_str("block return out quick inet all\n");
-        rules.push_str("block return out quick inet6 all\n");
         rules.push_str("pass out quick on lo0 inet all\n");
         rules.push_str("pass out quick on lo0 inet6 all\n");
         rules.push_str(&format!("pass out quick on {} inet all\n", tun_name));
         rules.push_str(&format!("pass out quick on {} inet6 all\n", tun_name));
+        // DHCP renewals keep working during the session.
+        rules.push_str("pass out quick inet proto udp from any port 68 to any port 67\n");
+        rules.push_str("pass out quick inet6 proto udp from any port 546 to any port 547\n");
+        // IPv6 neighbour discovery + link-local, or the v6 gateway dies.
+        rules.push_str("pass out quick inet6 to fe80::/10\n");
+        rules.push_str(
+            "pass out quick inet6 proto ipv6-icmp icmp6-type { routersol, routeradv, neighborsol, neighboradv }\n",
+        );
         for relay in relays {
             let family = if relay.is_ipv4() { "inet" } else { "inet6" };
             rules.push_str(&format!("pass out quick {} to {}\n", family, relay));
         }
-        let path = "/etc/pf.anchors/rvpn";
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(path)
-                .with_context(|| format!("write pf anchor {}", path))?;
-            f.write_all(rules.as_bytes())?;
-            f.sync_all()?;
+        rules.push_str("block return out quick inet all\n");
+        rules.push_str("block return out quick inet6 all\n");
+        run_stdin(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-f", "-"], &rules)?;
+        // Verify: the anchor must actually carry our rules afterwards.
+        let shown = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-sr"])?;
+        if !shown.contains("block return out quick inet all") {
+            bail!("pf floor verify failed: com.apple/rvpn shows no block rule");
         }
-        run(&["/sbin/pfctl", "-a", "rvpn", "-f", path])?;
-        // Enable pf if it is not already running (restore disables it only
-        // when WE enabled it — tracked by the caller in the state file).
+        // Enable pf if it is not already running and return the token WE
+        // created (0 when pf was already enabled — the token belongs to
+        // whoever enabled it and must not be released by us). The token is
+        // persisted by the caller in the state file and released on
+        // restore with pfctl -X.
         let info = run(&["/sbin/pfctl", "-s", "info"])?;
         if !info.contains("Status: Enabled") {
             run(&["/sbin/pfctl", "-E"])?;
+            self.pf_enable_token()
+        } else {
+            Ok(0)
         }
-        Ok(())
     }
 
     fn remove_floor(&self) -> Result<()> {
-        run(&["/sbin/pfctl", "-a", "rvpn", "-F", "all"])?;
-        let _ = std::fs::remove_file("/etc/pf.anchors/rvpn");
+        // Flush ONLY the rules of our anchor: "-F all" would also drop the
+        // global state table and kill every established flow system-wide.
+        run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"])?;
         Ok(())
     }
 

@@ -526,10 +526,18 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     crate::unix::routes::restore_from_state_file(&crate::unix::routes::state_path(), |_| {
         crate::unix::macos::MacOsOps
     });
+    // Always remove our own floor (pf anchor) by name: a previous run that
+    // crashed in the unlink gap leaves the block installed with no state
+    // file, and without this the user is offline until reboot.
+    crate::unix::routes::remove_leftover_floor(&crate::unix::macos::MacOsOps);
     #[cfg(target_os = "linux")]
     crate::unix::routes::restore_from_state_file(&crate::unix::routes::state_path(), |state| {
         crate::unix::linux::LinuxOps::new(state.tun_name.clone())
     });
+    // Always remove our own floor (nft table) by name: a previous run that
+    // crashed in the unlink gap leaves the block installed with no state
+    // file, and without this the user is offline until reboot.
+    crate::unix::routes::remove_leftover_floor(&crate::unix::linux::LinuxOps::new(String::new()));
     #[cfg(windows)]
     {
         let legacy = config.data_dir.join("route_state.json");
@@ -1060,8 +1068,14 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 let ops = crate::unix::macos::MacOsOps;
                 #[cfg(target_os = "linux")]
                 let ops = crate::unix::linux::LinuxOps::new(tun_name);
-                match crate::unix::routes::apply_with_ops(cfg, &crate::unix::routes::state_path(), ops, dns_carried.take()) {
+                // Pass a clone and consume dns_carried only on SUCCESS: an
+                // early failure (e.g. gateway read on a network change,
+                // exactly the reconnect case) must not drop the backup, or
+                // the next attempt re-captures tunnel DNS as "original".
+                let carried_arg = dns_carried.clone();
+                match crate::unix::routes::apply_with_ops(cfg, &crate::unix::routes::state_path(), ops, carried_arg) {
                     Ok(g) => {
+                        dns_carried = None;
                         unix_route_guard = Some(g);
                     }
                     Err(e) => {
