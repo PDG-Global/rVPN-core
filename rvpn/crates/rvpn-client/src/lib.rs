@@ -28,6 +28,8 @@ pub mod stream_relay;
 pub mod tls_fingerprint_stub;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod tun;
+#[cfg(unix)]
+pub mod unix;
 #[cfg(not(target_os = "android"))]
 pub mod tunnel;
 pub mod websocket;
