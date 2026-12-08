@@ -477,12 +477,19 @@ impl<O: NetOps> RouteGuard<O> {
 }
 
 /// Every 2s: if DNS drifted off our servers (macOS network-service change,
-/// resolvectl overwrite), reapply; if a probe address no longer resolves
-/// via the tun or a relay address starts resolving via it, the session can
-/// no longer be trusted — report loudly and end the run (never self-heal
-/// routes, mirroring the Windows watchdog).
+/// resolvectl overwrite), reapply. If a probe or relay address no longer
+/// resolves as expected, report LOUDLY and keep polling — never end the
+/// run: ending it would restore the original routes and DNS, and whatever
+/// caused the drift (another VPN, a network change, something hostile)
+/// would finish with the user's traffic leaving unprotected. Fail closed
+/// instead: covering routes and tunnel DNS are HELD (blocking), and the
+/// state is restored only when the user stops the VPN. The loop never
+/// returns; the select! arm on it exists only for API symmetry with the
+/// Windows watchdog. NOTE: the Windows watchdog's drift-to-disconnect
+/// behaviour has this same fail-open gap — flagged for a follow-up.
 pub async fn watchdog<O: NetOps>(snapshot: WatchdogSnapshot, ops: O) -> anyhow::Result<()> {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+    let mut drift_reported = false;
     loop {
         interval.tick().await;
         match ops.dns_matches(&snapshot.dns_we_set) {
@@ -490,11 +497,11 @@ pub async fn watchdog<O: NetOps>(snapshot: WatchdogSnapshot, ops: O) -> anyhow::
             Ok(false) => {
                 tracing::warn!("DNS drifted off the tunnel servers; reapplying");
                 if let Err(e) = ops.set_dns(&snapshot.dns_we_set) {
-                    return Err(e).context("watchdog DNS reapply failed");
+                    tracing::error!("watchdog DNS reapply failed: {:#}", e);
                 }
             }
             Err(e) => {
-                return Err(e).context("watchdog DNS check failed");
+                tracing::warn!("watchdog DNS check failed: {:#}", e);
             }
         }
         let mut probes: Vec<(IpAddr, bool)> = vec![(PROBE_V4, true)];
@@ -504,21 +511,29 @@ pub async fn watchdog<O: NetOps>(snapshot: WatchdogSnapshot, ops: O) -> anyhow::
         for relay in &snapshot.relay_addrs {
             probes.push((*relay, false));
         }
+        let mut drifted = false;
         for (addr, expect_tun) in probes {
-            let via = ops
-                .resolves_via_tun(addr, &snapshot.tun_name)
-                .with_context(|| format!("watchdog probe for {}", addr))?;
-            if via != expect_tun {
-                anyhow::bail!(
-                    "watchdog: {} now resolves via {} — session no longer trusted",
-                    addr,
-                    if via {
-                        "the tunnel"
-                    } else {
-                        "the physical interface"
-                    },
-                );
+            match ops.resolves_via_tun(addr, &snapshot.tun_name) {
+                Ok(via) if via == expect_tun => {}
+                Ok(_) => {
+                    drifted = true;
+                }
+                Err(e) => {
+                    tracing::warn!("watchdog probe for {} failed: {:#}", addr, e);
+                }
             }
+        }
+        if drifted && !drift_reported {
+            drift_reported = true;
+            tracing::error!(
+                "watchdog: route drift detected — a probe or relay address no longer \
+                 resolves as expected. The covering routes and tunnel DNS are HELD in \
+                 place (fail closed: traffic is blocked, not leaked). Restore happens \
+                 only when the VPN is stopped."
+            );
+        }
+        if !drifted {
+            drift_reported = false;
         }
     }
 }
