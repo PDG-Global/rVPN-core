@@ -61,10 +61,21 @@ pub struct VpnTunnel {
 /// No VirtualIp arrived. When the dialed path is not a TUN endpoint
 /// the most likely cause is the URL itself, so say so explicitly —
 /// a user should see one clear line, not ten silent retries.
+/// Some(hint) when `path` is not a TUN endpoint: in TUN mode the
+/// server URL must end in `/tun` (one trailing slash tolerated).
+fn tun_endpoint_hint(path: &str) -> Option<&'static str> {
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    if trimmed.ends_with("/tun") {
+        None
+    } else {
+        Some("the server URL must end in /tun in TUN mode (e.g. …/api/v1/ws/tun)")
+    }
+}
+
 fn warn_no_virtual_ip(path: &str, what: &str) {
-    if !path.ends_with("/tun") {
+    if let Some(hint) = tun_endpoint_hint(path) {
         warn!(
-            "No VirtualIp assignment ({what}). The server endpoint              '{path}' is not a TUN endpoint — in TUN mode the server              URL must end in …/tun (e.g. …/api/v1/ws/tun)."
+            "No VirtualIp assignment ({what}): endpoint '{path}' is not a TUN endpoint — {hint}."
         );
     } else {
         warn!("No VirtualIp assignment ({what}) from a TUN endpoint.");
@@ -765,6 +776,19 @@ impl VpnTunnel {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn tun_endpoint_hint_fires_only_off_tun_paths() {
+        assert!(tun_endpoint_hint("/api/v1/ws").is_some());
+        assert!(tun_endpoint_hint("/").is_some());
+        assert!(tun_endpoint_hint("/api/v1/ws/tun").is_none());
+        assert!(
+            tun_endpoint_hint("/api/v1/ws/tun/").is_none(),
+            "one trailing slash tolerated"
+        );
+        assert!(tun_endpoint_hint("/tun").is_none());
+        assert!(tun_endpoint_hint("/api/v1/ws/tun/extra").is_some());
+    }
     use super::*;
 
     /// Caller-level pin for A19: when `verify_server_identity` refuses a TOFU
