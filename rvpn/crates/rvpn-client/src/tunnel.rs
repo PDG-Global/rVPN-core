@@ -58,6 +58,19 @@ pub struct VpnTunnel {
     _ws_tasks: WebSocketTaskHandle,
 }
 
+/// No VirtualIp arrived. When the dialed path is not a TUN endpoint
+/// the most likely cause is the URL itself, so say so explicitly —
+/// a user should see one clear line, not ten silent retries.
+fn warn_no_virtual_ip(path: &str, what: &str) {
+    if !path.ends_with("/tun") {
+        warn!(
+            "No VirtualIp assignment ({what}). The server endpoint              '{path}' is not a TUN endpoint — in TUN mode the server              URL must end in …/tun (e.g. …/api/v1/ws/tun)."
+        );
+    } else {
+        warn!("No VirtualIp assignment ({what}) from a TUN endpoint.");
+    }
+}
+
 impl VpnTunnel {
     /// Connect to the VPN server and establish a persistent tunnel
     ///
@@ -193,11 +206,11 @@ impl VpnTunnel {
                 (vip.ipv4, vip.gateway_ip, vip.mtu)
             }
             Ok(None) => {
-                warn!("VirtualIp channel closed without receiving assignment");
+                warn_no_virtual_ip(path, "channel closed without an assignment");
                 (None, None, 1420) // Default MTU
             }
             Err(_) => {
-                warn!("Timeout waiting for VirtualIp assignment from server");
+                warn_no_virtual_ip(path, "timed out after 5s");
                 (None, None, 1420) // Default MTU
             }
         };
