@@ -24,14 +24,22 @@ use crate::config::TunNetworkConfig;
 use crate::egress::permitted_tun_destination;
 
 /// TUN server that manages the server-side TUN interface
+/// One live session's downlink channel and its kill switch.
+pub(crate) struct SessionEntry {
+    sender: mpsc::Sender<Vec<u8>>,
+    kill: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
 pub struct TunServer {
     /// Configuration
     config: TunNetworkConfig,
     /// Async TUN device handle (Arc-wrapped for sharing with spawned tasks)
     device: Option<Arc<tun_rs::AsyncDevice>>,
-    /// Channels for routing response packets from TUN to correct client
-    /// Maps client IP -> sender that routes through session encryption
-    client_senders: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<Vec<u8>>>>>,
+    /// One entry per live session: the downlink sender plus the session
+    /// kill switch, under ONE lock so register/teardown can never split
+    /// them (review: two maps raced). Firing the kill ends the session
+    /// (one live connection per identity — newest-wins takeover).
+    client_senders: Arc<RwLock<HashMap<IpAddr, SessionEntry>>>,
     /// IP address pool with DHCP-style lease management
     ip_pool: IpPool,
     /// Shutdown signal
@@ -173,7 +181,10 @@ impl IpPool {
         let mut available = self.available.lock().unwrap();
         for ip in &reclaimed {
             if let Some(entry) = allocated.remove(ip) {
-                debug!("Reclaimed expired lease {} (was leased to {})", ip, entry.client_id);
+                debug!(
+                    "Reclaimed expired lease {} (was leased to {})",
+                    ip, entry.client_id
+                );
                 available.push(*ip);
             }
         }
@@ -298,16 +309,41 @@ impl TunServer {
         Ok(())
     }
 
-    /// Register a client session (called when client connects)
-    /// Stores the mpsc sender that will be used to send encrypted packets back to the client
-    pub async fn register_client(
+    /// Register a session with its kill switch (newest-wins): if the
+    /// address already has a live session, the old session is fired
+    /// and replaced — one identity (per-profile key) means two live
+    /// sessions is a reconnect overlap or a copied key, never a normal
+    /// setup, so the newest connection wins and the takeover is
+    /// logged. The old session's own teardown cannot evict this
+    /// registration (same-channel check in unregister_client).
+    pub async fn register_session(
         &self,
         client_ip: IpAddr,
+        client_id: &str,
         sender: mpsc::Sender<Vec<u8>>,
+        kill: tokio::sync::oneshot::Sender<()>,
     ) -> Result<()> {
-        let mut senders = self.client_senders.write().await;
-        senders.insert(client_ip, sender);
-        debug!("Registered client {} for TUN response routing", client_ip);
+        let old = {
+            let mut senders = self.client_senders.write().await;
+            senders.insert(
+                client_ip,
+                SessionEntry {
+                    sender,
+                    kill: Some(kill),
+                },
+            )
+        };
+        if let Some(old) = old.and_then(|e| e.kill) {
+            // Identifiers stay out of INFO (the log-privacy suite
+            // enforces it); the takeover itself is worth a line.
+            info!("TUN session takeover: a newer connection replaced the old session");
+            debug!(
+                "TUN session takeover at {} for {}: newer connection replaces the old session",
+                client_ip, client_id
+            );
+            let _ = old.send(()); // already gone: nothing to fire
+        }
+        debug!("Registered session {} for TUN response routing", client_ip);
         Ok(())
     }
 
@@ -339,13 +375,17 @@ impl TunServer {
             if owner != client_id {
                 // Another client now owns this IP — skip cleanup to avoid
                 // corrupting the new connection's state
-                debug!("Skipping unregister for IP {} — owned by {}, not {}",
-                      client_ip, owner, client_id);
+                debug!(
+                    "Skipping unregister for IP {} — owned by {}, not {}",
+                    client_ip, owner, client_id
+                );
                 return Ok(());
             }
         } else {
-            debug!("Unregister for IP {} ({}): no pool lease (already reclaimed)",
-                   client_ip, client_id);
+            debug!(
+                "Unregister for IP {} ({}): no pool lease (already reclaimed)",
+                client_ip, client_id
+            );
         }
 
         // Remove the sender only if the registered sender still belongs to
@@ -354,17 +394,24 @@ impl TunServer {
         // live session's downlink.
         let mut senders = self.client_senders.write().await;
         match senders.get(&client_ip) {
-            Some(existing) if existing.same_channel(sender) => {
+            Some(existing) if existing.sender.same_channel(sender) => {
                 senders.remove(&client_ip);
-                debug!("Unregistered client {} (IP {}) from TUN server", client_id, client_ip);
+                debug!(
+                    "Unregistered client {} (IP {}) from TUN server",
+                    client_id, client_ip
+                );
             }
             Some(_) => {
-                debug!("Skipping unregister for IP {} ({}): sender belongs to a newer connection",
-                       client_ip, client_id);
+                debug!(
+                    "Skipping unregister for IP {} ({}): sender belongs to a newer connection",
+                    client_ip, client_id
+                );
             }
             None => {
-                debug!("Unregister for IP {} ({}): no sender registered",
-                       client_ip, client_id);
+                debug!(
+                    "Unregister for IP {} ({}): no sender registered",
+                    client_ip, client_id
+                );
             }
         }
         Ok(())
@@ -456,7 +503,7 @@ impl TunServer {
     /// The channels lead to the MultiplexerSession which encrypts and sends via WebSocket
     async fn run_read_loop(
         device: Arc<tun_rs::AsyncDevice>,
-        client_senders: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<Vec<u8>>>>>,
+        client_senders: Arc<RwLock<HashMap<IpAddr, SessionEntry>>>,
         mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
     ) -> Result<()> {
         let mtu = 1420; // Default MTU, could be passed as parameter if needed
@@ -477,9 +524,9 @@ impl TunServer {
                                 trace!("Routing {} bytes from TUN to {}", n, dst_ip);
                                 let senders = client_senders.read().await;
 
-                                if let Some(sender) = senders.get(&dst_ip) {
+                                if let Some(entry) = senders.get(&dst_ip) {
                                     // Clone sender to drop the read lock before sending
-                                    let sender = sender.clone();
+                                    let sender = entry.sender.clone();
                                     drop(senders);
 
                                     // Send without blocking: this loop is shared
@@ -546,7 +593,6 @@ impl TunServer {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,38 +620,90 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_unregister_does_not_evict_new_connection() {
+    async fn a_concurrent_session_on_one_identity_takes_over() {
+        // Newest-wins: the second registration on the same address
+        // fires the first session's kill switch and owns the sender.
         let ts = TunServer::new(&test_config()).unwrap();
         let ip = ts.allocate_ip("ik:alice").await.unwrap();
 
-        let (tx_old, _rx_old) = mpsc::channel::<Vec<u8>>(1);
-        ts.register_client(ip, tx_old.clone()).await.unwrap();
+        let (tx1, _rx1) = mpsc::channel::<Vec<u8>>(1);
+        let (kill1, mut kill1_rx) = tokio::sync::oneshot::channel::<()>();
+        ts.register_session(ip, "ik:alice", tx1.clone(), kill1)
+            .await
+            .unwrap();
 
-        // Fast reconnect: same identity reclaims the same IP and registers
-        // a new sender, overwriting the old registration.
-        let ip2 = ts.allocate_ip("ik:alice").await.unwrap();
-        assert_eq!(ip, ip2);
-        let (tx_new, _rx_new) = mpsc::channel::<Vec<u8>>(1);
-        ts.register_client(ip, tx_new.clone()).await.unwrap();
+        let (tx2, _rx2) = mpsc::channel::<Vec<u8>>(1);
+        let (kill2, _kill2_rx) = tokio::sync::oneshot::channel::<()>();
+        ts.register_session(ip, "ik:alice", tx2.clone(), kill2)
+            .await
+            .unwrap();
 
-        // The OLD connection's teardown must not evict the new sender.
-        ts.unregister_client(ip, "ik:alice", &tx_old).await.unwrap();
+        // Exactly one sender afterwards: the newer one.
         {
             let senders = ts.client_senders.read().await;
-            let current = senders
-                .get(&ip)
-                .expect("new sender must survive stale unregister");
-            assert!(current.same_channel(&tx_new));
+            assert_eq!(senders.len(), 1);
+            assert!(senders.get(&ip).unwrap().sender.same_channel(&tx2));
         }
+        // The old session was told to end.
+        assert!(kill1_rx.try_recv().is_ok(), "takeover fired");
 
-        // The lease must survive too: a third connect still gets the same IP.
-        let ip3 = ts.allocate_ip("ik:alice").await.unwrap();
-        assert_eq!(ip, ip3);
+        // The old session's late teardown must not remove the new
+        // registration (same-channel guard).
+        ts.unregister_client(ip, "ik:alice", &tx1).await.unwrap();
+        {
+            let senders = ts.client_senders.read().await;
+            assert!(
+                senders.get(&ip).unwrap().sender.same_channel(&tx2),
+                "stale teardown evicted the live session"
+            );
+        }
+        // The entry still holds the live session's kill switch.
+        assert_eq!(ts.client_senders.read().await.len(), 1);
+        assert!(
+            ts.client_senders
+                .read()
+                .await
+                .get(&ip)
+                .and_then(|e| e.kill.as_ref())
+                .is_some(),
+            "the live session keeps its kill switch"
+        );
 
-        // The NEW connection's own teardown removes its registration.
-        ts.unregister_client(ip, "ik:alice", &tx_new).await.unwrap();
-        let senders = ts.client_senders.read().await;
-        assert!(!senders.contains_key(&ip));
+        // The live session's own teardown clears the map.
+        ts.unregister_client(ip, "ik:alice", &tx2).await.unwrap();
+        assert!(ts.client_senders.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reconnect_after_a_clean_teardown_keeps_the_sticky_ip() {
+        // No live sender: a reconnecting identity reclaims its address.
+        let ts = TunServer::new(&test_config()).unwrap();
+        let ip1 = ts.allocate_ip("ik:alice").await.unwrap();
+        let (tx1, _rx1) = mpsc::channel::<Vec<u8>>(1);
+        let (kill1, _k1) = tokio::sync::oneshot::channel::<()>();
+        ts.register_session(ip1, "ik:alice", tx1.clone(), kill1)
+            .await
+            .unwrap();
+        ts.unregister_client(ip1, "ik:alice", &tx1).await.unwrap();
+
+        let ip2 = ts.allocate_ip("ik:alice").await.unwrap();
+        assert_eq!(ip1, ip2, "sticky across a reconnect gap");
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_pool_refuses_rather_than_reusing_a_live_address() {
+        let ts = TunServer::new(&test_config()).unwrap();
+        // /24: usable hosts are .2 through .253 — 252 leases.
+        let mut granted = 0;
+        for i in 0..300 {
+            match ts.allocate_ip(&format!("ik:{i}")).await {
+                Ok(_) => granted += 1,
+                Err(_) => break,
+            }
+        }
+        assert_eq!(granted, 252, "exactly the pool, then refusal");
+        // A refused allocation changed nothing: a new identity still fails.
+        assert!(ts.allocate_ip("ik:one-more").await.is_err());
     }
 
     #[tokio::test]

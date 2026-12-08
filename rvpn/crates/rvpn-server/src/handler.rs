@@ -1675,6 +1675,10 @@ pub struct MultiplexerSession<S> {
     /// Live admission registration: its receiver fires with `Ok(())` when
     /// a reload revokes this key; its Drop unregisters by id (B3).
     registration: Option<crate::admission::SessionRegistration>,
+    /// Fires when a newer session on the same identity takes this
+    /// session's tunnel address over (newest-wins); the select arm
+    /// then ends this session.
+    takeover_kill_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl<S> MultiplexerSession<S>
@@ -1713,6 +1717,7 @@ where
             client_identity: None,
             admission,
             registration: None,
+            takeover_kill_rx: None,
         }
     }
 
@@ -1893,11 +1898,18 @@ where
             debug!("About to register client {} with TUN server", allocated_ip);
             if let Some(ref ts) = tun_server {
                 debug!(
-                    "tun_server is Some, calling register_client for {}",
+                    "tun_server is Some, calling register_session for {}",
                     allocated_ip
                 );
+                let (takeover_kill_tx, takeover_kill_rx) = tokio::sync::oneshot::channel::<()>();
+                self.takeover_kill_rx = Some(takeover_kill_rx);
                 match ts
-                    .register_client(allocated_ip, tun_response_tx.clone())
+                    .register_session(
+                        allocated_ip,
+                        tun_client_id.clone(),
+                        tun_response_tx.clone(),
+                        takeover_kill_tx,
+                    )
                     .await
                 {
                     Ok(()) => {
@@ -2141,6 +2153,18 @@ where
             drop(registration);
         };
 
+        // Newest-wins takeover: fires when a second session on this
+        // identity registered for the same tunnel IP.
+        let mut takeover_kill = self.takeover_kill_rx.take();
+        let takeover = async move {
+            match takeover_kill.as_mut() {
+                Some(rx) => {
+                    let _ = (&mut *rx).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         // Run all tasks concurrently
         tokio::select! {
             _ = ws_sender => {
@@ -2163,6 +2187,10 @@ where
                     "Session dropped: client key revoked (admission) for {}",
                     peer_addr
                 );
+            }
+            _ = takeover => {
+                info!("Session replaced by a newer connection on the same identity");
+                debug!("Session replaced (peer {})", peer_addr);
             }
         }
 
@@ -4995,10 +5023,12 @@ mod tun_source_tests {
             self.packets.lock().unwrap().push(packet.to_vec());
             Box::pin(async { Ok(()) })
         }
-        fn register_client(
+        fn register_session(
             &self,
             _client_ip: std::net::IpAddr,
+            _client_id: String,
             _sender: tokio::sync::mpsc::Sender<Vec<u8>>,
+            _kill: tokio::sync::oneshot::Sender<()>,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>>
         {
             Box::pin(async { Ok(()) })
