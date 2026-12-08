@@ -71,6 +71,34 @@ fn run_stdin_both(argv: &[&str], input: &str) -> Result<RunStdinOut> {
     })
 }
 
+/// pfctl prints a fixed warning to stderr on EVERY `-f` use ("Use of -f
+/// option, could result in flushing of rules"), even for a valid ruleset
+/// — so non-empty stderr is NOT a failure signal by itself. Strip exactly
+/// that known block and treat whatever remains (real parse errors look
+/// like `stdin:1: unknown icmp6-type neighborsol`) as the failure.
+fn filter_pfctl_stderr(stderr: &str) -> String {
+    let mut kept = Vec::new();
+    let mut skipping_warning_tail = false;
+    for line in stderr.lines() {
+        let trimmed = line.trim_end();
+        if skipping_warning_tail {
+            // The warning's continuation lines start with a space ("present
+            // in the main ruleset…", "See /etc/pf.conf …").
+            if trimmed.starts_with(' ') && !trimmed.trim().is_empty() {
+                continue;
+            }
+            skipping_warning_tail = false;
+        }
+        if trimmed == "pfctl: Use of -f option, could result in flushing of rules" {
+            skipping_warning_tail = true;
+            continue;
+        }
+        kept.push(trimmed);
+    }
+    kept.join("
+")
+}
+
 /// Rule lines from `pfctl -nvf -` output: only `pass`/`block` rule
 /// statements count (verbose output may carry header lines). This is the
 /// normalized form `-sr` shows after the load.
@@ -440,12 +468,14 @@ impl NetOps for MacOsOps {
             &["/sbin/pfctl", "-a", "com.apple/rvpn", "-nvf", "-"],
             &rules,
         )?;
-        // stderr is where parse errors go — non-empty stderr is a
-        // failure, exit status alone is not enough.
-        if !norm.stderr.trim().is_empty() {
+        // stderr carries pfctl's fixed `-f` warning on every call —
+        // strip exactly that known block; anything left (a real parse
+        // error like `stdin:1: unknown icmp6-type neighborsol`) fails.
+        let leftover = filter_pfctl_stderr(&norm.stderr);
+        if !leftover.trim().is_empty() {
             bail!(
                 "pfctl -nvf - reported errors on stderr — floor ruleset not loadable: {}",
-                norm.stderr.trim()
+                leftover.trim()
             );
         }
         let expected = normalized_rule_lines(&norm.stdout);
@@ -456,11 +486,12 @@ impl NetOps for MacOsOps {
         // error to stderr and STILL exit 0 (verified with a bad
         // icmp6-type name) — non-empty stderr is a failure.
         let load_out = run_stdin_both(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-f", "-"], &rules)?;
-        if !load_out.stderr.trim().is_empty() {
+        let leftover = filter_pfctl_stderr(&load_out.stderr);
+        if !leftover.trim().is_empty() {
             let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
             bail!(
                 "pfctl -f - reported errors on stderr — floor ruleset not loaded: {}",
-                load_out.stderr.trim()
+                leftover.trim()
             );
         }
         // Verify: every normalized rule we loaded must be present in
@@ -589,6 +620,27 @@ mod tests {
     /// it cannot parse, and the install path's only caller-visible signal
     /// is pfctl's exit status. Notably: pf's icmp6-type names are
     /// neighbrsol/neighbradv (checked against /sbin/pfctl on a real Mac).
+    /// pfctl always prints a fixed warning block to stderr for `-f`
+    /// calls, even with a valid ruleset — only what remains after
+    /// stripping it is a failure signal.
+    #[test]
+    fn pfctl_stderr_known_warning_stripped() {
+        let warning_only = "pfctl: Use of -f option, could result in flushing of rules
+ present in the main ruleset added by the system at startup.
+ See /etc/pf.conf for further details.
+";
+        assert_eq!(filter_pfctl_stderr(warning_only).trim(), "");
+        let parse_error = "pfctl: Use of -f option, could result in flushing of rules
+ present in the main ruleset added by the system at startup.
+ See /etc/pf.conf for further details.
+stdin:1: unknown icmp6-type neighborsol
+";
+        assert_eq!(
+            filter_pfctl_stderr(parse_error).trim(),
+            "stdin:1: unknown icmp6-type neighborsol"
+        );
+    }
+
     /// Recorded `pfctl -nvf -` output for our ruleset (recorded on the
     /// dev Mac): pf rewrites rule text on parse, so the verify must
     /// compare against THIS form, not the input text.
