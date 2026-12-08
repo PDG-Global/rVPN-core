@@ -58,6 +58,33 @@ pub struct VpnTunnel {
     _ws_tasks: WebSocketTaskHandle,
 }
 
+/// Some(hint) when `path` is not a TUN endpoint: in TUN mode the
+/// server URL must end in `/tun` (one trailing slash tolerated; the
+/// query string is ignored; the last segment must be exactly "tun").
+fn tun_endpoint_hint(path: &str) -> Option<&'static str> {
+    // Compare the path only: a query string is not part of it.
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    // The last segment must be exactly "tun" — not a suffix of a
+    // longer segment ("/api/v1/wstun" is not a TUN endpoint).
+    let last = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if last == "tun" {
+        None
+    } else {
+        Some("the server URL must end in /tun in TUN mode (e.g. …/api/v1/ws/tun)")
+    }
+}
+
+fn warn_no_virtual_ip(path: &str, what: &str) {
+    if let Some(hint) = tun_endpoint_hint(path) {
+        warn!(
+            "No VirtualIp assignment ({what}): endpoint '{path}' is not a TUN endpoint — {hint}."
+        );
+    } else {
+        warn!("No VirtualIp assignment ({what}) from a TUN endpoint.");
+    }
+}
+
 impl VpnTunnel {
     /// Connect to the VPN server and establish a persistent tunnel
     ///
@@ -193,11 +220,11 @@ impl VpnTunnel {
                 (vip.ipv4, vip.gateway_ip, vip.mtu)
             }
             Ok(None) => {
-                warn!("VirtualIp channel closed without receiving assignment");
+                warn_no_virtual_ip(path, "channel closed without an assignment");
                 (None, None, 1420) // Default MTU
             }
             Err(_) => {
-                warn!("Timeout waiting for VirtualIp assignment from server");
+                warn_no_virtual_ip(path, "timed out after 5s");
                 (None, None, 1420) // Default MTU
             }
         };
@@ -752,6 +779,27 @@ impl VpnTunnel {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn tun_endpoint_hint_fires_only_off_tun_paths() {
+        assert!(tun_endpoint_hint("/api/v1/ws").is_some());
+        assert!(tun_endpoint_hint("/").is_some());
+        assert!(tun_endpoint_hint("/api/v1/ws/tun").is_none());
+        assert!(
+            tun_endpoint_hint("/api/v1/ws/tun/").is_none(),
+            "one trailing slash tolerated"
+        );
+        assert!(tun_endpoint_hint("/tun").is_none());
+        assert!(tun_endpoint_hint("/api/v1/ws/tun/extra").is_some());
+        assert!(
+            tun_endpoint_hint("/api/v1/wstun").is_some(),
+            "a longer segment is not a TUN endpoint"
+        );
+        assert!(
+            tun_endpoint_hint("/api/v1/ws/tun?x=1").is_none(),
+            "the query string is not part of the path"
+        );
+    }
     use super::*;
 
     /// Caller-level pin for A19: when `verify_server_identity` refuses a TOFU
