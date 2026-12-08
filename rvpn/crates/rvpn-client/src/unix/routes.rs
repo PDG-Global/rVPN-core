@@ -4,7 +4,9 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
+#[cfg(test)]
+use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 
 /// The two IPv4 covering routes: the whole v4 space without touching the
@@ -1447,7 +1449,6 @@ mod tests {
         assert_eq!(st.floor_token, 7);
     }
 
-    #[test]
     #[test]
     fn carried_restore_releases_the_floor_token() {
         // The in-memory fallback path must release the pf enable token
