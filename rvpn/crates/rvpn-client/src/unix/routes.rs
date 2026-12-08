@@ -1449,6 +1449,7 @@ mod tests {
                 }],
             },
             dns_we_set: vec![IpAddr::from([10, 200, 0, 1])],
+            tun_name: "utun9".to_string(),
             floor_token: 42,
         };
         let guard = apply_with_ops(cfg(), &state_path, ops.clone(), Some(carried)).expect("apply");
