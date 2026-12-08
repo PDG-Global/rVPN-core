@@ -33,6 +33,8 @@ mod tunnel_pool;
 mod websocket;
 #[cfg(windows)]
 mod windows;
+#[cfg(unix)]
+mod unix;
 
 // Use mimalloc as the global allocator: glibc malloc arenas retain memory
 // indefinitely under this client's allocation churn (a long-running Linux
@@ -514,6 +516,20 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         .context("Failed to prepare the route state directory")?;
     #[cfg(windows)]
     crate::windows::routes::restore_from_state_file(&route_state_path);
+    // Unix: same crash-restore contract — if a previous run died after
+    // writing its state file, put the routing/DNS state back before
+    // anything touches the network. The file is only trusted when it is
+    // root-owned and not group/world-writable (checked in read_state);
+    // restore is only performed when we are root, since route/networksetup
+    // mutations need it.
+    #[cfg(target_os = "macos")]
+    crate::unix::routes::restore_from_state_file(crate::unix::routes::state_path(), |_| {
+        crate::unix::macos::MacOsOps
+    });
+    #[cfg(target_os = "linux")]
+    crate::unix::routes::restore_from_state_file(crate::unix::routes::state_path(), |state| {
+        crate::unix::linux::LinuxOps::new(state.tun_name.clone())
+    });
     #[cfg(windows)]
     {
         let legacy = config.data_dir.join("route_state.json");
@@ -536,6 +552,23 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     // then Connect re-resolves (see BLOCKED_GIVE_UP_MESSAGE).
     #[cfg(windows)]
     let server_ip = resolve_server_ipv4(&host, port)
+        .with_context(|| format!("Failed to resolve VPN server '{}'", host))?;
+
+    // Unix: TUN mode needs root (route/DNS mutations). Refuse early rather
+    // than mid-attempt.
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            anyhow::bail!("TUN mode requires root on macOS/Linux: run with sudo");
+        }
+    }
+
+    // Unix: resolve the relay once per session (A and AAAA); a host route
+    // pins each resolved address for the whole session, mirroring the
+    // Windows pinned-address contract.
+    #[cfg(unix)]
+    let relay_addrs = resolve_server_addrs(&host, port)
         .with_context(|| format!("Failed to resolve VPN server '{}'", host))?;
 
     // Windows: every attempt of this session dials the pinned address;
@@ -955,6 +988,54 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             }
         };
 
+        // Unix: pin a host route for every relay address, cover IPv4 (two
+        // /1s) and IPv6 (blackholed without a v6 lease) via the tun device,
+        // and set system DNS to the tunnel servers — every change recorded
+        // in the root-only state file before it is applied, so a crash can
+        // be restored at startup. The guard restores on disconnect.
+        #[cfg(unix)]
+        let _route_guard = {
+            let dns_servers: Vec<std::net::IpAddr> = tun_config
+                .dns_servers
+                .iter()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            let tun_name = match tun_device.adapter_name() {
+                Ok(n) => n,
+                Err(e) => {
+                    error!("Failed to query the tun device name for route setup: {:#}", e);
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying route setup in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
+            let cfg = crate::unix::routes::RouteConfig {
+                relay_addrs: relay_addrs.clone(),
+                tun_name: tun_name.clone(),
+                dns_servers,
+                // The unix lease is IPv4-only today: v6 covering routes go
+                // in as a blackhole (fail closed).
+                has_v6_lease: false,
+            };
+            #[cfg(target_os = "macos")]
+            let ops = crate::unix::macos::MacOsOps;
+            #[cfg(target_os = "linux")]
+            let ops = crate::unix::linux::LinuxOps::new(tun_name);
+            match crate::unix::routes::apply_with_ops(cfg, &crate::unix::routes::state_path(), ops) {
+                Ok(g) => g,
+                Err(e) => {
+                    error!("Failed to set up tunnel routes: {:#}", e);
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!("Retrying route setup in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            }
+        };
+
         // The connection is fully set up (handshake, TUN device, and on
         // Windows the WFP blocks and the routes above): only NOW does the
         // attempt counter reset. Resetting right after the handshake let a
@@ -1187,6 +1268,26 @@ fn resolve_server_ipv4_with_ops(
             std::net::IpAddr::V6(_) => None,
         })
         .ok_or_else(|| anyhow::anyhow!("DNS returned no IPv4 address for '{}'", host))
+}
+
+/// Unix: resolve every address (A and AAAA) for the server once per
+/// session. Each resolved address gets a pinned host route for the session,
+/// so relay DNS moves mid-session do not strand reconnects (mirrors the
+/// Windows pinned-address contract).
+#[cfg(unix)]
+fn resolve_server_addrs(host: &str, port: u16) -> Result<Vec<std::net::IpAddr>> {
+    use std::net::ToSocketAddrs;
+    let mut addrs: Vec<std::net::IpAddr> = format!("{}:{}", host, port)
+        .to_socket_addrs()?
+        .into_iter()
+        .map(|addr| addr.ip())
+        .collect();
+    addrs.sort();
+    addrs.dedup();
+    if addrs.is_empty() {
+        anyhow::bail!("DNS returned no addresses for '{}'", host);
+    }
+    Ok(addrs)
 }
 
 /// Parse server URL into (host, port, path) components

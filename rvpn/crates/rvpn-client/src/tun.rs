@@ -153,6 +153,19 @@ impl TunDevice {
             .map_err(|e| anyhow::anyhow!("Failed to get adapter name: {}", e))
     }
 
+    /// Unix: the kernel-assigned interface name (utunN / tunN) — needed for
+    /// the covering routes and the Linux per-link DNS setup.
+    #[cfg(unix)]
+    pub fn adapter_name(&self) -> Result<String> {
+        let device = self
+            .device
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("TUN device not initialized"))?;
+        device
+            .name()
+            .map_err(|e| anyhow::anyhow!("Failed to get adapter name: {}", e))
+    }
+
     /// Run the TUN device with graceful shutdown support.
     ///
     /// Splits into independent uplink (TUN → tunnel) and downlink

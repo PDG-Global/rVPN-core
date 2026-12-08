@@ -226,11 +226,18 @@ fn read_state(path: &Path, allow_non_root_owner: bool) -> Result<State> {
 
 /// Crash recovery: if a state file exists, restore from it (best effort)
 /// and remove it. Called on startup before applying fresh routes.
-pub fn restore_from_state_file<O: NetOps>(state_path: &Path, ops: &O) {
-    restore_from_state_file_inner(state_path, ops, false)
+/// Crash-restore from the state file. `make_ops` builds the platform ops
+/// from the persisted state (Linux needs the recorded tun name to revert
+/// the per-link DNS; macOS ignores it).
+pub fn restore_from_state_file<O: NetOps>(state_path: &Path, make_ops: impl Fn(&State) -> O) {
+    restore_from_state_file_inner(state_path, make_ops, false)
 }
 
-fn restore_from_state_file_inner<O: NetOps>(state_path: &Path, ops: &O, test_mode: bool) {
+fn restore_from_state_file_inner<O: NetOps>(
+    state_path: &Path,
+    make_ops: impl Fn(&State) -> O,
+    test_mode: bool,
+) {
     let state = match read_state(state_path, test_mode) {
         Ok(s) => s,
         Err(e) => {
@@ -245,6 +252,7 @@ fn restore_from_state_file_inner<O: NetOps>(state_path: &Path, ops: &O, test_mod
             return;
         }
     };
+    let ops = make_ops(&state);
     tracing::info!(
         "restoring routes/DNS from a previous crashed session ({})",
         state_path.display()
@@ -510,7 +518,7 @@ mod tests {
             host_routes_installed: vec![IpAddr::from([203, 0, 113, 7])],
         };
         write_state(&state_path, &crashed).unwrap();
-        restore_from_state_file_inner(&state_path, &ops, true);
+        restore_from_state_file_inner(&state_path, |_| ops.clone(), true);
         let got = ops.entries();
         assert!(got.contains(&"restore_dns".to_string()), "{:?}", got);
         assert!(
@@ -535,7 +543,7 @@ mod tests {
         std::fs::write(&state_path, br#"{"version":1,"evil":true}"#).unwrap();
         // Make it root-owned-looking impossible here (tests run unprivileged),
         // so this test exercises the parse path only.
-        restore_from_state_file_inner(&state_path, &ops, true);
+        restore_from_state_file_inner(&state_path, |_| ops.clone(), true);
         assert!(ops.entries().is_empty(), "no restores from a bad file");
         assert!(
             state_path.exists(),
@@ -565,7 +573,7 @@ mod tests {
         };
         write_state(&state_path, &crashed).unwrap();
         std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o666)).unwrap();
-        restore_from_state_file_inner(&state_path, &ops, true);
+        restore_from_state_file_inner(&state_path, |_| ops.clone(), true);
         assert!(ops.entries().is_empty(), "no restores from a 0666 file");
     }
 
