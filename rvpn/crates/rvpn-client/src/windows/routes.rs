@@ -42,7 +42,7 @@ use std::os::windows::io::FromRawHandle as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 use windows::Win32::Foundation::{
@@ -50,14 +50,14 @@ use windows::Win32::Foundation::{
     ERROR_OBJECT_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, WIN32_ERROR,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceIndexToLuid, CreateIpForwardEntry2, DeleteIpForwardEntry2,
-    GetAdaptersAddresses, GetBestRoute2, GetIfEntry2, GetIpInterfaceEntry,
-    GetUnicastIpAddressEntry, SetInterfaceDnsSettings, SetIpInterfaceEntry,
-    SetUnicastIpAddressEntry, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1,
-    DNS_SETTING_NAMESERVER, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-    GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, GET_ADAPTERS_ADDRESSES_FLAGS,
-    IP_ADAPTER_ADDRESSES_LH, IP_ADDRESS_PREFIX, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
-    MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
+    ConvertInterfaceIndexToLuid, CreateIpForwardEntry2, DNS_INTERFACE_SETTINGS,
+    DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER, DeleteIpForwardEntry2,
+    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+    GAA_FLAG_SKIP_UNICAST, GET_ADAPTERS_ADDRESSES_FLAGS, GetAdaptersAddresses, GetBestRoute2,
+    GetIfEntry2, GetIpInterfaceEntry, GetUnicastIpAddressEntry, IP_ADAPTER_ADDRESSES_LH,
+    IP_ADDRESS_PREFIX, MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
+    MIB_UNICASTIPADDRESS_ROW, SetInterfaceDnsSettings, SetIpInterfaceEntry,
+    SetUnicastIpAddressEntry,
 };
 // Only the debug-build diagnostics (dump_covering_rows / MibTableGuard)
 // use these.
@@ -66,30 +66,31 @@ use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2,
 };
 // Only the debug-build diagnostic probe (diagnose_set_failure) uses this.
-use windows::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 #[cfg(debug_assertions)]
 use windows::Win32::NetworkManagement::IpHelper::InitializeIpInterfaceEntry;
 use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows::Win32::Networking::WinSock::{
-    IpDadStateDuplicate, IpDadStatePreferred, ADDRESS_FAMILY, AF_INET, AF_INET6, IN6_ADDR,
-    IN6_ADDR_0, IN_ADDR, IN_ADDR_0, MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET,
+    ADDRESS_FAMILY, AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0,
+    IpDadStateDuplicate, IpDadStatePreferred, MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_IN6,
+    SOCKADDR_INET,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1,
-    SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    SetNamedSecurityInfoW,
 };
 use windows::Win32::Security::{
-    GetSecurityDescriptorDacl, WinBuiltinAdministratorsSid, ACL, DACL_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES,
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    WinBuiltinAdministratorsSid,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    CREATE_NEW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_MODE,
-    FILE_SHARE_READ, OPEN_EXISTING,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_MODE, FILE_SHARE_READ,
+    GetFileInformationByHandle, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 
 use super::nrpt;
 use super::sec;
@@ -2049,8 +2050,8 @@ fn wide(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use windows::Win32::Networking::WinSock::{
         IpDadStateTentative, MIB_IPPROTO_NT_STATIC, NL_DAD_STATE,
@@ -2071,9 +2072,11 @@ mod tests {
         // The two /1 halves must be complementary and exhaustive.
         assert_eq!(covered[0].0, &Ipv4Addr::new(0, 0, 0, 0));
         assert_eq!(covered[1].0, &Ipv4Addr::new(128, 0, 0, 0));
-        assert!(covered
-            .iter()
-            .all(|(_, m)| *m == &Ipv4Addr::new(128, 0, 0, 0)));
+        assert!(
+            covered
+                .iter()
+                .all(|(_, m)| *m == &Ipv4Addr::new(128, 0, 0, 0))
+        );
         assert!(V6_COVERING.contains(&"::/1"));
         assert!(V6_COVERING.contains(&"8000::/1"));
         // The V6_COVERING strings must parse into real prefixes.

@@ -17,8 +17,8 @@
 // Public API elements may not all be used yet - they're provided for comprehensive instrumentation
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::info;

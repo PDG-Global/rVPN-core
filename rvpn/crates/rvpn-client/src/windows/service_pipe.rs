@@ -16,7 +16,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 const PIPE_NAME: &str = r"\\.\pipe\rvpn-service";
@@ -273,8 +273,8 @@ impl Drop for HandleGuard {
 fn verify_server_is_local_system(pipe: &File) -> Result<()> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{
-        CreateWellKnownSid, EqualSid, GetTokenInformation, TokenUser, WinLocalSystemSid, PSID,
-        TOKEN_QUERY, TOKEN_USER,
+        CreateWellKnownSid, EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER,
+        TokenUser, WinLocalSystemSid,
     };
     use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows::Win32::System::Threading::{
@@ -342,8 +342,8 @@ fn verify_pipe_owner_is_local_system(pipe: &File) -> Result<()> {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
     use windows::Win32::Security::{
-        CreateWellKnownSid, EqualSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID,
+        CreateWellKnownSid, EqualSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        WinLocalSystemSid,
     };
 
     let mut owner = PSID(std::ptr::null_mut());

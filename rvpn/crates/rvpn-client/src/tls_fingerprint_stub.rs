@@ -5,7 +5,7 @@
 // Android uses rustls (not BoringSSL) so only the enum is needed for
 // config compatibility. The full tls_boring module is not compiled.
 
-use serde::{Deserialize, Serialize};
+use serde::{Serialize, Deserialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

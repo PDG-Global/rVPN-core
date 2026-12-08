@@ -11,8 +11,8 @@ use anyhow::{Context as _, Result};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
 use tokio::sync::Mutex;
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
@@ -24,10 +24,10 @@ use rvpn_core::protocol::HandshakeMessage;
 
 use crate::config::ServerIdentityConfig;
 use crate::identity_verification::{
-    mismatch_is_fatal, persist_known_hosts, verify_server_identity, KnownHosts, VerificationResult,
+    KnownHosts, VerificationResult, mismatch_is_fatal, persist_known_hosts, verify_server_identity,
 };
 use crate::websocket::{
-    connect_websocket, split_websocket, Message, WebSocketReader, WebSocketWriter,
+    Message, WebSocketReader, WebSocketWriter, connect_websocket, split_websocket,
 };
 use rvpn_tls::{ResumptionStore, TlsFingerprint};
 

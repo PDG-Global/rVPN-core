@@ -3,7 +3,7 @@
 //! Provides historical stats storage and retrieval for the `stats` CLI command.
 //! Uses a ring buffer to store stats snapshots efficiently without unbounded growth.
 
-use crate::metrics::{global_metrics, MetricsSnapshot};
+use crate::metrics::{MetricsSnapshot, global_metrics};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
