@@ -1396,6 +1396,7 @@ mod tests {
                 }],
             },
             dns_we_set: vec![IpAddr::from([10, 200, 0, 1])],
+            tun_name: "utun9".to_string(),
             floor_token: 7,
         };
         // MockOps fail_on matches the RECORDED op string ("add_cover …").
