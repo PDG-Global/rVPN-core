@@ -125,6 +125,44 @@ impl<O: NetOps> RouteGuard<O> {
         }
         let _ = std::fs::remove_file(&self.state_path);
     }
+
+    /// The tun device name this guard holds (reconnect same-name fast
+    /// path: if a reconnect comes up on the same interface, the routes are
+    /// still correct and nothing is reapplied).
+    pub fn tun_name(&self) -> &str {
+        &self.state.tun_name
+    }
+
+    /// Fail-closed reconnect handoff: keep DNS pointed at the tunnel (a
+    /// restore here would leak queries to the physical interface between
+    /// attempts), remove the stale routes (they reference the old, now
+    /// closed tun device) and the state file, and defuse the Drop. The
+    /// caller immediately applies fresh routes + DNS for the new device,
+    /// so there is no unprotected window for traffic either: the covering
+    /// routes are gone only while the tun device itself is closed and
+    /// nothing can flow.
+    pub fn replace_for_reconnect(mut self) {
+        for prefix in self.state.covering_installed.clone() {
+            if let Err(e) = self.ops.del_covering_route(&prefix) {
+                tracing::warn!(
+                    "reconnect: failed to delete stale covering route {}: {:#}",
+                    prefix,
+                    e
+                );
+            }
+        }
+        for relay in self.state.host_routes_installed.clone() {
+            if let Err(e) = self.ops.del_host_route(relay) {
+                tracing::warn!(
+                    "reconnect: failed to delete stale host route {}: {:#}",
+                    relay,
+                    e
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&self.state_path);
+        std::mem::forget(self);
+    }
 }
 
 impl<O: NetOps> Drop for RouteGuard<O> {
@@ -489,6 +527,39 @@ mod tests {
             got
         );
         assert!(!state.exists(), "state file removed on clean restore");
+    }
+
+    #[test]
+    fn replace_for_reconnect_keeps_dns_and_clears_routes() {
+        let ops = MockOps::new();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let guard = apply_with_ops(cfg(), &state, ops.clone()).expect("apply");
+        assert!(state.exists());
+        guard.replace_for_reconnect();
+        let got = ops.entries();
+        // DNS untouched (fail closed between attempts)…
+        assert!(
+            !got.contains(&"restore_dns".to_string()),
+            "DNS must not be restored between reconnects: {:?}",
+            got
+        );
+        // …routes and the state file cleared so the fresh apply is clean.
+        assert!(
+            got.contains(&"del_cover 0.0.0.0/1".to_string()),
+            "{:?}",
+            got
+        );
+        assert!(
+            got.contains(&"del_host 203.0.113.7".to_string()),
+            "{:?}",
+            got
+        );
+        assert!(!state.exists(), "state file removed for the fresh apply");
+        // And no Drop restore afterwards (the guard was defused).
+        let count = got.len();
+        drop(got);
+        assert_eq!(ops.entries().len(), count, "no post-handoff restore");
     }
 
     #[test]

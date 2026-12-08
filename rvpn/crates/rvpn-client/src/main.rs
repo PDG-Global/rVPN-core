@@ -523,11 +523,11 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     // restore is only performed when we are root, since route/networksetup
     // mutations need it.
     #[cfg(target_os = "macos")]
-    crate::unix::routes::restore_from_state_file(crate::unix::routes::state_path(), |_| {
+    crate::unix::routes::restore_from_state_file(&crate::unix::routes::state_path(), |_| {
         crate::unix::macos::MacOsOps
     });
     #[cfg(target_os = "linux")]
-    crate::unix::routes::restore_from_state_file(crate::unix::routes::state_path(), |state| {
+    crate::unix::routes::restore_from_state_file(&crate::unix::routes::state_path(), |state| {
         crate::unix::linux::LinuxOps::new(state.tun_name.clone())
     });
     #[cfg(windows)]
@@ -576,8 +576,13 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     // hostname, so TLS verification and known_hosts are unaffected.
     #[cfg(windows)]
     let dial_override = Some(std::net::SocketAddr::new(std::net::IpAddr::V4(server_ip), port));
-    #[cfg(not(windows))]
-    let dial_override: Option<std::net::SocketAddr> = None;
+    // Unix: same pinned-address contract — dial the session-resolved
+    // address, because after DNS points into the tunnel a per-attempt
+    // re-resolve could never succeed. Host routes cover every resolved
+    // address; the pinned one is the first (v4 sorts first).
+    #[cfg(unix)]
+    let dial_override: Option<std::net::SocketAddr> =
+        Some(std::net::SocketAddr::new(relay_addrs[0], port));
 
     // Windows: verify wintun.dll once, before the reconnect loop. The hash
     // pin, Authenticode signature and directory-trust checks are
@@ -611,6 +616,22 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     // retry creates a fresh adapter with a new LUID).
     #[cfg(windows)]
     let mut service_blocks_held = false;
+
+    // Unix: the route+DNS guard is session-scoped — it stays installed
+    // across reconnect attempts (fail closed: traffic and DNS must not
+    // leak to the physical interface during the gap between attempts).
+    // It is restored only when run_tun exits: explicit disconnect,
+    // shutdown signal, or giving up for good. A reconnect landing on a
+    // differently-named tun device swaps the routes via
+    // replace_for_reconnect, keeping DNS pointed at the tunnel.
+    #[cfg(target_os = "macos")]
+    let mut unix_route_guard: Option<
+        crate::unix::routes::RouteGuard<crate::unix::macos::MacOsOps>,
+    > = None;
+    #[cfg(target_os = "linux")]
+    let mut unix_route_guard: Option<
+        crate::unix::routes::RouteGuard<crate::unix::linux::LinuxOps>,
+    > = None;
 
     // TLS session resumption store for the single TUN-mode server. Held here
     // (outside the reconnect loop) so every reconnect offers the cached TLS
@@ -992,14 +1013,13 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         // /1s) and IPv6 (blackholed without a v6 lease) via the tun device,
         // and set system DNS to the tunnel servers — every change recorded
         // in the root-only state file before it is applied, so a crash can
-        // be restored at startup. The guard restores on disconnect.
+        // be restored at startup. The guard is SESSION-scoped: it stays
+        // installed across reconnect attempts (fail closed) and restores
+        // only when run_tun exits. Apply once; on a reconnect with the
+        // same tun name the routes still match; on a new name, swap via
+        // replace_for_reconnect (DNS never leaves the tunnel).
         #[cfg(unix)]
-        let _route_guard = {
-            let dns_servers: Vec<std::net::IpAddr> = tun_config
-                .dns_servers
-                .iter()
-                .filter_map(|s| s.parse().ok())
-                .collect();
+        {
             let tun_name = match tun_device.adapter_name() {
                 Ok(n) => n,
                 Err(e) => {
@@ -1011,30 +1031,46 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     continue;
                 }
             };
-            let cfg = crate::unix::routes::RouteConfig {
-                relay_addrs: relay_addrs.clone(),
-                tun_name: tun_name.clone(),
-                dns_servers,
-                // The unix lease is IPv4-only today: v6 covering routes go
-                // in as a blackhole (fail closed).
-                has_v6_lease: false,
-            };
-            #[cfg(target_os = "macos")]
-            let ops = crate::unix::macos::MacOsOps;
-            #[cfg(target_os = "linux")]
-            let ops = crate::unix::linux::LinuxOps::new(tun_name);
-            match crate::unix::routes::apply_with_ops(cfg, &crate::unix::routes::state_path(), ops) {
-                Ok(g) => g,
-                Err(e) => {
-                    error!("Failed to set up tunnel routes: {:#}", e);
-                    reconnect_attempts += 1;
-                    let delay = retry_delay(reconnect_attempts);
-                    warn!("Retrying route setup in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                    tokio::time::sleep(delay).await;
-                    continue;
+            let same_device = unix_route_guard
+                .as_ref()
+                .is_some_and(|g| g.tun_name() == tun_name);
+            if !same_device {
+                if let Some(old) = unix_route_guard.take() {
+                    info!("Reconnect landed on a new tun device ('{}' -> '{}'); swapping routes, DNS stays on the tunnel", old.tun_name(), tun_name);
+                    old.replace_for_reconnect();
+                }
+                let dns_servers: Vec<std::net::IpAddr> = tun_config
+                    .dns_servers
+                    .iter()
+                    .filter_map(|s| s.parse().ok())
+                    .collect();
+                let cfg = crate::unix::routes::RouteConfig {
+                    relay_addrs: relay_addrs.clone(),
+                    tun_name: tun_name.clone(),
+                    dns_servers,
+                    // The unix lease is IPv4-only today: v6 covering routes
+                    // go in as a blackhole (fail closed).
+                    has_v6_lease: false,
+                };
+                #[cfg(target_os = "macos")]
+                let ops = crate::unix::macos::MacOsOps;
+                #[cfg(target_os = "linux")]
+                let ops = crate::unix::linux::LinuxOps::new(tun_name);
+                match crate::unix::routes::apply_with_ops(cfg, &crate::unix::routes::state_path(), ops) {
+                    Ok(g) => {
+                        unix_route_guard = Some(g);
+                    }
+                    Err(e) => {
+                        error!("Failed to set up tunnel routes: {:#}", e);
+                        reconnect_attempts += 1;
+                        let delay = retry_delay(reconnect_attempts);
+                        warn!("Retrying route setup in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
                 }
             }
-        };
+        }
 
         // The connection is fully set up (handshake, TUN device, and on
         // Windows the WFP blocks and the routes above): only NOW does the
