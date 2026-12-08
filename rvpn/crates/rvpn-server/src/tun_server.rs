@@ -24,18 +24,22 @@ use crate::config::TunNetworkConfig;
 use crate::egress::permitted_tun_destination;
 
 /// TUN server that manages the server-side TUN interface
+/// One live session's downlink channel and its kill switch.
+pub(crate) struct SessionEntry {
+    sender: mpsc::Sender<Vec<u8>>,
+    kill: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
 pub struct TunServer {
     /// Configuration
     config: TunNetworkConfig,
     /// Async TUN device handle (Arc-wrapped for sharing with spawned tasks)
     device: Option<Arc<tun_rs::AsyncDevice>>,
-    /// Channels for routing response packets from TUN to correct client
-    /// Maps client IP -> sender that routes through session encryption
-    client_senders: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<Vec<u8>>>>>,
-    /// Per-IP session kill switches: firing one ends that session (one
-    /// live connection per identity — a second session on the same
-    /// identity takes the address over and the old session is closed).
-    session_kills: Arc<RwLock<HashMap<IpAddr, tokio::sync::oneshot::Sender<()>>>>,
+    /// One entry per live session: the downlink sender plus the session
+    /// kill switch, under ONE lock so register/teardown can never split
+    /// them (review: two maps raced). Firing the kill ends the session
+    /// (one live connection per identity — newest-wins takeover).
+    client_senders: Arc<RwLock<HashMap<IpAddr, SessionEntry>>>,
     /// IP address pool with DHCP-style lease management
     ip_pool: IpPool,
     /// Shutdown signal
@@ -232,7 +236,6 @@ impl TunServer {
             config: config.clone(),
             device: None,
             client_senders: Arc::new(RwLock::new(HashMap::new())),
-            session_kills: Arc::new(RwLock::new(HashMap::new())),
             ip_pool,
             shutdown_tx: None,
         })
@@ -314,7 +317,7 @@ impl TunServer {
         sender: mpsc::Sender<Vec<u8>>,
     ) -> Result<()> {
         let mut senders = self.client_senders.write().await;
-        senders.insert(client_ip, sender);
+        senders.insert(client_ip, SessionEntry { sender, kill: None });
         debug!("Registered client {} for TUN response routing", client_ip);
         Ok(())
     }
@@ -333,15 +336,17 @@ impl TunServer {
         sender: mpsc::Sender<Vec<u8>>,
         kill: tokio::sync::oneshot::Sender<()>,
     ) -> Result<()> {
-        let old_kill = {
-            let mut kills = self.session_kills.write().await;
-            kills.insert(client_ip, kill)
-        };
-        {
+        let old = {
             let mut senders = self.client_senders.write().await;
-            senders.insert(client_ip, sender);
-        }
-        if let Some(old) = old_kill {
+            senders.insert(
+                client_ip,
+                SessionEntry {
+                    sender,
+                    kill: Some(kill),
+                },
+            )
+        };
+        if let Some(old) = old.and_then(|e| e.kill) {
             // Identifiers stay out of INFO (the log-privacy suite
             // enforces it); the takeover itself is worth a line.
             info!("TUN session takeover: a newer connection replaced the old session");
@@ -402,9 +407,8 @@ impl TunServer {
         // live session's downlink.
         let mut senders = self.client_senders.write().await;
         match senders.get(&client_ip) {
-            Some(existing) if existing.same_channel(sender) => {
+            Some(existing) if existing.sender.same_channel(sender) => {
                 senders.remove(&client_ip);
-                self.session_kills.write().await.remove(&client_ip);
                 debug!(
                     "Unregistered client {} (IP {}) from TUN server",
                     client_id, client_ip
@@ -512,7 +516,7 @@ impl TunServer {
     /// The channels lead to the MultiplexerSession which encrypts and sends via WebSocket
     async fn run_read_loop(
         device: Arc<tun_rs::AsyncDevice>,
-        client_senders: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<Vec<u8>>>>>,
+        client_senders: Arc<RwLock<HashMap<IpAddr, SessionEntry>>>,
         mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
     ) -> Result<()> {
         let mtu = 1420; // Default MTU, could be passed as parameter if needed
@@ -533,9 +537,9 @@ impl TunServer {
                                 trace!("Routing {} bytes from TUN to {}", n, dst_ip);
                                 let senders = client_senders.read().await;
 
-                                if let Some(sender) = senders.get(&dst_ip) {
+                                if let Some(entry) = senders.get(&dst_ip) {
                                     // Clone sender to drop the read lock before sending
-                                    let sender = sender.clone();
+                                    let sender = entry.sender.clone();
                                     drop(senders);
 
                                     // Send without blocking: this loop is shared
@@ -651,7 +655,7 @@ mod tests {
         {
             let senders = ts.client_senders.read().await;
             assert_eq!(senders.len(), 1);
-            assert!(senders.get(&ip).unwrap().same_channel(&tx2));
+            assert!(senders.get(&ip).unwrap().sender.same_channel(&tx2));
         }
         // The old session was told to end.
         assert!(kill1_rx.try_recv().is_ok(), "takeover fired");
@@ -662,17 +666,25 @@ mod tests {
         {
             let senders = ts.client_senders.read().await;
             assert!(
-                senders.get(&ip).unwrap().same_channel(&tx2),
+                senders.get(&ip).unwrap().sender.same_channel(&tx2),
                 "stale teardown evicted the live session"
             );
         }
-        // And the kill map still holds the live session's switch.
-        assert_eq!(ts.session_kills.read().await.len(), 1);
+        // The entry still holds the live session's kill switch.
+        assert_eq!(ts.client_senders.read().await.len(), 1);
+        assert!(
+            ts.client_senders
+                .read()
+                .await
+                .get(&ip)
+                .and_then(|e| e.kill.as_ref())
+                .is_some(),
+            "the live session keeps its kill switch"
+        );
 
-        // The live session's own teardown clears both maps.
+        // The live session's own teardown clears the map.
         ts.unregister_client(ip, "ik:alice", &tx2).await.unwrap();
         assert!(ts.client_senders.read().await.is_empty());
-        assert!(ts.session_kills.read().await.is_empty());
     }
 
     #[tokio::test]
