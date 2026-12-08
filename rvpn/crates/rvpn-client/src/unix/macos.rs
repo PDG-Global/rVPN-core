@@ -5,7 +5,7 @@
 use std::net::IpAddr;
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 
 use super::routes::{DnsBackup, DnsEntry, Gateway, NetOps};
 
@@ -78,25 +78,34 @@ fn run_stdin_both(argv: &[&str], input: &str) -> Result<RunStdinOut> {
 /// like `stdin:1: unknown icmp6-type neighborsol`) as the failure.
 fn filter_pfctl_stderr(stderr: &str) -> String {
     let mut kept = Vec::new();
-    let mut skipping_warning_tail = false;
+    let mut warning_continuations_left = 0;
     for line in stderr.lines() {
-        let trimmed = line.trim_end();
-        if skipping_warning_tail {
-            // The warning's continuation lines start with a space ("present
-            // in the main ruleset…", "See /etc/pf.conf …").
-            if trimmed.starts_with(' ') && !trimmed.trim().is_empty() {
+        let trimmed = line.trim();
+        if warning_continuations_left > 0 {
+            // The warning's continuation lines, matched by their exact
+            // TEXT: the real output has NO leading space on them
+            // (recorded live with cat -e), so a starts-with-space rule
+            // would keep them as leftovers and refuse every connect.
+            if trimmed == "present in the main ruleset added by the system at startup."
+                || trimmed == "See /etc/pf.conf for further details."
+            {
+                warning_continuations_left -= 1;
                 continue;
             }
-            skipping_warning_tail = false;
+            warning_continuations_left = 0;
         }
         if trimmed == "pfctl: Use of -f option, could result in flushing of rules" {
-            skipping_warning_tail = true;
+            warning_continuations_left = 2;
             continue;
         }
-        kept.push(trimmed);
+        if !trimmed.is_empty() {
+            kept.push(trimmed);
+        }
     }
-    kept.join("
-")
+    kept.join(
+        "
+",
+    )
 }
 
 /// Rule lines from `pfctl -nvf -` output: only `pass`/`block` rule
@@ -625,19 +634,31 @@ mod tests {
     /// stripping it is a failure signal.
     #[test]
     fn pfctl_stderr_known_warning_stripped() {
+        // Real bytes recorded live (cat -e): the continuation lines have
+        // NO leading space and a blank line follows.
         let warning_only = "pfctl: Use of -f option, could result in flushing of rules
- present in the main ruleset added by the system at startup.
- See /etc/pf.conf for further details.
+present in the main ruleset added by the system at startup.
+See /etc/pf.conf for further details.
+
 ";
         assert_eq!(filter_pfctl_stderr(warning_only).trim(), "");
         let parse_error = "pfctl: Use of -f option, could result in flushing of rules
- present in the main ruleset added by the system at startup.
- See /etc/pf.conf for further details.
+present in the main ruleset added by the system at startup.
+See /etc/pf.conf for further details.
+
 stdin:1: unknown icmp6-type neighborsol
 ";
         assert_eq!(
             filter_pfctl_stderr(parse_error).trim(),
             "stdin:1: unknown icmp6-type neighborsol"
+        );
+        // A warning cut short (only one continuation) keeps the rest.
+        let truncated = "pfctl: Use of -f option, could result in flushing of rules
+unexpected next line
+";
+        assert_eq!(
+            filter_pfctl_stderr(truncated).trim(),
+            "unexpected next line"
         );
     }
 
@@ -662,11 +683,9 @@ block return out quick inet6 all
         let lines = normalized_rule_lines(recorded);
         assert_eq!(lines.len(), 12, "every normalized rule extracted");
         assert!(lines.iter().any(|l| l == "block return out quick inet all"));
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("port = 68 to any port = 67"))
-        );
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("port = 68 to any port = 67")));
         assert!(lines.iter().any(|l| l.contains("icmp6-type neighbrsol")));
         assert!(lines.iter().any(|l| l.contains("from any to fe80::/10")));
         // The input-text forms are NOT what pf shows: byte-comparing
@@ -691,26 +710,18 @@ block return out quick inet6 all
         assert_eq!(lines[lines.len() - 2], "block return out quick inet all");
         assert_eq!(lines[lines.len() - 1], "block return out quick inet6 all");
         assert!(lines.iter().any(|l| *l == "pass out quick on lo0 inet all"));
-        assert!(
-            lines
-                .iter()
-                .any(|l| *l == "pass out quick on utun5 inet all")
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|l| *l == "pass out quick on utun5 inet6 all")
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|l| *l == "pass out quick inet proto udp from any port 68 to any port 67")
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|l| *l == "pass out quick inet6 proto ipv6-icmp to fe80::/10")
-        );
+        assert!(lines
+            .iter()
+            .any(|l| *l == "pass out quick on utun5 inet all"));
+        assert!(lines
+            .iter()
+            .any(|l| *l == "pass out quick on utun5 inet6 all"));
+        assert!(lines
+            .iter()
+            .any(|l| *l == "pass out quick inet proto udp from any port 68 to any port 67"));
+        assert!(lines
+            .iter()
+            .any(|l| *l == "pass out quick inet6 proto ipv6-icmp to fe80::/10"));
         // The icmp6-type names pf actually parses.
         assert!(rules.contains("neighbrsol"), "{rules}");
         assert!(rules.contains("neighbradv"), "{rules}");

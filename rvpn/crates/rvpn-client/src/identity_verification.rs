@@ -18,7 +18,7 @@ use tracing::{error, info, warn};
 use std::os::unix::fs::OpenOptionsExt;
 
 use rvpn_core::crypto::X3DHPublicBundle;
-use rvpn_core::identity_pin::{ParsedPin, encode_identity_pin, pins_match};
+use rvpn_core::identity_pin::{encode_identity_pin, pins_match, ParsedPin};
 
 /// Resolve the server's identity-X25519 key for X3DH from a ServerHello,
 /// mirroring the mobile client's rules (`rvpn-mobile/src/server_hello.rs`):

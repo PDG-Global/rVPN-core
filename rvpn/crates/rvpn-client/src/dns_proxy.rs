@@ -9,8 +9,8 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -23,13 +23,13 @@ use rvpn_core::crypto::x3dh::X3DHInitiator;
 use rvpn_core::crypto::{
     DoubleRatchet, IdentityKey, Signature, Verifier, VerifyingKey, X3DHPublicBundle,
 };
-use rvpn_core::protocol::HandshakeMessage;
 use rvpn_core::protocol::message::{DnsQuery, DnsResponse};
+use rvpn_core::protocol::HandshakeMessage;
 
 use crate::dns_cache::DnsResolver;
 use crate::split_tunnel::{RoutingDecision, SplitTunnel};
 use crate::websocket::{
-    Message, WebSocketReader, WebSocketWriter, connect_websocket, split_websocket,
+    connect_websocket, split_websocket, Message, WebSocketReader, WebSocketWriter,
 };
 use rvpn_tls::{ResumptionStore, TlsFingerprint};
 
@@ -1072,7 +1072,7 @@ fn build_dns_servfail(_query: &[u8], txid: u16) -> Vec<u8> {
     out[1] = (txid & 0xFF) as u8;
     out[2] = 0x81; // QR=1, RD=1
     out[3] = 0x82; // RA=1, RCODE=2 (SERVFAIL)
-    // QDCOUNT=0, ANCOUNT=0, NSCOUNT=0, ARCOUNT=0 (zeros from vec! init)
+                   // QDCOUNT=0, ANCOUNT=0, NSCOUNT=0, ARCOUNT=0 (zeros from vec! init)
     out
 }
 
@@ -1120,11 +1120,9 @@ mod tests {
         }));
         ready_rx.await.unwrap();
         drop(manager);
-        assert!(
-            tokio::time::timeout(Duration::from_secs(2), stopped_rx)
-                .await
-                .unwrap()
-                .is_err()
-        );
+        assert!(tokio::time::timeout(Duration::from_secs(2), stopped_rx)
+            .await
+            .unwrap()
+            .is_err());
     }
 }

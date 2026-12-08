@@ -9,11 +9,11 @@
 //! - The entire frame (including header) is encrypted with Double Ratchet
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, error, info, trace, warn};
 
 use ed25519_dalek::Verifier;
@@ -23,11 +23,11 @@ use rvpn_core::protocol::{HandshakeMessage, MultiplexedFrame};
 
 use crate::config::ServerIdentityConfig;
 use crate::identity_verification::{
-    KnownHosts, VerificationResult, mismatch_is_fatal, persist_known_hosts, verify_server_identity,
+    mismatch_is_fatal, persist_known_hosts, verify_server_identity, KnownHosts, VerificationResult,
 };
 use crate::websocket::{
-    Message, WebSocketReader, WebSocketTaskHandle, WebSocketWriter, connect_websocket,
-    split_websocket,
+    connect_websocket, split_websocket, Message, WebSocketReader, WebSocketTaskHandle,
+    WebSocketWriter,
 };
 use rvpn_tls::{ResumptionStore, TlsFingerprint};
 

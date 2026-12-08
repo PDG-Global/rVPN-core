@@ -69,7 +69,7 @@ use std::process::id as process_id;
 
 use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
-use tracing::{Level, error, info, warn};
+use tracing::{error, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
 use config::ClientConfig;
@@ -1569,7 +1569,8 @@ async fn shutdown_rx_changed(shutdown_rx: &tokio::sync::watch::Receiver<bool>) {
 /// (failover or a DNS move) the attempts keep hitting the old one and
 /// park here; a manual Disconnect then Connect re-resolves and recovers.
 #[cfg(windows)]
-const BLOCKED_GIVE_UP_MESSAGE: &str = "NETWORKING BLOCKED (fail closed): leak-protection blocks (IPv6, off-tunnel DNS, \
+const BLOCKED_GIVE_UP_MESSAGE: &str =
+    "NETWORKING BLOCKED (fail closed): leak-protection blocks (IPv6, off-tunnel DNS, \
      LAN name resolution, IPv4 kill switch) are still active. Press Disconnect (Ctrl+C) to \
      restore networking. The rvpn-service owns the kill switch, so a client crash leaves \
      the machine offline: recover with `rvpn --disconnect` or by reconnecting. If the server \
@@ -1700,7 +1701,7 @@ fn parse_server_url(url: &str) -> (String, u16, String) {
 
 /// Generate a new identity key
 fn keygen(output: PathBuf) -> Result<()> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
     use rvpn_core::crypto::IdentityKey;
 
     let identity = IdentityKey::generate();

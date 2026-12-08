@@ -21,7 +21,7 @@ pub use tungstenite::Message;
 
 #[cfg(not(target_os = "android"))]
 use rvpn_tls::{
-    ChromeTlsStream, ResumptionStore, TlsFingerprint, connect_chrome_like_with_resumption,
+    connect_chrome_like_with_resumption, ChromeTlsStream, ResumptionStore, TlsFingerprint,
 };
 
 /// WebSocket reader type (receives messages)

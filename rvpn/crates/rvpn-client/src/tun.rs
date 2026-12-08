@@ -5,18 +5,18 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use futures::FutureExt;
-use tokio::sync::{Mutex, RwLock, mpsc};
-use tokio::time::{Duration, interval};
+use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::time::{interval, Duration};
 use tracing::{error, info, trace};
 
 use crate::config::TunConfig;
 use crate::tunnel::VpnTunnel;
 use crate::websocket::{Message, WebSocketWriter};
-#[cfg(windows)]
-use rvpn_core::WINTUN_TUNNEL_TYPE;
 use rvpn_core::crypto::DoubleRatchet;
 use rvpn_core::protocol::packet::parse_packet;
 use rvpn_core::protocol::{ControlMessage, MultiplexedFrame};
+#[cfg(windows)]
+use rvpn_core::WINTUN_TUNNEL_TYPE;
 
 /// Flow ID for TUN data frames (flow_id 0 is reserved for control messages)
 const DATA_FLOW_ID: u32 = 1;

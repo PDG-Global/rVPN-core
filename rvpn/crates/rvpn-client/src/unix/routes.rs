@@ -4,7 +4,7 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// The two IPv4 covering routes: the whole v4 space without touching the
@@ -469,6 +469,12 @@ pub fn restore_from_carried<O: NetOps>(ops: &O, carried: &DnsCarried, state_path
         tracing::debug!("no leftover blocking floor to remove: {:#}", e);
     } else {
         removed_any = true;
+    }
+    // Release the pf enable token too: both state-file paths do
+    // (:543/:939), and skipping it here keeps pf enabled under our
+    // reference until reboot when the in-memory fallback ran.
+    if carried.floor_token != 0 {
+        let _ = ops.release_floor(carried.floor_token);
     }
     if removed_any {
         if let Err(e) = std::fs::remove_file(state_path) {
@@ -1071,6 +1077,13 @@ mod tests {
             self.log.lock().unwrap().push("remove_floor".to_string());
             Ok(())
         }
+        fn release_floor(&self, token: u64) -> Result<()> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("release_floor {token}"));
+            Ok(())
+        }
     }
 
     fn cfg() -> RouteConfig {
@@ -1435,6 +1448,45 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn carried_restore_releases_the_floor_token() {
+        // The in-memory fallback path must release the pf enable token
+        // like both state-file paths do — otherwise pf stays enabled
+        // under our reference until reboot.
+        let ops = MockOps::new();
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let carried = DnsCarried {
+            backup: DnsBackup {
+                entries: vec![DnsEntry {
+                    scope: "Wi-Fi".into(),
+                    original: None,
+                }],
+            },
+            dns_we_set: vec![IpAddr::from([10, 200, 0, 1])],
+            tun_name: "utun9".to_string(),
+            floor_token: 42,
+        };
+        restore_from_carried(&ops, &carried, &state_path);
+        let log = ops.entries();
+        assert!(log.iter().any(|c| c == "release_floor 42"), "{log:?}");
+
+        let ops2 = MockOps::new();
+        let carried_no_token = DnsCarried {
+            backup: DnsBackup { entries: vec![] },
+            dns_we_set: vec![],
+            tun_name: "utun9".to_string(),
+            floor_token: 0,
+        };
+        restore_from_carried(&ops2, &carried_no_token, &state_path);
+        let log2 = ops2.entries();
+        assert!(
+            !log2.iter().any(|c| c.starts_with("release_floor")),
+            "{log2:?}"
+        );
+    }
+
+    #[test]
     fn reconnect_carried_skips_capture_and_floor_install() {
         // Successful reconnect: the backup and token come from the handoff,
         // capture_dns and install_floor are never called, and the final
@@ -1467,7 +1519,7 @@ mod tests {
                 *log
             );
         } // release the mock's log mutex BEFORE dropping the guard — the
-        // guard's restore logs through the same mutex and would deadlock.
+          // guard's restore logs through the same mutex and would deadlock.
         let st = read_state(&state_path, true).expect("state");
         assert_eq!(st.dns_backup.entries.len(), 1);
         assert_eq!(st.floor_token, 42);

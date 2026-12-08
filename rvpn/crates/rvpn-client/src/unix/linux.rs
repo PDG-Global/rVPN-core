@@ -6,7 +6,7 @@
 use std::net::IpAddr;
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 
 use super::routes::{DnsBackup, DnsEntry, Gateway, NetOps};
 
