@@ -4,7 +4,7 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// The two IPv4 covering routes: the whole v4 space without touching the
@@ -223,7 +223,7 @@ impl<O: NetOps> RouteGuard<O> {
     /// deleted, and the returned DnsCarried feeds the next apply. A crash
     /// mid-handoff restores DNS correctly; the next apply never re-captures
     /// the tunnel DNS as "original".
-    pub fn replace_for_reconnect(mut self) -> DnsCarried {
+    pub fn replace_for_reconnect(self) -> DnsCarried {
         let carried = DnsCarried {
             backup: self.state.dns_backup.clone(),
             dns_we_set: self.state.dns_we_set.clone(),
@@ -232,7 +232,13 @@ impl<O: NetOps> RouteGuard<O> {
         let mut dns_only = self.state.clone();
         dns_only.covering_installed = Vec::new();
         dns_only.host_routes_installed = Vec::new();
-        let _ = write_state(&self.state_path, &dns_only);
+        if let Err(e) = write_state(&self.state_path, &dns_only) {
+            tracing::error!(
+                "failed to rewrite the DNS-only handoff record {}: {:#} — a crash now would leave tunnel DNS with no record",
+                self.state_path.display(),
+                e
+            );
+        }
         for prefix in self.state.covering_installed.clone() {
             if let Err(e) = self.ops.del_covering_route(&prefix, &self.state.tun_name) {
                 tracing::warn!(
@@ -438,40 +444,6 @@ pub fn acquire_state_lock(state_path: &Path) -> Result<std::fs::File> {
     Ok(f)
 }
 
-/// Full restore from a carried DNS-only record: used when the loop
-/// exits WITHOUT a guard (a reconnect attempt failed and the retry
-/// never landed) but DNS and the floor are still held. Undo exactly what
-/// a stopped session would: restore DNS from the backup, remove the
-/// floor, release the pf token, remove the state file.
-pub fn restore_from_carried<O: NetOps>(ops: &O, carried: &DnsCarried, state_path: &Path) {
-    let backup = carried.backup.clone();
-    let mut state = State {
-        version: STATE_VERSION,
-        pid: std::process::id(),
-        relay_addrs: Vec::new(),
-        tun_name: String::new(),
-        gateway: Gateway {
-            ip: IpAddr::from([0, 0, 0, 0]),
-            iface: String::new(),
-        },
-        dns_backup: backup,
-        dns_we_set: carried.dns_we_set.clone(),
-        covering_installed: Vec::new(),
-        host_routes_installed: Vec::new(),
-        has_v6_lease: false,
-        gateway_v6: None,
-        floor_installed: true,
-        floor_token: carried.floor_token,
-    };
-    let _ = ops.restore_dns(&state.dns_backup, &state.dns_we_set);
-    state.floor_installed = false;
-    let _ = ops.remove_floor();
-    if carried.floor_token != 0 {
-        let _ = ops.release_floor(carried.floor_token);
-    }
-    let _ = std::fs::remove_file(state_path);
-}
-
 /// Startup cleanup: ALWAYS remove our own blocking floor by name
 /// (anchor/table), even when there is no state file — a crash in the
 /// unlink gap of a previous run leaves the block installed with no
@@ -594,7 +566,7 @@ pub fn apply_with_ops<O: NetOps>(
     // after every step: a crash mid-apply leaves a state file describing
     // everything installed so far, and startup restore puts it back. A
     // failed persist rolls back and refuses the connect.
-    let mut persist = |state: &State| -> Result<()> { write_state(state_path, state) };
+    let persist = |state: &State| -> Result<()> { write_state(state_path, state) };
     if let Err(e) = persist(&state) {
         return Err(e).context("persist initial state — refusing to connect");
     }
@@ -806,9 +778,9 @@ impl<O: NetOps> RouteGuard<O> {
 /// returns; the select! arm on it exists only for API symmetry with the
 /// Windows watchdog. NOTE: the Windows watchdog's drift-to-disconnect
 /// behaviour has this same fail-open gap — flagged for a follow-up.
-pub async fn watchdog<O: NetOps + Clone>(snapshot: WatchdogSnapshot, ops: O) -> anyhow::Result<()>
+pub async fn watchdog<O>(snapshot: WatchdogSnapshot, ops: O) -> anyhow::Result<()>
 where
-    O: Send + 'static,
+    O: NetOps + Clone + Send + 'static,
 {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
     let mut drift_reported = false;

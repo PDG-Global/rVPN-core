@@ -5,35 +5,12 @@
 use std::net::IpAddr;
 use std::process::Command;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 
 use super::routes::{DnsBackup, DnsEntry, Gateway, NetOps};
 
 #[derive(Clone)]
 pub struct MacOsOps;
-
-impl MacOsOps {
-    /// Read the pf enable token printed by `-E` (0 when pf was already
-    /// enabled — nothing for us to release later).
-    fn pf_enable_token(&self) -> Result<u64> {
-        let info = run(&["/sbin/pfctl", "-s", "info"])?;
-        for line in info.lines() {
-            if let Some(t) = line.trim().strip_prefix("Token") {
-                let tok = t.trim().trim_start_matches(':').trim();
-                if let Ok(n) = tok.parse::<u64>() {
-                    return Ok(n);
-                }
-            }
-        }
-        Ok(0)
-    }
-
-    /// Release the pf enable token captured when WE enabled pf.
-    fn pf_release(&self, token: u64) -> Result<()> {
-        run(&["/sbin/pfctl", "-X", &token.to_string()])?;
-        Ok(())
-    }
-}
 
 fn run(argv: &[&str]) -> Result<String> {
     let (bin, args) = argv.split_first().context("empty argv")?;
@@ -51,9 +28,9 @@ fn run(argv: &[&str]) -> Result<String> {
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
-/// run() variant that feeds `input` to the child's stdin (pfctl -f - and
-/// nft -f - load their rules atomically from stdin).
-fn run_stdin(argv: &[&str], input: &str) -> Result<String> {
+/// run_stdin() variant returning the child's STDERR: pfctl prints parse
+/// errors there.
+fn run_stdin_stderr(argv: &[&str], input: &str) -> Result<String> {
     let (bin, args) = argv.split_first().context("empty argv")?;
     let mut child = Command::new(bin)
         .args(args)
@@ -80,8 +57,9 @@ fn run_stdin(argv: &[&str], input: &str) -> Result<String> {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    Ok(String::from_utf8_lossy(&out.stderr).to_string())
 }
+
 /// run() variant returning STDERR: `pfctl -E` prints the enable token
 /// on stderr, not stdout.
 fn run_stderr(argv: &[&str]) -> Result<String> {
@@ -340,7 +318,7 @@ impl NetOps for MacOsOps {
                         "Empty",
                     ]) {
                         failed.push(service.clone());
-                        tracing::warn!("S6 restore for {} failed: {:#}", service, e);
+                        tracing::warn!("mid-session service restore for {} failed: {:#}", service, e);
                     }
                 }
                 _ => {}
@@ -412,36 +390,69 @@ impl NetOps for MacOsOps {
     /// and verified afterwards.
     fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64> {
         let rules = floor_rules(relays, tun_name);
-        run_stdin(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-f", "-"], &rules)?;
-        // S-c: the MAIN ruleset must actually evaluate our anchor. A
+        // `pfctl -f -` can print a parse error to stderr and STILL exit 0
+        // (verified on this Mac with a bad icmp6-type name) — non-empty
+        // stderr is a failure, exit status alone is not enough.
+        let stderr_out = run_stdin_stderr(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-f", "-"], &rules)?;
+        if !stderr_out.trim().is_empty() {
+            bail!(
+                "pfctl -f - reported errors on stderr — floor ruleset not loaded: {}",
+                stderr_out.trim()
+            );
+        }
+        // The MAIN ruleset must actually evaluate our anchor. A
         // custom or flushed pf.conf without the com.apple/* wildcard
         // reference leaves the floor silently inert while we report
         // fail-closed — refuse instead.
         let main_rules = run(&["/sbin/pfctl", "-sr"])?;
         if !main_rules.contains("anchor \"com.apple/*\"") {
-            // S-d: the load already succeeded — remove what we installed
+            // The load already succeeded — remove what we installed
             // so a refused connect never leaves an unrecorded block.
             let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
             bail!(
                 "main pf ruleset does not evaluate anchor com.apple/* — refusing to install the floor"
             );
         }
-        // Verify: the anchor must actually carry our rules afterwards.
+        // Verify: the anchor must carry EVERY rule we wrote, not just one
+        // — a partial parse (one bad line drops the rest) would leave gaps
+        // the block line alone hides.
         let shown = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-sr"])?;
-        if !shown.contains("block return out quick inet all") {
-            let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
-            bail!("pf floor verify failed: com.apple/rvpn shows no block rule");
+        for line in rules.lines() {
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            if !shown.contains(line) {
+                let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
+                bail!(
+                    "pf floor verify failed: com.apple/rvpn is missing the rule `{}`",
+                    line
+                );
+            }
         }
         // Enable pf if it is not already running and return the token WE
         // created (0 when pf was already enabled — the token belongs to
         // whoever enabled it and must not be released by us). The token
         // is persisted by the caller in the state file and released on
         // restore with pfctl -X.
-        // B3: `pfctl -E` prints the token on STDERR, not stdout, and
+        // `pfctl -E` prints the token on STDERR, not stdout, and
         // `pfctl -s info` has no token line — capture it here directly.
-        let info = run(&["/sbin/pfctl", "-s", "info"])?;
+        // Any failure after the load flushes the block: install_floor
+        // returning Err must never leave an unrecorded block on the host.
+        let info = match run(&["/sbin/pfctl", "-s", "info"]) {
+            Ok(i) => i,
+            Err(e) => {
+                let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
+                return Err(e);
+            }
+        };
         if !info.contains("Status: Enabled") {
-            let enable_out = run_stderr(&["/sbin/pfctl", "-E"])?;
+            let enable_out = match run_stderr(&["/sbin/pfctl", "-E"]) {
+                Ok(o) => o,
+                Err(e) => {
+                    let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
+                    return Err(e);
+                }
+            };
             let token = enable_out
                 .lines()
                 .find_map(|l| {

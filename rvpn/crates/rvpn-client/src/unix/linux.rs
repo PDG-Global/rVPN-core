@@ -428,7 +428,11 @@ impl NetOps for LinuxOps {
         // must not let transit traffic escape either.
         rules.push_str("    chain forward {\n");
         rules.push_str("        type filter hook forward priority 0; policy drop;\n");
-        rules.push_str("        iifname \"lo\" accept\n");
+        // Bridge-local forwarding passes: with br_netfilter loaded (Docker),
+        // container-to-container traffic on one bridge is forwarded traffic
+        // and a blanket drop would break it. Anything forwarded OFF the
+        // bridge still falls to the drop below.
+        rules.push_str("        iifname == oifname accept\n");
         rules.push_str(&format!("        iifname \"{}\" accept\n", tun_name));
         rules.push_str(&format!("        oifname \"{}\" accept\n", tun_name));
         for relay in relays {
