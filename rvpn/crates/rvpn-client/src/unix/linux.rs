@@ -16,7 +16,7 @@ pub struct LinuxOps {
 }
 
 impl LinuxOps {
-    /// S3: /etc/resolv.conf must be the systemd-resolved stub (symlink to
+    /// /etc/resolv.conf must be the systemd-resolved stub (symlink to
     /// /run/systemd/resolve/stub-resolv.conf, or a file pointing at
     /// 127.0.0.53). Anything else means resolved never handles lookups and
     /// per-link DNS cannot take effect — refuse instead of leaking.
@@ -413,8 +413,24 @@ impl NetOps for LinuxOps {
         rules.push_str(&format!("        oifname \"{}\" accept\n", tun_name));
         rules.push_str("        udp sport 68 udp dport 67 accept\n");
         rules.push_str("        udp sport 546 udp dport 547 accept\n");
-        rules.push_str("        ip6 daddr fe80::/10 accept\n");
+        rules.push_str("        ip6 daddr fe80::/10 icmpv6 type != 0 accept\n");
         rules.push_str("        icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n");
+        for relay in relays {
+            let rule = if relay.is_ipv4() {
+                format!("        ip daddr {} accept\n", relay)
+            } else {
+                format!("        ip6 daddr {} accept\n", relay)
+            };
+            rules.push_str(&rule);
+        }
+        rules.push_str("    }\n");
+        // Forwarded packets too: if this host routes for others, the floor
+        // must not let transit traffic escape either.
+        rules.push_str("    chain forward {\n");
+        rules.push_str("        type filter hook forward priority 0; policy drop;\n");
+        rules.push_str("        iifname \"lo\" accept\n");
+        rules.push_str(&format!("        iifname \"{}\" accept\n", tun_name));
+        rules.push_str(&format!("        oifname \"{}\" accept\n", tun_name));
         for relay in relays {
             let rule = if relay.is_ipv4() {
                 format!("        ip daddr {} accept\n", relay)

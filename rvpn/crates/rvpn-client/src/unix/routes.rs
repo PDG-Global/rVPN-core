@@ -45,7 +45,7 @@ pub trait NetOps {
     fn default_gateway(&self) -> Result<Gateway>;
     /// The IPv6 default gateway, or None when the host has no v6 default
     /// route. v6 relay addresses without a v6 gateway are skipped (logged),
-    /// never routed via a v4 gateway (B5).
+    /// never routed via a v4 gateway.
     fn default_gateway6(&self) -> Result<Option<Gateway>>;
     /// Add/remove a host route to `relay` via `gw`.
     fn add_host_route(&self, relay: IpAddr, gw: &Gateway) -> Result<()>;
@@ -142,6 +142,9 @@ pub struct State {
     pub gateway_v6: Option<Gateway>,
     /// The blocking floor was installed (restore removes it last, so the
     /// restore path itself stays blocked until the very end).
+    /// serde(default): state files written by versions BEFORE the floor
+    /// existed parse fine and simply bypass floor handling — an upgrade
+    /// can never turn an old record into a phantom block.
     #[serde(default)]
     pub floor_installed: bool,
     /// pf enable token created when WE enabled pf (0 = none / pf was
@@ -630,7 +633,7 @@ pub fn apply_with_ops<O: NetOps>(
     // covering routes go in. Each address family routes via its own
     // default gateway; a v6 relay address without a v6 default route is
     // skipped (the dial pins the v4 address), never added via a v4
-    // gateway (B5).
+    // gateway.
     for relay in &cfg.relay_addrs {
         let gw = match relay {
             IpAddr::V4(_) => gateway.clone(),
@@ -894,7 +897,13 @@ fn rollback<O: NetOps>(ops: &O, state: &State, state_path: &Path, keep_dns_and_f
         let mut dns_only = state.clone();
         dns_only.covering_installed = Vec::new();
         dns_only.host_routes_installed = Vec::new();
-        let _ = write_state(state_path, &dns_only);
+        if let Err(e) = write_state(state_path, &dns_only) {
+            tracing::error!(
+                "failed to rewrite the DNS-only state record {}: {:#} — a crash now would leave tunnel DNS with no record",
+                state_path.display(),
+                e
+            );
+        }
         return;
     }
     // DNS first when it was captured: a refused connect must never leave

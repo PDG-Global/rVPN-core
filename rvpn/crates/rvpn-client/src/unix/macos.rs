@@ -116,7 +116,7 @@ fn floor_rules(relays: &[IpAddr], tun_name: &str) -> String {
     rules.push_str(&format!("pass out quick on {} inet6 all\n", tun_name));
     rules.push_str("pass out quick inet proto udp from any port 68 to any port 67\n");
     rules.push_str("pass out quick inet6 proto udp from any port 546 to any port 547\n");
-    rules.push_str("pass out quick inet6 to fe80::/10\n");
+    rules.push_str("pass out quick inet6 proto ipv6-icmp to fe80::/10\n");
     // pf's icmp6-type names are neighbrsol/neighbradv (NOT neighborsol/
     // neighboradv — those do not parse).
     rules.push_str(
@@ -564,7 +564,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| *l == "pass out quick inet6 to fe80::/10")
+                .any(|l| *l == "pass out quick inet6 proto ipv6-icmp to fe80::/10")
         );
         // The icmp6-type names pf actually parses.
         assert!(rules.contains("neighbrsol"), "{rules}");

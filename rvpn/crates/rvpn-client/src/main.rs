@@ -188,6 +188,10 @@ async fn main() -> Result<()> {
                 },
             );
         }
+        // Release builds panic=abort so the runtime aborts anyway; a debug
+        // (unwind) build must NOT unwind past the hook with the floor
+        // still loaded — abort explicitly.
+        std::process::abort();
     }));
 
     let args = Args::parse();
@@ -748,10 +752,11 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             // Disconnect instead of silently reopening networking.
             #[cfg(windows)]
             park_for_disconnect_if_blocked(service_blocks_held, &shutdown_rx).await;
-            return Err(anyhow::anyhow!(
+            give_up_err = Some(anyhow::anyhow!(
                 "Failed to connect after {} attempts",
                 MAX_RECONNECT_ATTEMPTS
             ));
+            break;
         }
 
         // Connect VPN tunnel
@@ -796,11 +801,12 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     // networking.
                     #[cfg(windows)]
                     park_for_disconnect_if_blocked(service_blocks_held, &shutdown_rx).await;
-                    return Err(anyhow::anyhow!(
+                    give_up_err = Some(anyhow::anyhow!(
                         "Failed to connect after {} attempts: {:#}",
                         MAX_RECONNECT_ATTEMPTS,
                         e
                     ));
+                    break;
                 }
                 let delay = retry_delay(reconnect_attempts);
                 warn!(
