@@ -58,14 +58,17 @@ pub struct VpnTunnel {
     _ws_tasks: WebSocketTaskHandle,
 }
 
-/// No VirtualIp arrived. When the dialed path is not a TUN endpoint
-/// the most likely cause is the URL itself, so say so explicitly —
-/// a user should see one clear line, not ten silent retries.
 /// Some(hint) when `path` is not a TUN endpoint: in TUN mode the
-/// server URL must end in `/tun` (one trailing slash tolerated).
+/// server URL must end in `/tun` (one trailing slash tolerated; the
+/// query string is ignored; the last segment must be exactly "tun").
 fn tun_endpoint_hint(path: &str) -> Option<&'static str> {
+    // Compare the path only: a query string is not part of it.
+    let path = path.split(['?', '#']).next().unwrap_or(path);
     let trimmed = path.strip_suffix('/').unwrap_or(path);
-    if trimmed.ends_with("/tun") {
+    // The last segment must be exactly "tun" — not a suffix of a
+    // longer segment ("/api/v1/wstun" is not a TUN endpoint).
+    let last = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if last == "tun" {
         None
     } else {
         Some("the server URL must end in /tun in TUN mode (e.g. …/api/v1/ws/tun)")
@@ -788,6 +791,14 @@ mod tests {
         );
         assert!(tun_endpoint_hint("/tun").is_none());
         assert!(tun_endpoint_hint("/api/v1/ws/tun/extra").is_some());
+        assert!(
+            tun_endpoint_hint("/api/v1/wstun").is_some(),
+            "a longer segment is not a TUN endpoint"
+        );
+        assert!(
+            tun_endpoint_hint("/api/v1/ws/tun?x=1").is_none(),
+            "the query string is not part of the path"
+        );
     }
     use super::*;
 
