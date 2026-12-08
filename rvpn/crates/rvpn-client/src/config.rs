@@ -696,7 +696,7 @@ pub struct DnsProxyConfig {
     #[serde(default)]
     pub enabled: bool,
 
-    /// UDP listen address (e.g. "127.0.0.1:5353")
+    /// UDP listen address (e.g. "127.0.0.1:15353")
     #[serde(default = "default_dns_proxy_listen")]
     pub listen_address: String,
 
@@ -718,7 +718,11 @@ impl Default for DnsProxyConfig {
 }
 
 fn default_dns_proxy_listen() -> String {
-    "127.0.0.1:5353".to_string()
+    // NOT 5353: mDNSResponder (macOS) and Avahi/systemd-resolved mDNS
+    // (Linux) hold 5353. They bind with SO_REUSEPORT, so our plain bind
+    // either fails outright or, worse, silently splits queries with the
+    // mDNS listener. 15353 is unassigned.
+    "127.0.0.1:15353".to_string()
 }
 
 fn default_dns_proxy_nameservers() -> Vec<String> {
