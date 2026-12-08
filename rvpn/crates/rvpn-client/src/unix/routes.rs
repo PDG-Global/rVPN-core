@@ -227,6 +227,7 @@ impl<O: NetOps> RouteGuard<O> {
         let carried = DnsCarried {
             backup: self.state.dns_backup.clone(),
             dns_we_set: self.state.dns_we_set.clone(),
+            tun_name: self.state.tun_name.clone(),
             floor_token: self.state.floor_token,
         };
         let mut dns_only = self.state.clone();
@@ -268,6 +269,10 @@ impl<O: NetOps> RouteGuard<O> {
 pub struct DnsCarried {
     pub backup: DnsBackup,
     pub dns_we_set: Vec<IpAddr>,
+    /// The tunnel interface name: the in-memory loop-exit restore builds
+    /// LinuxOps from this record and can't read it from the state file
+    /// when that restore is needed.
+    pub tun_name: String,
     /// Carried so a reconnect does not lose "who enabled pf": the floor
     /// stays installed across the device swap and its token must survive
     /// to the final restore.
