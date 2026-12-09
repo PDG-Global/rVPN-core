@@ -151,6 +151,57 @@ fn detect_dns_mechanism() -> Result<DnsMechanism> {
     )
 }
 
+/// The rvpn_floor nft ruleset for `tun_name`. Shared by install_floor and
+/// reload_floor. `destroy` needs nft >=1.0.7 and kernel >=6.3 (Ubuntu
+/// 22.04, Debian 12 and RHEL 9 do not have it) — use the portable idiom:
+/// add (a no-op when the table exists), delete (clears the old contents),
+/// then redeclare the full table, all in one atomic -f - transaction.
+fn floor_ruleset(relays: &[IpAddr], tun_name: &str) -> String {
+    let mut rules = String::new();
+    rules.push_str("add table inet rvpn_floor\n");
+    rules.push_str("delete table inet rvpn_floor\n");
+    rules.push_str("table inet rvpn_floor {\n");
+    rules.push_str("    chain output {\n");
+    rules.push_str("        type filter hook output priority 0; policy drop;\n");
+    rules.push_str("        oif \"lo\" accept\n");
+    rules.push_str(&format!("        oifname \"{}\" accept\n", tun_name));
+    rules.push_str("        udp sport 68 udp dport 67 accept\n");
+    rules.push_str("        udp sport 546 udp dport 547 accept\n");
+    rules.push_str("        ip6 daddr fe80::/10 icmpv6 type != 0 accept\n");
+    rules.push_str("        icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n");
+    for relay in relays {
+        let rule = if relay.is_ipv4() {
+            format!("        ip daddr {} accept\n", relay)
+        } else {
+            format!("        ip6 daddr {} accept\n", relay)
+        };
+        rules.push_str(&rule);
+    }
+    rules.push_str("    }\n");
+    // Forwarded packets too: if this host routes for others, the floor
+    // must not let transit traffic escape either.
+    rules.push_str("    chain forward {\n");
+    rules.push_str("        type filter hook forward priority 0; policy drop;\n");
+    // Bridge-local forwarding passes: with br_netfilter loaded (Docker),
+    // container-to-container traffic on one bridge is forwarded traffic
+    // and a blanket drop would break it. Anything forwarded OFF the
+    // bridge still falls to the drop below.
+    rules.push_str("        iifname == oifname accept\n");
+    rules.push_str(&format!("        iifname \"{}\" accept\n", tun_name));
+    rules.push_str(&format!("        oifname \"{}\" accept\n", tun_name));
+    for relay in relays {
+        let rule = if relay.is_ipv4() {
+            format!("        ip daddr {} accept\n", relay)
+        } else {
+            format!("        ip6 daddr {} accept\n", relay)
+        };
+        rules.push_str(&rule);
+    }
+    rules.push_str("    }\n");
+    rules.push_str("}\n");
+    rules
+}
+
 impl NetOps for LinuxOps {
     fn default_gateway(&self) -> Result<Gateway> {
         let out = run(&[bin(IP_CANDIDATES)?, "route", "show", "default"])?;
@@ -450,55 +501,30 @@ impl NetOps for LinuxOps {
     /// its v6 gateway.
     fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64> {
         let nft = bin(NFT_CANDIDATES)?;
-        let mut rules = String::new();
-        // `destroy` needs nft >=1.0.7 and kernel >=6.3 (Ubuntu 22.04,
-        // Debian 12 and RHEL 9 do not have it) — use the portable idiom:
-        // add (a no-op when the table exists), delete (clears the old
-        // contents), then redeclare the full table, all in one atomic
-        // -f - transaction.
-        rules.push_str("add table inet rvpn_floor\n");
-        rules.push_str("delete table inet rvpn_floor\n");
-        rules.push_str("table inet rvpn_floor {\n");
-        rules.push_str("    chain output {\n");
-        rules.push_str("        type filter hook output priority 0; policy drop;\n");
-        rules.push_str("        oif \"lo\" accept\n");
-        rules.push_str(&format!("        oifname \"{}\" accept\n", tun_name));
-        rules.push_str("        udp sport 68 udp dport 67 accept\n");
-        rules.push_str("        udp sport 546 udp dport 547 accept\n");
-        rules.push_str("        ip6 daddr fe80::/10 icmpv6 type != 0 accept\n");
-        rules.push_str("        icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n");
-        for relay in relays {
-            let rule = if relay.is_ipv4() {
-                format!("        ip daddr {} accept\n", relay)
-            } else {
-                format!("        ip6 daddr {} accept\n", relay)
-            };
-            rules.push_str(&rule);
-        }
-        rules.push_str("    }\n");
-        // Forwarded packets too: if this host routes for others, the floor
-        // must not let transit traffic escape either.
-        rules.push_str("    chain forward {\n");
-        rules.push_str("        type filter hook forward priority 0; policy drop;\n");
-        // Bridge-local forwarding passes: with br_netfilter loaded (Docker),
-        // container-to-container traffic on one bridge is forwarded traffic
-        // and a blanket drop would break it. Anything forwarded OFF the
-        // bridge still falls to the drop below.
-        rules.push_str("        iifname == oifname accept\n");
-        rules.push_str(&format!("        iifname \"{}\" accept\n", tun_name));
-        rules.push_str(&format!("        oifname \"{}\" accept\n", tun_name));
-        for relay in relays {
-            let rule = if relay.is_ipv4() {
-                format!("        ip daddr {} accept\n", relay)
-            } else {
-                format!("        ip6 daddr {} accept\n", relay)
-            };
-            rules.push_str(&rule);
-        }
-        rules.push_str("    }\n");
-        rules.push_str("}\n");
-        run_stdin(&[nft, "-f", "-"], &rules)?;
+        run_stdin(&[nft, "-f", "-"], &floor_ruleset(relays, tun_name))?;
+        tracing::info!("nft floor installed (table rvpn_floor, tun {})", tun_name);
         Ok(0)
+    }
+
+    fn reload_floor(&self, relays: &[IpAddr], old_tun: &str, new_tun: &str) -> Result<()> {
+        // The add+delete+redeclare transaction is atomic, so the old rules
+        // stay live until the new ones land; on failure, redeclare the old
+        // device back (fail closed).
+        let nft = bin(NFT_CANDIDATES)?;
+        match run_stdin(&[nft, "-f", "-"], &floor_ruleset(relays, new_tun)) {
+            Ok(_) => {
+                tracing::info!(
+                    "nft floor reloaded for the new tun device {} (was {})",
+                    new_tun,
+                    old_tun
+                );
+                Ok(())
+            }
+            Err(e) => {
+                let _ = run_stdin(&[nft, "-f", "-"], &floor_ruleset(relays, old_tun));
+                Err(e).context("reload nft floor for the new tun device (old rules restored)")
+            }
+        }
     }
 
     fn remove_floor(&self) -> Result<()> {

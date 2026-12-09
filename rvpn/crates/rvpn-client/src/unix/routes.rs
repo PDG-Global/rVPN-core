@@ -4,9 +4,9 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
 #[cfg(test)]
 use anyhow::anyhow;
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// The two IPv4 covering routes: the whole v4 space without touching the
@@ -107,6 +107,13 @@ pub trait NetOps {
     /// platform has none or pf was already enabled by someone else); the
     /// token is persisted in the state file and released on restore.
     fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64>;
+    /// Reload the floor's rules for a NEW tun device, atomically, into the
+    /// same anchor/table, keeping the existing enable token (no new
+    /// pfctl -E). Called when a carried floor meets a retry on a
+    /// differently-named device: the old rules would pass only the dead
+    /// device, blocking the tunnel itself. On failure the previous rules
+    /// are restored best-effort (fail closed).
+    fn reload_floor(&self, relays: &[IpAddr], old_tun: &str, new_tun: &str) -> Result<()>;
     fn remove_floor(&self) -> Result<()>;
     /// Release the enable token returned by install_floor (macOS pfctl -X).
     /// Default: platforms without a token concept do nothing.
@@ -427,12 +434,35 @@ pub fn restore_from_state_file<O: NetOps>(
 /// After a FAILED apply attempt: when the attempt kept the blocking floor
 /// (and possibly tunnel DNS) for the retry — rollback keeps both — the
 /// caller needs the handoff record so the retry does not re-install the
-/// floor (a second pfctl -E token would strand pf enabled) or re-capture
-/// the tunnel DNS as "original". Reads the state file the attempt left
-/// behind; None when the file is missing/unreadable or holds nothing to
-/// keep (floor never installed, no DNS backup).
+/// floor (install_floor skips pfctl -E when pf is already Enabled and
+/// would report token 0, overwriting the earlier attempt's real token —
+/// pf then stays enabled after disconnect) or re-capture the tunnel DNS
+/// as "original". Reads the state file the attempt left behind; None
+/// when the file is missing/unreadable or holds nothing to keep (floor
+/// never installed, no DNS backup).
 pub fn carried_from_state_file(state_path: &Path) -> Option<DnsCarried> {
     carried_from_state_file_inner(state_path, false)
+}
+
+/// After a failed route-apply attempt: pick up the floor/DNS handoff the
+/// attempt kept in the state file (rollback keeps both for the retry).
+/// Falls back to the in-memory record when the file holds none (e.g. its
+/// rewrite failed — logged at write time). Extracted so the wiring is
+/// pinned by tests: deleting this pickup is how the first-connect retry
+/// fail-open came back once already.
+pub fn carried_after_failed_apply(
+    in_memory: Option<DnsCarried>,
+    state_path: &Path,
+) -> Option<DnsCarried> {
+    carried_after_failed_apply_inner(in_memory, state_path, false)
+}
+
+fn carried_after_failed_apply_inner(
+    in_memory: Option<DnsCarried>,
+    state_path: &Path,
+    test_mode: bool,
+) -> Option<DnsCarried> {
+    carried_from_state_file_inner(state_path, test_mode).or(in_memory)
 }
 
 fn carried_from_state_file_inner(state_path: &Path, test_mode: bool) -> Option<DnsCarried> {
@@ -670,8 +700,33 @@ pub fn apply_with_ops<O: NetOps>(
     // reconnect it is already installed (carried), so only a fresh session
     // installs it. floor_installed is persisted BEFORE the install, so a
     // crash in the gap is recorded, and again WITH the token afterwards.
+    // The blocking floor goes in FIRST: every later step of this apply —
+    // and the gap between reconnect attempts — is already covered. On a
+    // reconnect it is already installed (carried), so only a fresh session
+    // installs it. floor_installed is persisted BEFORE the install, so a
+    // crash in the gap is recorded, and again WITH the token afterwards.
     if state.floor_installed {
-        tracing::debug!("blocking floor carried across reconnect — keeping it");
+        // Carried floor: never re-enabled (the token survives in the state
+        // file). But the rules name the tun device: a retry that landed on
+        // a DIFFERENT device (another process took the freed unit
+        // mid-handshake) would be blocked by its own floor while reporting
+        // connected — leak verify and the watchdog check routes, not pf.
+        // Reload the rules for the new device (atomic, same anchor, token
+        // kept, no new enable); on failure the old rules stay or are put
+        // back, and the attempt refuses (fail closed).
+        let carried_tun = carried.as_ref().map(|c| c.tun_name.as_str());
+        if carried_tun != Some(cfg.tun_name.as_str()) {
+            if let Err(e) = ops.reload_floor(
+                &cfg.relay_addrs,
+                carried_tun.unwrap_or(&cfg.tun_name),
+                &cfg.tun_name,
+            ) {
+                rollback(&ops, &state, state_path);
+                return Err(e).context("reload blocking floor for the new tun device");
+            }
+        } else {
+            tracing::debug!("blocking floor carried across reconnect — keeping it");
+        }
     } else {
         state.floor_installed = true;
         if let Err(e) = persist(&state) {
@@ -959,7 +1014,7 @@ where
 /// remove only this attempt's routes — they reference a tun device that is
 /// about to close — but KEEP the blocking floor and the tunnel DNS. The
 /// client sleeps and retries after every failure, and traffic between
-/// retries must stay blocked, not leak (the 2026-12-09 Lumberg run leaked
+/// retries must stay blocked, not leak (the 2026-12-09 device run leaked
 /// DNS exactly through the first-connect retry gap, when a failed attempt
 /// used to drop the floor). The floor and DNS come out only on stop,
 /// give-up or signal — the loop-exit restore in main.rs — or via startup
@@ -1009,6 +1064,10 @@ mod tests {
         /// When true, v6 blackhole adds report AlreadyPresent (a leftover
         /// discard route is already there) instead of Installed.
         already_present_v6: Arc<Mutex<bool>>,
+        /// The token install_floor returns (Maya's M5a: the token must
+        /// survive into the state file and come back out on restore —
+        /// with a mock that only returns 0 that mutant survives).
+        floor_token: Arc<Mutex<u64>>,
     }
 
     impl MockOps {
@@ -1024,6 +1083,7 @@ mod tests {
                     iface: "en0".into(),
                 },
                 already_present_v6: Arc::new(Mutex::new(false)),
+                floor_token: Arc::new(Mutex::new(0)),
             }
         }
         fn record(&self, entry: &str) -> Result<()> {
@@ -1122,7 +1182,16 @@ mod tests {
                 relays.len(),
                 tun_name
             ));
-            Ok(0)
+            Ok(*self.floor_token.lock().unwrap())
+        }
+
+        fn reload_floor(&self, relays: &[IpAddr], old_tun: &str, new_tun: &str) -> Result<()> {
+            self.record(&format!(
+                "reload_floor {} relay(s) {} -> {}",
+                relays.len(),
+                old_tun,
+                new_tun
+            ))
         }
 
         fn remove_floor(&self) -> Result<()> {
@@ -1615,7 +1684,7 @@ mod tests {
 
     #[test]
     fn first_connect_failure_hands_floor_and_dns_to_the_retry() {
-        // The Lumberg fail-open: a failed FIRST connect used to drop the
+        // The device-run fail-open: a failed FIRST connect used to drop the
         // floor and DNS, so the retry slept with traffic in the clear (8 of
         // the device run's own probes leaked to the router there). Now the
         // failed attempt keeps both, the state file hands them to the
@@ -1697,7 +1766,7 @@ mod tests {
     fn v6_blackholes_recorded_and_removed_at_restore() {
         // No v6 lease: ::/1 and 8000::/1 go in as blackholes, are recorded
         // in the state file, and the final restore deletes them — the
-        // #52-era builds left them behind on Lumberg, and the delete path
+        // #52-era builds left them behind on the test Mac, and the delete path
         // must cover the v6 pair like the v4 one.
         let ops = MockOps::new();
         let dir = tempfile::tempdir().unwrap();
@@ -1738,5 +1807,156 @@ mod tests {
         drop(guard);
         let delta = &ops.entries()[before..];
         assert!(!delta.iter().any(|c| c.contains("::/1")), "{delta:?}");
+    }
+
+    #[test]
+    fn floor_reloaded_when_retry_lands_on_a_new_tun() {
+        // A carried floor names the OLD tun device in its pass rules. A
+        // retry on a different utun must reload the rules atomically (same
+        // anchor, token kept, no new enable) or the floor blocks the
+        // tunnel itself while the client reports connected.
+        let ops = MockOps::new();
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let carried = DnsCarried {
+            backup: DnsBackup {
+                entries: vec![DnsEntry {
+                    scope: "Wi-Fi".into(),
+                    original: None,
+                }],
+            },
+            dns_we_set: vec![IpAddr::from([10, 200, 0, 1])],
+            tun_name: "utun9".to_string(),
+            floor_token: 42,
+        };
+        let guard = apply_with_ops(cfg(), &state_path, ops.clone(), Some(carried)).expect("apply");
+        {
+            let log = ops.log.lock().unwrap();
+            assert!(
+                log.iter()
+                    .any(|c| c == "reload_floor 1 relay(s) utun9 -> utun5"),
+                "{:?}",
+                *log
+            );
+            assert!(
+                !log.iter().any(|c| c.starts_with("install_floor")),
+                "no new enable/token on a carried floor: {:?}",
+                *log
+            );
+        }
+        let st = read_state(&state_path, true).expect("state");
+        assert_eq!(st.floor_token, 42, "the carried token survives the reload");
+        drop(guard);
+    }
+
+    #[test]
+    fn floor_kept_without_reload_on_same_tun() {
+        let ops = MockOps::new();
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let carried = DnsCarried {
+            backup: DnsBackup {
+                entries: vec![DnsEntry {
+                    scope: "Wi-Fi".into(),
+                    original: None,
+                }],
+            },
+            dns_we_set: vec![IpAddr::from([10, 200, 0, 1])],
+            tun_name: "utun5".to_string(), // same as cfg()
+            floor_token: 42,
+        };
+        let guard = apply_with_ops(cfg(), &state_path, ops.clone(), Some(carried)).expect("apply");
+        {
+            let log = ops.log.lock().unwrap();
+            assert!(
+                !log.iter().any(|c| c.starts_with("reload_floor")),
+                "same device — no reload: {:?}",
+                *log
+            );
+            assert!(
+                !log.iter().any(|c| c.starts_with("install_floor")),
+                "{:?}",
+                *log
+            );
+        }
+        drop(guard);
+    }
+
+    #[test]
+    fn floor_token_flows_to_state_and_release() {
+        // A mock that only returns token 0 lets "drop the token" survive
+        // (Maya's M5a). With a non-zero token, the state file must carry it
+        // and the final restore must release exactly it.
+        let ops = MockOps::new();
+        *ops.floor_token.lock().unwrap() = 42;
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let guard = apply_with_ops(cfg(), &state_path, ops.clone(), None).expect("apply");
+        let st = read_state(&state_path, true).expect("state");
+        assert_eq!(st.floor_token, 42);
+        drop(guard);
+        let got = ops.entries();
+        assert!(got.contains(&"release_floor 42".to_string()), "{:?}", got);
+    }
+
+    fn carried() -> DnsCarried {
+        DnsCarried {
+            backup: DnsBackup {
+                entries: vec![DnsEntry {
+                    scope: "Wi-Fi".into(),
+                    original: None,
+                }],
+            },
+            dns_we_set: vec![IpAddr::from([10, 200, 0, 1])],
+            tun_name: "utun5".to_string(),
+            floor_token: 7,
+        }
+    }
+
+    #[test]
+    fn carried_after_failed_apply_reads_the_kept_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        // No file: keep (or lack) the in-memory record.
+        assert!(carried_after_failed_apply_inner(Some(carried()), &state_path, true).is_some());
+        assert!(carried_after_failed_apply_inner(None, &state_path, true).is_none());
+        // A held record in the file wins over the in-memory one.
+        let state = State {
+            version: STATE_VERSION,
+            pid: std::process::id(),
+            relay_addrs: vec![],
+            tun_name: "utun9".to_string(),
+            gateway: Gateway {
+                ip: IpAddr::from([192, 0, 2, 1]),
+                iface: "en0".into(),
+            },
+            dns_backup: DnsBackup {
+                entries: vec![DnsEntry {
+                    scope: "Wi-Fi".into(),
+                    original: None,
+                }],
+            },
+            dns_we_set: vec![IpAddr::from([10, 200, 0, 1])],
+            covering_installed: vec![],
+            host_routes_installed: vec![],
+            has_v6_lease: false,
+            gateway_v6: None,
+            floor_installed: true,
+            floor_token: 42,
+        };
+        write_state(&state_path, &state).unwrap();
+        let got = carried_after_failed_apply_inner(Some(carried()), &state_path, true)
+            .expect("held record");
+        assert_eq!(got.floor_token, 42, "the file's record wins");
+        assert_eq!(got.tun_name, "utun9");
+        // Nothing held in the file: fall back to the in-memory record.
+        let mut empty = state.clone();
+        empty.dns_backup = DnsBackup::default();
+        empty.floor_installed = false;
+        empty.floor_token = 0;
+        write_state(&state_path, &empty).unwrap();
+        let got = carried_after_failed_apply_inner(Some(carried()), &state_path, true)
+            .expect("in-memory fallback");
+        assert_eq!(got.floor_token, 7);
     }
 }

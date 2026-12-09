@@ -717,7 +717,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     let resumption_store = rvpn_tls::ResumptionStore::new();
 
     // Set up signal handling for graceful shutdown
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
     // Spawn signal handler task
     tokio::spawn(async move {
@@ -815,7 +815,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     reconnect_attempts,
                     MAX_RECONNECT_ATTEMPTS
                 );
-                tokio::time::sleep(delay).await;
+                retry_sleep(delay, &mut shutdown_rx).await;
                 continue;
             }
         };
@@ -845,7 +845,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     reconnect_attempts,
                     MAX_RECONNECT_ATTEMPTS
                 );
-                tokio::time::sleep(delay).await;
+                retry_sleep(delay, &mut shutdown_rx).await;
                 continue;
             }
         };
@@ -873,7 +873,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 reconnect_attempts += 1;
                 let delay = retry_delay(reconnect_attempts);
                 warn!("Retrying TUN device creation in {} ms", delay.as_millis());
-                tokio::time::sleep(delay).await;
+                retry_sleep(delay, &mut shutdown_rx).await;
                 continue;
             }
         };
@@ -910,7 +910,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                             reconnect_attempts,
                             MAX_RECONNECT_ATTEMPTS
                         );
-                        tokio::time::sleep(delay).await;
+                        retry_sleep(delay, &mut shutdown_rx).await;
                         continue;
                     }
                 };
@@ -928,7 +928,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                         reconnect_attempts,
                         MAX_RECONNECT_ATTEMPTS
                     );
-                    tokio::time::sleep(delay).await;
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
                 if let Err(e) = crate::windows::routes::force_dad_preferred(if_index, assigned_ip) {
@@ -941,7 +941,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                         reconnect_attempts,
                         MAX_RECONNECT_ATTEMPTS
                     );
-                    tokio::time::sleep(delay).await;
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             }
@@ -991,7 +991,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                         reconnect_attempts,
                         MAX_RECONNECT_ATTEMPTS
                     );
-                    tokio::time::sleep(delay).await;
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             };
@@ -1033,7 +1033,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                         reconnect_attempts,
                         MAX_RECONNECT_ATTEMPTS
                     );
-                    tokio::time::sleep(delay).await;
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             }
@@ -1077,7 +1077,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                         reconnect_attempts,
                         MAX_RECONNECT_ATTEMPTS
                     );
-                    tokio::time::sleep(delay).await;
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             };
@@ -1096,7 +1096,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                         reconnect_attempts,
                         MAX_RECONNECT_ATTEMPTS
                     );
-                    tokio::time::sleep(delay).await;
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             };
@@ -1118,7 +1118,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                         reconnect_attempts,
                         MAX_RECONNECT_ATTEMPTS
                     );
-                    tokio::time::sleep(delay).await;
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             }
@@ -1156,7 +1156,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                         reconnect_attempts,
                         MAX_RECONNECT_ATTEMPTS
                     );
-                    tokio::time::sleep(delay).await;
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             };
@@ -1175,7 +1175,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                         reconnect_attempts,
                         MAX_RECONNECT_ATTEMPTS
                     );
-                    tokio::time::sleep(delay).await;
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             };
@@ -1197,7 +1197,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                         reconnect_attempts,
                         MAX_RECONNECT_ATTEMPTS
                     );
-                    tokio::time::sleep(delay).await;
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             }
@@ -1229,7 +1229,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                         reconnect_attempts,
                         MAX_RECONNECT_ATTEMPTS
                     );
-                    tokio::time::sleep(delay).await;
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             };
@@ -1291,20 +1291,26 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                         error!("Failed to set up tunnel routes: {:#}", e);
                         // The failed attempt KEPT the blocking floor (and
                         // any captured DNS) for the retry — pick up its
-                        // record so the retry neither re-installs the floor
-                        // (a second pfctl -E token would strand pf enabled)
-                        // nor re-captures tunnel DNS as "original". The
-                        // loop-exit restore below puts everything back on
-                        // stop, give-up or signal.
-                        if let Some(c) = crate::unix::routes::carried_from_state_file(
+                        // record from the state file so the retry neither
+                        // re-installs the floor (install_floor skips
+                        // pfctl -E when pf is already Enabled and would
+                        // report token 0, overwriting the earlier
+                        // attempt's real token) nor re-captures tunnel
+                        // DNS as "original". The state file is
+                        // authoritative: without this pickup a retry on
+                        // the FIRST connect goes in with no floor and no
+                        // DNS backup (the in-memory record was passed by
+                        // value) — fail-open. The loop-exit restore below
+                        // puts everything back on stop, give-up or signal.
+                        let had_carried = dns_carried.is_some();
+                        dns_carried = crate::unix::routes::carried_after_failed_apply(
+                            dns_carried.take(),
                             &crate::unix::routes::state_path(),
-                        ) {
-                            if dns_carried.is_none() {
-                                info!(
-                                    "the blocking floor and tunnel DNS stay up while route setup is retried — restored on stop or give-up"
-                                );
-                            }
-                            dns_carried = Some(c);
+                        );
+                        if !had_carried && dns_carried.is_some() {
+                            info!(
+                                "the blocking floor and tunnel DNS stay up while route setup is retried — restored on stop or give-up"
+                            );
                         }
                         reconnect_attempts += 1;
                         let delay = retry_delay(reconnect_attempts);
@@ -1314,7 +1320,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                             reconnect_attempts,
                             MAX_RECONNECT_ATTEMPTS
                         );
-                        tokio::time::sleep(delay).await;
+                        retry_sleep(delay, &mut shutdown_rx).await;
                         continue;
                     }
                 }
@@ -1428,7 +1434,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 );
 
                 // Brief pause before reconnect
-                tokio::time::sleep(delay).await;
+                retry_sleep(delay, &mut shutdown_rx).await;
             }
             None => {
                 // Shutdown was triggered
@@ -1494,6 +1500,15 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     #[cfg(windows)]
     service_disconnect_if_held(service_blocks_held);
     info!("TUN mode shutdown complete");
+    give_up_result(give_up_err)
+}
+
+/// Give-up: when the retry budget runs out the client EXITS (no
+/// blocked-but-running state; a persistent kill switch is a separate
+/// opt-in decision). The loop-exit restore has already put the floor and
+/// DNS back; the process result is an error so shells and supervisors see
+/// the failure — an exit-0 here once survived every test (Maya's M4a).
+fn give_up_result(give_up_err: Option<anyhow::Error>) -> anyhow::Result<()> {
     if let Some(e) = give_up_err {
         error!(
             "the VPN has stopped after too many failed attempts — traffic is no longer protected"
@@ -1501,6 +1516,19 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+/// A retry-backoff sleep that wakes on the shutdown signal: SIGTERM
+/// landing during a long backoff must act within about a second, not
+/// after the 30 s cap — the floor blocks everything the whole time.
+async fn retry_sleep(
+    delay: std::time::Duration,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => {}
+        _ = shutdown_rx.changed() => {}
+    }
 }
 
 /// Windows: ask rvpn-service to delete this session's WFP filters (the
@@ -1942,6 +1970,14 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn give_up_exits_non_zero() {
+        // Give-up must not exit 0 — shells and supervisors must see the
+        // VPN stopped (Maya's M4a survived without this pin).
+        assert!(give_up_result(Some(anyhow::anyhow!("route setup failed"))).is_err());
+        assert!(give_up_result(None).is_ok());
+    }
 
     /// Retry delays must grow exponentially up to the cap, with jitter
     /// staying within ±20% and never collapsing to zero, so a deterministic

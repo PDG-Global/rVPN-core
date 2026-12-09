@@ -12,7 +12,7 @@ use super::routes::{CoveringAdd, DnsBackup, DnsEntry, Gateway, NetOps};
 /// argv for `route -n get`: macOS `route` refuses a bare IPv6 address
 /// ("bad address") unless the family is given explicitly with -inet6 —
 /// without it every v6 probe fails and route setup can never succeed
-/// (Lumberg device run, 2026-12-09).
+/// (the 2026-12-09 device run on the test Mac).
 fn route_get_argv(addr_s: &str, is_v6: bool) -> Vec<&str> {
     let mut argv = vec!["/sbin/route", "-n", "get"];
     if is_v6 {
@@ -47,6 +47,27 @@ fn parse_route_get_v6(out: &str) -> Option<V6RouteProbe> {
         interface: interface?,
         discards: flags.contains("BLACKHOLE") || flags.contains("REJECT"),
     })
+}
+
+/// Whether a covering route reported by `route -n get` is ours to delete:
+/// on our device, or (v6 only) a discard route — discard routes bind lo0,
+/// so the device check alone never matches them (that is how stale ::/1
+/// and 8000::/1 blackholes survived restores). `None` = the route is gone
+/// (macOS prints nothing on stdout, and even exits 0, for a missing
+/// route).
+fn covering_delete_owned(prefix: &str, tun_name: &str, get_out: Option<&str>) -> bool {
+    match get_out {
+        Some(out) if prefix.contains(':') => match parse_route_get_v6(out) {
+            Some(p) => p.interface == tun_name || p.discards,
+            None => false,
+        },
+        Some(out) => out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("interface:"))
+            .map(|i| i.trim() == tun_name)
+            .unwrap_or(false),
+        None => false,
+    }
 }
 
 #[derive(Clone)]
@@ -215,6 +236,77 @@ fn floor_rules(relays: &[IpAddr], tun_name: &str) -> String {
     rules
 }
 
+impl MacOsOps {
+    /// The MAIN ruleset must actually evaluate our anchor. A custom or
+    /// flushed pf.conf without the com.apple/* wildcard reference leaves
+    /// the floor silently inert while we report fail-closed — refuse.
+    fn check_main_ruleset(&self) -> Result<()> {
+        let main_rules = run(&["/sbin/pfctl", "-sr"])?;
+        if !main_rules.contains("anchor \"com.apple/*\"") {
+            bail!(
+                "main pf ruleset does not evaluate anchor com.apple/* — refusing to load the floor"
+            );
+        }
+        Ok(())
+    }
+
+    /// Normalize + load + verify the floor rules for `tun_name` in our
+    /// anchor. Does NO cleanup on failure — the caller decides (first
+    /// install flushes the anchor; a reload puts the old rules back).
+    /// Returns the number of normalized rules verified.
+    fn load_floor_rules(&self, relays: &[IpAddr], tun_name: &str) -> Result<usize> {
+        let rules = floor_rules(relays, tun_name);
+        // pf REWRITES rule text on parse (`from any` is added, port lists
+        // become `port =`, flags/keep-state are appended, an icmp6-type
+        // list expands to one rule per type), so comparing `-sr` to the
+        // input text fails on every connect. Get the expected normalized
+        // form from pf itself: `-nvf -` parses WITHOUT loading and prints
+        // the same normalized text `-sr` will show.
+        let norm = run_stdin_both(
+            &["/sbin/pfctl", "-a", "com.apple/rvpn", "-nvf", "-"],
+            &rules,
+        )?;
+        // stderr carries pfctl's fixed `-f` warning on every call —
+        // strip exactly that known block; anything left (a real parse
+        // error like `stdin:1: unknown icmp6-type neighborsol`) fails.
+        let leftover = filter_pfctl_stderr(&norm.stderr);
+        if !leftover.trim().is_empty() {
+            bail!(
+                "pfctl -nvf - reported errors on stderr — floor ruleset not loadable: {}",
+                leftover.trim()
+            );
+        }
+        let expected = normalized_rule_lines(&norm.stdout);
+        if expected.is_empty() {
+            bail!("pfctl -nvf - produced no rules from our floor ruleset");
+        }
+        // Load the ruleset atomically. `pfctl -f -` can print a parse
+        // error to stderr and STILL exit 0 (verified with a bad
+        // icmp6-type name) — non-empty stderr is a failure.
+        let load_out = run_stdin_both(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-f", "-"], &rules)?;
+        let leftover = filter_pfctl_stderr(&load_out.stderr);
+        if !leftover.trim().is_empty() {
+            bail!(
+                "pfctl -f - reported errors on stderr — floor ruleset not loaded: {}",
+                leftover.trim()
+            );
+        }
+        // Verify: every normalized rule we loaded must be present in
+        // `-sr`. A partial parse (one bad line drops the rest) would
+        // otherwise hide behind a single matching line.
+        let shown = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-sr"])?;
+        for line in &expected {
+            if !shown.contains(line) {
+                bail!(
+                    "pf floor verify failed: com.apple/rvpn is missing the rule `{}`",
+                    line
+                );
+            }
+        }
+        Ok(expected.len())
+    }
+}
+
 impl NetOps for MacOsOps {
     fn default_gateway(&self) -> Result<Gateway> {
         let out = run(&["/sbin/route", "-n", "get", "default"])?;
@@ -372,21 +464,7 @@ impl NetOps for MacOsOps {
         } else {
             run(&["/sbin/route", "-n", "get", prefix])
         };
-        let owned = match &get {
-            Ok(out) if prefix.contains(':') => match parse_route_get_v6(out) {
-                Some(p) => p.interface == tun_name || p.discards,
-                // Route gone already (a missing route prints nothing on
-                // stdout and even exits 0 on macOS) — nothing to do.
-                None => false,
-            },
-            Ok(out) => out
-                .lines()
-                .find_map(|l| l.trim().strip_prefix("interface:"))
-                .map(|i| i.trim() == tun_name)
-                .unwrap_or(false),
-            // Route gone already (dead device dropped it) — nothing to do.
-            Err(_) => false,
-        };
+        let owned = covering_delete_owned(prefix, tun_name, get.as_deref().ok());
         if owned {
             if prefix.contains(':') {
                 let _ = run(&["/sbin/route", "-n", "delete", "-inet6", "-net", prefix])?;
@@ -534,73 +612,45 @@ impl NetOps for MacOsOps {
     /// IS blocked while connected (deliberate; printers/NAS go dark) —
     /// noted in the PR body. The ruleset is loaded atomically from stdin
     /// and verified afterwards.
-    fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64> {
-        let rules = floor_rules(relays, tun_name);
-        // The MAIN ruleset must actually evaluate our anchor. A
-        // custom or flushed pf.conf without the com.apple/* wildcard
-        // reference leaves the floor silently inert while we report
-        // fail-closed — refuse instead.
-        let main_rules = run(&["/sbin/pfctl", "-sr"])?;
-        if !main_rules.contains("anchor \"com.apple/*\"") {
-            // The load already succeeded — remove what we installed
-            // so a refused connect never leaves an unrecorded block.
-            let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
-            bail!(
-                "main pf ruleset does not evaluate anchor com.apple/* — refusing to install the floor"
-            );
-        }
-        // pf REWRITES rule text on parse (`from any` is added, port lists
-        // become `port =`, flags/keep-state are appended, an icmp6-type
-        // list expands to one rule per type), so comparing `-sr` to the
-        // input text fails on every connect. Get the expected normalized
-        // form from pf itself: `-nvf -` parses WITHOUT loading and prints
-        // the same normalized text `-sr` will show.
-        let norm = run_stdin_both(
-            &["/sbin/pfctl", "-a", "com.apple/rvpn", "-nvf", "-"],
-            &rules,
-        )?;
-        // stderr carries pfctl's fixed `-f` warning on every call —
-        // strip exactly that known block; anything left (a real parse
-        // error like `stdin:1: unknown icmp6-type neighborsol`) fails.
-        let leftover = filter_pfctl_stderr(&norm.stderr);
-        if !leftover.trim().is_empty() {
-            bail!(
-                "pfctl -nvf - reported errors on stderr — floor ruleset not loadable: {}",
-                leftover.trim()
-            );
-        }
-        let expected = normalized_rule_lines(&norm.stdout);
-        if expected.is_empty() {
-            bail!("pfctl -nvf - produced no rules from our floor ruleset");
-        }
-        // Load the ruleset atomically. `pfctl -f -` can print a parse
-        // error to stderr and STILL exit 0 (verified with a bad
-        // icmp6-type name) — non-empty stderr is a failure.
-        let load_out = run_stdin_both(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-f", "-"], &rules)?;
-        let leftover = filter_pfctl_stderr(&load_out.stderr);
-        if !leftover.trim().is_empty() {
-            let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
-            bail!(
-                "pfctl -f - reported errors on stderr — floor ruleset not loaded: {}",
-                leftover.trim()
-            );
-        }
-        // Verify: every normalized rule we loaded must be present in
-        // `-sr`. A partial parse (one bad line drops the rest) would
-        // otherwise hide behind a single matching line.
-        let shown = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-sr"])?;
-        for line in &expected {
-            if !shown.contains(line) {
-                let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
-                bail!(
-                    "pf floor verify failed: com.apple/rvpn is missing the rule `{}`",
-                    line
+    fn reload_floor(&self, relays: &[IpAddr], old_tun: &str, new_tun: &str) -> Result<()> {
+        // No flush anywhere here: the OLD rules stay live until the new
+        // ones verify, and go back in if the new ones fail — a reload
+        // error must never open the floor mid-session.
+        self.check_main_ruleset()?;
+        match self.load_floor_rules(relays, new_tun) {
+            Ok(n) => {
+                tracing::info!(
+                    "pf floor reloaded for the new tun device {} (was {}): {} rules verified",
+                    new_tun,
+                    old_tun,
+                    n
                 );
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.load_floor_rules(relays, old_tun);
+                Err(e).context("reload pf floor for the new tun device (old rules restored)")
             }
         }
+    }
+
+    fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64> {
+        // First install: on any failure the anchor is flushed, so a
+        // refused connect never leaves an unrecorded (or stale) block.
+        if let Err(e) = self.check_main_ruleset() {
+            let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
+            return Err(e);
+        }
+        let n = match self.load_floor_rules(relays, tun_name) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
+                return Err(e);
+            }
+        };
         tracing::info!(
             "pf floor installed: {} rules loaded into anchor com.apple/rvpn and verified",
-            expected.len()
+            n
         );
         // Enable pf if it is not already running and return the token WE
         // created (0 when pf was already enabled — the token belongs to
@@ -844,7 +894,7 @@ block return out quick inet6 all
 
     #[test]
     fn route_get_argv_has_inet6_for_v6() {
-        // The Lumberg failure: a bare v6 address makes macOS `route`
+        // The device-run failure: a bare v6 address makes macOS `route`
         // answer "bad address" and every v6 probe failed. The family must
         // be explicit for v6 and absent for v4.
         assert_eq!(
@@ -859,7 +909,7 @@ block return out quick inet6 all
 
     #[test]
     fn parse_route_get_v6_blackhole_real_bytes() {
-        // Real bytes from Lumberg (2026-12-09, `route -n get -inet6 ::/1`
+        // Real bytes from the test Mac (2026-12-09, `route -n get -inet6 ::/1`
         // on the leftover blackhole). Note `destination:` prints as `::` —
         // the mask line carries the /1 — and the flags name BLACKHOLE.
         let sample = "   route to: ::\n destination: ::\n        mask: 8000::\n     gateway: ::1\n   interface: lo0\n        flags: <UP,GATEWAY,DONE,STATIC,BLACKHOLE,PRCLONING,GLOBAL>\n  recvpipe  sendpipe  ssthresh  rtt,msec    rttvar  hopcount      mtu     expire\n        0         0         0         0         0         0     16384         0\n";
@@ -876,5 +926,53 @@ block return out quick inet6 all
         assert!(!p.discards);
         // Not in table: empty stdout (macOS even exits 0) → None.
         assert!(parse_route_get_v6("").is_none());
+    }
+
+    #[test]
+    fn covering_delete_owned_real_bytes() {
+        // The delete decision on real bytes (Maya's M3a: dropping
+        // `|| p.discards` must fail a test). The leftover-blackhole bytes:
+        // discard route on lo0 — owned even though it is not our device.
+        let blackhole = "   route to: ::\n destination: ::\n        mask: 8000::\n     gateway: ::1\n   interface: lo0\n        flags: <UP,GATEWAY,DONE,STATIC,BLACKHOLE,PRCLONING,GLOBAL>\n";
+        assert!(covering_delete_owned("::/1", "utun5", Some(blackhole)));
+        // A real route on a foreign device: NOT owned (that is someone
+        // else's network). A real route on OUR device: owned.
+        let foreign = blackhole
+            .replace("interface: lo0", "interface: utun7")
+            .replace(",BLACKHOLE", "");
+        assert!(!covering_delete_owned("::/1", "utun5", Some(&foreign)));
+        let ours = foreign.replace("interface: utun7", "interface: utun5");
+        assert!(covering_delete_owned("::/1", "utun5", Some(&ours)));
+        // Missing route (empty stdout): nothing to delete.
+        assert!(!covering_delete_owned("::/1", "utun5", None));
+        // v4 prefix: plain interface comparison.
+        assert!(covering_delete_owned(
+            "0.0.0.0/1",
+            "utun5",
+            Some("   interface: utun5\n")
+        ));
+        assert!(!covering_delete_owned(
+            "0.0.0.0/1",
+            "utun5",
+            Some("   interface: utun7\n")
+        ));
+    }
+
+    #[test]
+    fn resolves_via_tun_v6_probe_never_bad_address() {
+        // Call-site pin (Maya's M2b): the v6 probe must reach `route` with
+        // -inet6. With the family flag missing, macOS answers "bad
+        // address" — the ONLY outcome this test rejects. TEST-NET-1 is
+        // documentation space: with no v6 route the probe errors (fine),
+        // with one it resolves through some interface (also fine).
+        let addr: IpAddr = "2001:db8::1".parse().unwrap();
+        match MacOsOps.resolves_via_tun(addr, "utun-no-such0") {
+            Ok(_) => {}
+            Err(e) => assert!(
+                !format!("{:#}", e).contains("bad address"),
+                "the v6 probe must pass -inet6: {:#}",
+                e
+            ),
+        }
     }
 }
