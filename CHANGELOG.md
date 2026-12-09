@@ -34,8 +34,9 @@ All notable changes to rVPN are documented in this file.
   "server" | "custom" (public #66). "server" uses the resolvers the
   server advertises in the VirtualIp assignment (built-in fallback when
   none arrive); "custom" uses [tun].dns_servers, which must be public
-  IPv4 resolvers reached through the tunnel (LAN/loopback/v6 entries
-  are refused at startup with a naming error). A missing dns_mode
+  IPv4 resolvers reached through the tunnel (LAN/loopback/reserved
+  entries are refused at startup with a naming error; unparseable and
+  IPv6 entries are dropped with a warning). A missing dns_mode
   with a non-empty
   dns_servers behaves as "custom" so existing setups keep working;
   otherwise the default is "server". Pushed

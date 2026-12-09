@@ -1384,7 +1384,11 @@ mod tests {
         assert!(
             !narrow.iter().any(|p| {
                 let (net, prefix) = p.split_once('/').unwrap();
-                in_prefix(std::net::Ipv4Addr::new(9, 9, 9, 9), net.parse().unwrap(), prefix.parse().unwrap())
+                in_prefix(
+                    std::net::Ipv4Addr::new(9, 9, 9, 9),
+                    net.parse().unwrap(),
+                    prefix.parse().unwrap(),
+                )
             }),
             "control: 9.9.9.9 is not covered by 10.0.0.0/8"
         );

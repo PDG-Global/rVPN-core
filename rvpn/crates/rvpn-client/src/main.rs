@@ -238,7 +238,8 @@ fn filter_pushed_dns(pushed: &[std::net::IpAddr], has_v6: bool) -> Vec<std::net:
 /// server-advertised resolvers, "custom" = the user's own list —
 /// public IPv4 addresses only, reached through the tunnel (a LAN or
 /// loopback resolver would have to leave via the physical interface,
-/// which the kill switch forbids, so it is refused at startup). One
+/// which the kill switch forbids, so it is refused at startup; IPv6
+/// and unparseable entries are dropped with a warning). One
 /// explicit switch instead of hidden precedence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DnsMode {
@@ -271,7 +272,9 @@ fn resolve_dns_mode(dns_mode: Option<&str>, client_list: &[String]) -> DnsMode {
                 DnsMode::Server
             } else {
                 if !LEGACY_MODE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    info!("[tun].dns_servers set without dns_mode; treating as dns_mode = \"custom\"");
+                    info!(
+                        "[tun].dns_servers set without dns_mode; treating as dns_mode = \"custom\""
+                    );
                 }
                 DnsMode::Custom
             }
@@ -292,6 +295,14 @@ fn custom_dns_entry_error(ip: &std::net::IpAddr) -> Option<&'static str> {
                 || (o[0] == 172 && (16..=31).contains(&o[1]))
                 || (o[0] == 192 && o[1] == 168)
                 || (o[0] == 100 && (64..=127).contains(&o[1]));
+            let reserved = v4.is_broadcast()
+                || o[0] >= 240 // 240/4 reserved (incl. broadcast)
+                || o[0] == 0 // "this network"
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0/24 IETF protocol
+                || (o[0] == 198 && (18..=19).contains(&o[1])) // 198.18/15 benchmarking
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2) // documentation
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113);
             if v4.is_loopback() {
                 Some("a loopback address")
             } else if v4.is_link_local() {
@@ -302,23 +313,37 @@ fn custom_dns_entry_error(ip: &std::net::IpAddr) -> Option<&'static str> {
                 Some("an unspecified address")
             } else if private {
                 Some("a private/LAN address")
+            } else if reserved {
+                Some("a reserved address")
             } else {
                 None
             }
         }
-        std::net::IpAddr::V6(_) => Some("an IPv6 address (the tunnel is IPv4-only)"),
+        std::net::IpAddr::V6(_) => None, // dropped with a warning by the caller
     }
 }
 
-/// Validate the custom list at startup (once): every entry must parse
-/// and be a public IPv4 resolver. Returns the deduped, capped list or a
-/// fatal error naming the bad entry.
+/// Validate the custom list at startup (once). Legacy-compatible:
+/// entries the old code silently dropped (unparseable literals, IPv6 —
+/// the tunnel is IPv4-only) are dropped with a warning; the NEWLY
+/// refused classes (private/CGNAT/loopback/link-local/multicast/
+/// unspecified/reserved) are a fatal error naming the bad entry. Every
+/// entry is checked BEFORE the cap applies. Returns the deduped list,
+/// capped at MAX_PUSHED_DNS.
 fn validate_custom_dns_list(client: &[String]) -> Result<Vec<std::net::IpAddr>, String> {
     let mut out: Vec<std::net::IpAddr> = Vec::new();
     for raw in client {
-        let ip: std::net::IpAddr = raw
-            .parse()
-            .map_err(|_| format!("not a parseable IP literal: {raw:?}"))?;
+        let ip: std::net::IpAddr = match raw.parse() {
+            Ok(ip) => ip,
+            Err(_) => {
+                warn!("[tun].dns_servers entry {raw:?} is not a parseable IP literal; ignoring it");
+                continue;
+            }
+        };
+        if ip.is_ipv6() {
+            warn!("[tun].dns_servers entry {raw} is IPv6; the tunnel is IPv4-only — ignoring it");
+            continue;
+        }
         if let Some(why) = custom_dns_entry_error(&ip) {
             return Err(format!(
                 "{raw} is {why}; custom resolvers must be public IPv4 addresses reached through the tunnel"
@@ -327,11 +352,22 @@ fn validate_custom_dns_list(client: &[String]) -> Result<Vec<std::net::IpAddr>, 
         if !out.contains(&ip) {
             out.push(ip);
         }
-        if out.len() >= MAX_PUSHED_DNS {
-            break;
-        }
     }
+    // Validate first, cap second: entries past the cap were still checked.
+    out.truncate(MAX_PUSHED_DNS);
     Ok(out)
+}
+
+/// Startup DNS validation (C1): in custom mode every entry must be a
+/// public IPv4 resolver. Runs FIRST in run_tun — before the PID file,
+/// the instance lock, or any state — so a refused entry exits cleanly
+/// (code 2) with nothing left behind.
+fn validate_startup_dns(tun_config: &crate::config::TunConfig) -> Result<(), String> {
+    if resolve_dns_mode(tun_config.dns_mode.as_deref(), &tun_config.dns_servers) != DnsMode::Custom
+    {
+        return Ok(());
+    }
+    validate_custom_dns_list(&tun_config.dns_servers).map(|_| ())
 }
 
 fn effective_dns_servers(
@@ -347,7 +383,9 @@ fn effective_dns_servers(
             let client_parsed: Vec<std::net::IpAddr> = client
                 .iter()
                 .filter_map(|s| s.parse().ok())
-                .filter(|ip| custom_dns_entry_error(ip).is_none())
+                .filter(|ip: &std::net::IpAddr| {
+                    ip.is_ipv4() && custom_dns_entry_error(ip).is_none()
+                })
                 .fold(Vec::new(), |mut acc, ip| {
                     if !acc.contains(&ip) && acc.len() < MAX_PUSHED_DNS {
                         acc.push(ip);
@@ -743,6 +781,15 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         );
     }
 
+    // Custom-mode DNS entries are validated FIRST: a refused entry is a
+    // fatal config error (named, exit 2) before the PID file, the
+    // instance lock, or any state exists.
+    if let Err(e) = validate_startup_dns(&config.tun) {
+        error!("invalid [tun].dns_servers entry: {e}");
+        eprintln!("invalid [tun].dns_servers entry: {e}");
+        std::process::exit(2);
+    }
+
     info!("Starting R-VPN Client in TUN mode (full VPN)");
     info!("Server: {}", config.server_address);
     let if_name = config
@@ -897,17 +944,6 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     // Reconnection state
     let mut reconnect_attempts: u32 = 0;
     let tun_config = config.tun.clone();
-
-    // Custom-mode DNS entries are validated ONCE, before any connect
-    // attempt: a refused entry is a fatal config error (named in the
-    // message), never an endless retry.
-    if resolve_dns_mode(tun_config.dns_mode.as_deref(), &tun_config.dns_servers) == DnsMode::Custom {
-        if let Err(e) = validate_custom_dns_list(&tun_config.dns_servers) {
-            error!("invalid [tun].dns_servers entry: {e}");
-            eprintln!("invalid [tun].dns_servers entry: {e}");
-            std::process::exit(2);
-        }
-    }
 
     // Windows: the session-lifetime leak-protection blocks (IPv6 fail-fast,
     // off-tunnel DNS, LAN name resolution, IPv4 kill switch) are owned by
@@ -2348,17 +2384,23 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(ok, vec![v4(9, 9, 9, 9), v4(1, 1, 1, 1)]);
-        // Each refused class is named.
+        // Each newly-refused class is FATAL and names the entry.
         for (entry, why) in [
             ("192.168.1.1", "private/LAN"),
             ("10.0.0.5", "private/LAN"),
+            ("172.16.0.1", "private/LAN"),
+            ("172.31.255.1", "private/LAN"),
             ("100.64.0.1", "private/LAN"),
             ("127.0.0.1", "loopback"),
             ("169.254.0.1", "link-local"),
             ("224.0.0.1", "multicast"),
             ("0.0.0.0", "unspecified"),
-            ("::1", "IPv6"),
-            ("not-an-ip", "parseable"),
+            ("0.1.2.3", "reserved"),
+            ("255.255.255.255", "reserved"),
+            ("240.0.0.1", "reserved"),
+            ("198.18.0.1", "reserved"),
+            ("192.0.0.1", "reserved"),
+            ("192.0.2.1", "reserved"),
         ] {
             let err = validate_custom_dns_list(&[entry.to_string()]).unwrap_err();
             assert!(
@@ -2366,6 +2408,54 @@ mod tests {
                 "{entry}: {err} (want {why})"
             );
         }
+        // Legacy-compatible drops (NOT fatal): unparseable and v6.
+        let ok = validate_custom_dns_list(&[
+            "dns.google".to_string(),
+            "2620:fe::fe".to_string(),
+            "1.1.1.1".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(ok, vec![v4(1, 1, 1, 1)], "legacy drops warn, never fatal");
+        // EVERY entry is validated before the cap: a bad 5th entry is
+        // still fatal, a bad 6th too.
+        let err = validate_custom_dns_list(&[
+            "9.9.9.9".to_string(),
+            "1.1.1.1".to_string(),
+            "8.8.8.8".to_string(),
+            "8.8.4.4".to_string(),
+            "192.168.1.1".to_string(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("192.168.1.1"), "{err}");
+        // The cap applies after validation: 5 valid entries cap to 4.
+        let ok = validate_custom_dns_list(&[
+            "9.9.9.9".to_string(),
+            "1.1.1.1".to_string(),
+            "8.8.8.8".to_string(),
+            "8.8.4.4".to_string(),
+            "208.67.222.222".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(ok.len(), MAX_PUSHED_DNS);
+    }
+
+    #[test]
+    fn startup_dns_validation_call_site() {
+        // N13: the run_tun call site — server mode and legacy-default
+        // mode pass; custom with a refused entry fails and names it.
+        let mut tun = crate::config::TunConfig::default();
+        assert!(validate_startup_dns(&tun).is_ok(), "server default ok");
+        tun.dns_servers = vec!["9.9.9.9".to_string()];
+        assert!(validate_startup_dns(&tun).is_ok(), "legacy list ok");
+        tun.dns_mode = Some("custom".to_string());
+        tun.dns_servers = vec!["9.9.9.9".to_string(), "192.168.0.1".to_string()];
+        let err = validate_startup_dns(&tun).unwrap_err();
+        assert!(err.contains("192.168.0.1"), "{err}");
+        tun.dns_mode = Some("server".to_string());
+        assert!(
+            validate_startup_dns(&tun).is_ok(),
+            "server mode never validates the custom list"
+        );
     }
 
     #[test]
