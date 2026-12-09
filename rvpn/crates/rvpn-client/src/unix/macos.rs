@@ -55,6 +55,18 @@ fn parse_route_get_v6(out: &str) -> Option<V6RouteProbe> {
 /// and 8000::/1 blackholes survived restores). `None` = the route is gone
 /// (macOS prints nothing on stdout, and even exits 0, for a missing
 /// route).
+/// The interface the visible covering route sits on.
+fn covering_route_interface(prefix: &str, get_out: &str) -> Option<String> {
+    if prefix.contains(':') {
+        parse_route_get_v6(get_out).map(|p| p.interface)
+    } else {
+        get_out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("interface:"))
+            .map(|i| i.trim().to_string())
+    }
+}
+
 fn covering_delete_owned(prefix: &str, tun_name: &str, get_out: Option<&str>) -> bool {
     match get_out {
         Some(out) if prefix.contains(':') => match parse_route_get_v6(out) {
@@ -212,13 +224,19 @@ fn run_stderr(argv: &[&str]) -> Result<String> {
 /// loses its lease or its v6 gateway. All other LAN traffic is blocked
 /// while connected (deliberate). Kept as a pure function so tests can
 /// assert the exact generated text.
-fn floor_rules(relays: &[IpAddr], tun_name: &str) -> String {
+/// `tun_name` is `None` for the PRE-CONNECT floor (the device does not
+/// exist yet): the floor then passes only loopback, DHCP, neighbour
+/// discovery and the relay, and blocks everything else — the same
+/// fail-closed posture, just without the tunnel's pass rules.
+fn floor_rules(relays: &[IpAddr], tun_name: Option<&str>) -> String {
     let mut rules = String::new();
     rules.push_str("# rvpn blocking floor — managed by the client; do not edit.\n");
     rules.push_str("pass out quick on lo0 inet all\n");
     rules.push_str("pass out quick on lo0 inet6 all\n");
-    rules.push_str(&format!("pass out quick on {} inet all\n", tun_name));
-    rules.push_str(&format!("pass out quick on {} inet6 all\n", tun_name));
+    if let Some(tun) = tun_name {
+        rules.push_str(&format!("pass out quick on {} inet all\n", tun));
+        rules.push_str(&format!("pass out quick on {} inet6 all\n", tun));
+    }
     rules.push_str("pass out quick inet proto udp from any port 68 to any port 67\n");
     rules.push_str("pass out quick inet6 proto udp from any port 546 to any port 547\n");
     rules.push_str("pass out quick inet6 proto ipv6-icmp to fe80::/10\n");
@@ -254,7 +272,7 @@ impl MacOsOps {
     /// anchor. Does NO cleanup on failure — the caller decides (first
     /// install flushes the anchor; a reload puts the old rules back).
     /// Returns the number of normalized rules verified.
-    fn load_floor_rules(&self, relays: &[IpAddr], tun_name: &str) -> Result<usize> {
+    fn load_floor_rules(&self, relays: &[IpAddr], tun_name: Option<&str>) -> Result<usize> {
         let rules = floor_rules(relays, tun_name);
         // pf REWRITES rule text on parse (`from any` is added, port lists
         // become `port =`, flags/keep-state are appended, an icmp6-type
@@ -473,13 +491,25 @@ impl NetOps for MacOsOps {
             }
             return Ok(());
         }
-        if get.is_ok() {
-            tracing::warn!(
-                "covering route {} is owned by another interface — leaving it alone",
-                prefix
-            );
-        } else {
-            tracing::debug!("covering route {} already gone with the device", prefix);
+        match get
+            .as_deref()
+            .ok()
+            .and_then(|out| covering_route_interface(prefix, out))
+        {
+            // Another tunnel device owns the covering route (a second VPN
+            // is connected) — leave it alone and say so.
+            Some(iface) if iface.starts_with("utun") => {
+                tracing::warn!(
+                    "covering route {} is owned by another interface ({}) — leaving it alone",
+                    prefix,
+                    iface
+                );
+            }
+            // `route get` fell through to the physical default: our /1
+            // died with our device — not a conflict, not worth a warn.
+            Some(_) | None => {
+                tracing::debug!("covering route {} already gone with the device", prefix);
+            }
         }
         Ok(())
     }
@@ -617,7 +647,7 @@ impl NetOps for MacOsOps {
         // ones verify, and go back in if the new ones fail — a reload
         // error must never open the floor mid-session.
         self.check_main_ruleset()?;
-        match self.load_floor_rules(relays, new_tun) {
+        match self.load_floor_rules(relays, Some(new_tun)) {
             Ok(n) => {
                 tracing::info!(
                     "pf floor reloaded for the new tun device {} (was {}): {} rules verified",
@@ -628,75 +658,21 @@ impl NetOps for MacOsOps {
                 Ok(())
             }
             Err(e) => {
-                let _ = self.load_floor_rules(relays, old_tun);
+                // An empty old_tun is the pre-connect floor: no device
+                // rules to restore.
+                let old = if old_tun.is_empty() { None } else { Some(old_tun) };
+                let _ = self.load_floor_rules(relays, old);
                 Err(e).context("reload pf floor for the new tun device (old rules restored)")
             }
         }
     }
 
     fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64> {
-        // First install: on any failure the anchor is flushed, so a
-        // refused connect never leaves an unrecorded (or stale) block.
-        if let Err(e) = self.check_main_ruleset() {
-            let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
-            return Err(e);
-        }
-        let n = match self.load_floor_rules(relays, tun_name) {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
-                return Err(e);
-            }
-        };
-        tracing::info!(
-            "pf floor installed: {} rules loaded into anchor com.apple/rvpn and verified",
-            n
-        );
-        // Enable pf if it is not already running and return the token WE
-        // created (0 when pf was already enabled — the token belongs to
-        // whoever enabled it and must not be released by us). The token
-        // is persisted by the caller in the state file and released on
-        // restore with pfctl -X.
-        // `pfctl -E` prints the token on STDERR, not stdout, and
-        // `pfctl -s info` has no token line — capture it here directly.
-        // Any failure after the load flushes the block: install_floor
-        // returning Err must never leave an unrecorded block on the host.
-        let info = match run(&["/sbin/pfctl", "-s", "info"]) {
-            Ok(i) => i,
-            Err(e) => {
-                let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
-                return Err(e);
-            }
-        };
-        if !info.contains("Status: Enabled") {
-            let enable_out = match run_stderr(&["/sbin/pfctl", "-E"]) {
-                Ok(o) => o,
-                Err(e) => {
-                    let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
-                    return Err(e);
-                }
-            };
-            let token = enable_out
-                .lines()
-                .find_map(|l| {
-                    l.trim()
-                        .strip_prefix("Token")
-                        .map(|t| t.trim().trim_start_matches(':').trim().to_string())
-                })
-                .and_then(|t| t.parse::<u64>().ok())
-                .unwrap_or(0);
-            if token == 0 {
-                tracing::warn!(
-                    "pf enabled but no enable token parsed from pfctl -E output — pf will stay enabled after disconnect"
-                );
-            } else {
-                tracing::info!("pf enabled by us (enable token {})", token);
-            }
-            Ok(token)
-        } else {
-            tracing::info!("pf was already enabled — not ours to release");
-            Ok(0)
-        }
+        install_floor_inner(self, relays, Some(tun_name))
+    }
+
+    fn install_floor_pre(&self, relays: &[IpAddr]) -> Result<u64> {
+        install_floor_inner(self, relays, None)
     }
 
     /// Release the pf enable token captured when WE enabled pf.
@@ -766,6 +742,71 @@ fn get_dns_servers(service: &str) -> Result<Option<Vec<IpAddr>>> {
         return Ok(None);
     }
     Ok(Some(ips))
+}
+
+fn install_floor_inner(ops: &MacOsOps, relays: &[IpAddr], tun_name: Option<&str>) -> Result<u64> {
+    // First install: on any failure the anchor is flushed, so a
+    // refused connect never leaves an unrecorded (or stale) block.
+    if let Err(e) = ops.check_main_ruleset() {
+        let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
+        return Err(e);
+    }
+    let n = match ops.load_floor_rules(relays, tun_name) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
+            return Err(e);
+        }
+    };
+    tracing::info!(
+        "pf floor installed: {} rules loaded into anchor com.apple/rvpn and verified",
+        n
+    );
+    // Enable pf if it is not already running and return the token WE
+    // created (0 when pf was already enabled — the token belongs to
+    // whoever enabled it and must not be released by us). The token
+    // is persisted by the caller in the state file and released on
+    // restore with pfctl -X.
+    // `pfctl -E` prints the token on STDERR, not stdout, and
+    // `pfctl -s info` has no token line — capture it here directly.
+    // Any failure after the load flushes the block: install_floor
+    // returning Err must never leave an unrecorded block on the host.
+    let info = match run(&["/sbin/pfctl", "-s", "info"]) {
+        Ok(i) => i,
+        Err(e) => {
+            let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
+            return Err(e);
+        }
+    };
+    if !info.contains("Status: Enabled") {
+        let enable_out = match run_stderr(&["/sbin/pfctl", "-E"]) {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"]);
+                return Err(e);
+            }
+        };
+        let token = enable_out
+            .lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("Token")
+                    .map(|t| t.trim().trim_start_matches(':').trim().to_string())
+            })
+            .and_then(|t| t.parse::<u64>().ok())
+            .unwrap_or(0);
+        if token == 0 {
+            tracing::warn!(
+                "pf enabled but no enable token parsed from pfctl -E output — pf will stay enabled after disconnect"
+            );
+        } else {
+            tracing::info!("pf enabled by us (enable token {})", token);
+        }
+        Ok(token)
+    } else {
+        tracing::info!("pf was already enabled — not ours to release");
+        Ok(0)
+    }
 }
 
 #[cfg(test)]
@@ -851,9 +892,40 @@ block return out quick inet6 all
         assert!(lines.iter().any(|l| l.contains("from any to fe80::/10")));
         // The input-text forms are NOT what pf shows: byte-comparing
         // floor_rules() against -sr would fail on every connect.
-        let input = floor_rules(&["203.0.113.7".parse().unwrap()], "utun8");
+        let input = floor_rules(&["203.0.113.7".parse().unwrap()], Some("utun8"));
         assert!(input.contains("port 68 to any port 67"));
         assert!(!recorded.contains("port 68 to any port 67"));
+    }
+
+    #[test]
+    fn pre_connect_floor_omits_tun_rules() {
+        let rules = floor_rules(&[IpAddr::from([203, 0, 113, 7])], None);
+        assert!(!rules.contains("on utun"), "no device exists pre-connect");
+        assert!(rules.contains("pass out quick inet to 203.0.113.7"));
+        let lines: Vec<&str> = rules.lines().collect();
+        assert_eq!(lines[lines.len() - 2], "block return out quick inet all");
+        assert_eq!(lines[lines.len() - 1], "block return out quick inet6 all");
+        // The device variant adds exactly the two tun pass rules.
+        let with_tun = floor_rules(&[IpAddr::from([203, 0, 113, 7])], Some("utun9"));
+        assert!(with_tun.contains("pass out quick on utun9 inet all
+"));
+        assert!(with_tun.contains("pass out quick on utun9 inet6 all
+"));
+    }
+
+    #[test]
+    fn covering_route_interface_distinguishes_physical_from_utun() {
+        let v4_en1 = "   route to: default\ndestination: 0.0.0.0/1\n    interface: en1\n";
+        let v4_utun = "   route to: default\ndestination: 0.0.0.0/1\n    interface: utun7\n";
+        assert_eq!(
+            covering_route_interface("0.0.0.0/1", v4_en1).as_deref(),
+            Some("en1"),
+            "the physical default is not our route — no warn"
+        );
+        assert_eq!(
+            covering_route_interface("0.0.0.0/1", v4_utun).as_deref(),
+            Some("utun7")
+        );
     }
 
     #[test]
@@ -863,7 +935,7 @@ block return out quick inet6 all
                 IpAddr::from([203, 0, 113, 7]),
                 IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]),
             ],
-            "utun5",
+            Some("utun5"),
         );
         // Pass rules FIRST, block LAST — the block must be the final two
         // lines or the passes never match.

@@ -6,6 +6,15 @@ All notable changes to rVPN are documented in this file.
 
 ### Fixed
 
+- **macOS: first connect no longer drops ~0.5 s after coming up.** The
+  blocking firewall rules used to load after the relay connection
+  opened, and the packet filter's stateful pass rule had no entry for
+  the already-established connection, so its next packet was rejected
+  and the client burned a reconnect attempt. The blocking rules now load
+  before the relay connection opens and gain the tunnel interface's pass
+  rules when the tunnel comes up.
+
+
 - **macOS: fail-open gap between first-connect attempts closed.** When the
   first connect failed partway (for example on a route probe error), the
   client removed its blocking firewall rules before retrying, leaving

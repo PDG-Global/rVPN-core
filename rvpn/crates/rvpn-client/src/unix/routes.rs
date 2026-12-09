@@ -107,6 +107,14 @@ pub trait NetOps {
     /// platform has none or pf was already enabled by someone else); the
     /// token is persisted in the state file and released on restore.
     fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64>;
+    /// Install the floor BEFORE the relay connection opens (no tun
+    /// device exists yet — its pass rules are omitted). pf normalizes a
+    /// bare TCP pass rule to `flags S/SA keep state`, so a floor loaded
+    /// after the WebSocket connects has no state for the established
+    /// stream and its next packet hits `block return` — the first
+    /// connect of every session died ~0.6 s in. The pre-floor makes the
+    /// relay connection's own SYN create its pf state.
+    fn install_floor_pre(&self, relays: &[IpAddr]) -> Result<u64>;
     /// Reload the floor's rules for a NEW tun device, atomically, into the
     /// same anchor/table, keeping the existing enable token (no new
     /// pfctl -E). Called when a carried floor meets a retry on a
@@ -333,6 +341,61 @@ pub fn state_path() -> PathBuf {
 
 /// Write the state file safely: root-only directory, O_NOFOLLOW + O_EXCL
 /// on a temp name, then rename into place.
+/// Install the blocking floor BEFORE the relay connection opens
+/// (Thomas's fix for the first-connect drop): pf normalizes a bare TCP
+/// pass rule to `flags S/SA keep state`, so a floor loaded after the
+/// WebSocket connects has no state for the established stream and its
+/// next packet hits `block return` — the first connect of every session
+/// died ~0.6 s in. The pre-floor names no tun device (there is none);
+/// apply's carried-floor path sees the empty device name and reloads
+/// the rules for the real device.
+///
+/// The intent is persisted BEFORE the install and the token AFTER it,
+/// exactly like apply's floor step, so a crash in either gap is
+/// recorded and the next start restores. Returns the pf/nft token.
+pub fn pre_install_floor<O: NetOps>(
+    ops: &O,
+    relays: &[IpAddr],
+    state_path: &Path,
+) -> Result<u64> {
+    if relays.is_empty() {
+        bail!("no relay addresses to pass through the floor");
+    }
+    let gateway = ops.default_gateway().context("read default gateway")?;
+    let mut state = State {
+        version: STATE_VERSION,
+        pid: std::process::id(),
+        relay_addrs: relays.to_vec(),
+        tun_name: String::new(), // no device yet — the pre-connect floor
+        gateway,
+        gateway_v6: ops.default_gateway6().context("read IPv6 default gateway")?,
+        dns_backup: DnsBackup::default(),
+        dns_we_set: Vec::new(),
+        covering_installed: Vec::new(),
+        host_routes_installed: Vec::new(),
+        has_v6_lease: false,
+        floor_installed: true,
+        floor_token: 0,
+    };
+    write_state(state_path, &state).context("persist floor intent — refusing to connect")?;
+    match ops.install_floor_pre(relays) {
+        Ok(token) => {
+            state.floor_token = token;
+            write_state(state_path, &state)
+                .context("persist floor token — refusing to connect")?;
+            Ok(token)
+        }
+        Err(e) => {
+            // The state file says the floor is installed but it is not:
+            // take the record back so the next start does not restore
+            // (or release) a floor that never landed.
+            state.floor_installed = false;
+            let _ = write_state(state_path, &state);
+            Err(e).context("install pre-connect blocking floor — refusing to connect")
+        }
+    }
+}
+
 fn write_state(path: &Path, state: &State) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
@@ -667,8 +730,11 @@ pub fn apply_with_ops<O: NetOps>(
         None => (DnsBackup::default(), false, 0),
     };
     let dns_we_set = match &carried {
-        Some(c) => c.dns_we_set.clone(),
-        None => cfg.dns_servers.clone(),
+        // The pre-connect floor carries an empty dns_we_set (nothing was
+        // set yet): fall back to the config list, exactly like a fresh
+        // apply, or the exit restore would skip DNS it did set.
+        Some(c) if !c.dns_we_set.is_empty() => c.dns_we_set.clone(),
+        _ => cfg.dns_servers.clone(),
     };
     let mut state = State {
         version: STATE_VERSION,
@@ -1171,6 +1237,17 @@ mod tests {
             Ok(!*self.dns_drifted.lock().unwrap())
         }
 
+        fn install_floor_pre(&self, relays: &[IpAddr]) -> Result<u64> {
+            if self.fail_on.lock().unwrap().as_deref() == Some("install_floor_pre") {
+                anyhow::bail!("mock failure on install_floor_pre");
+            }
+            self.log.lock().unwrap().push(format!(
+                "install_floor_pre {} relay(s)",
+                relays.len()
+            ));
+            Ok(*self.floor_token.lock().unwrap())
+        }
+
         fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64> {
             if self.fail_on.lock().unwrap().as_deref() == Some("install_floor") {
                 anyhow::bail!("mock failure on install_floor");
@@ -1215,6 +1292,81 @@ mod tests {
             dns_servers: vec![IpAddr::from([10, 200, 0, 1])],
             has_v6_lease: false,
         }
+    }
+
+    #[test]
+    fn pre_floor_persists_intent_before_install_and_token_after() {
+        let ops = MockOps::new();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let token = pre_install_floor(&ops, &[IpAddr::from([203, 0, 113, 7])], &state)
+            .expect("pre-floor installs");
+        assert_eq!(token, *ops.floor_token.lock().unwrap());
+        let got = ops.entries();
+        assert!(
+            got.iter().any(|e| e == "install_floor_pre 1 relay(s)"),
+            "{:?}",
+            got
+        );
+        let st = read_state(&state, true).expect("state file parses");
+        assert!(st.floor_installed, "floor recorded as installed");
+        assert_eq!(st.floor_token, token, "token persisted");
+        assert!(st.tun_name.is_empty(), "no device yet");
+    }
+
+    #[test]
+    fn pre_floor_failure_leaves_no_installed_record() {
+        let ops = MockOps::new();
+        ops.fail_on
+            .lock()
+            .unwrap()
+            .replace("install_floor_pre".to_string());
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let r = pre_install_floor(&ops, &[IpAddr::from([203, 0, 113, 7])], &state);
+        assert!(r.is_err(), "a failed pre-floor refuses the connect");
+        let st = read_state(&state, true).expect("state file parses");
+        assert!(
+            !st.floor_installed,
+            "a failed install must not be recorded as installed"
+        );
+    }
+
+    /// The pre-floor's carried record has no device name: apply must
+    /// RELOAD the carried floor's rules for the real device, not install
+    /// a second floor, and must take the config's DNS list (the carried
+    /// record has none — nothing was set yet).
+    #[test]
+    fn apply_after_pre_floor_reloads_for_the_device() {
+        let ops = MockOps::new();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let carried = DnsCarried {
+            backup: DnsBackup::default(),
+            dns_we_set: Vec::new(),
+            tun_name: String::new(),
+            floor_token: 7,
+        };
+        let guard = apply_with_ops(cfg(), &state, ops.clone(), Some(carried)).expect("apply");
+        let got = ops.entries();
+        assert!(
+            got.iter()
+                .any(|e| e == "reload_floor 1 relay(s)  -> utun5"),
+            "the pre-floor (no device) reloads for the real device: {:?}",
+            got
+        );
+        assert!(
+            !got.iter().any(|e| e.starts_with("install_floor ")),
+            "no second floor install: {:?}",
+            got
+        );
+        let st = read_state(&state, true).expect("state file parses");
+        assert_eq!(
+            st.dns_we_set,
+            vec![IpAddr::from([10, 200, 0, 1])],
+            "empty carried dns_we_set falls back to the config list"
+        );
+        drop(guard);
     }
 
     #[test]

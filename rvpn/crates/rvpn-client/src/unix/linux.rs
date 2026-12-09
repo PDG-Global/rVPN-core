@@ -156,7 +156,14 @@ fn detect_dns_mechanism() -> Result<DnsMechanism> {
 /// 22.04, Debian 12 and RHEL 9 do not have it) — use the portable idiom:
 /// add (a no-op when the table exists), delete (clears the old contents),
 /// then redeclare the full table, all in one atomic -f - transaction.
-fn floor_ruleset(relays: &[IpAddr], tun_name: &str) -> String {
+/// `tun_name` is `None` for the PRE-CONNECT floor (the device does not
+/// exist yet): the table then passes only loopback, DHCP, neighbour
+/// discovery and the relay, and drops everything else — the same
+/// fail-closed posture, just without the tunnel's accept rules. Unlike
+/// pf, nftables is stateless here, so a pre-existing relay stream keeps
+/// matching its accept rule; the pre-floor is for a uniform session
+/// posture, not a Linux drop fix.
+fn floor_ruleset(relays: &[IpAddr], tun_name: Option<&str>) -> String {
     let mut rules = String::new();
     rules.push_str("add table inet rvpn_floor\n");
     rules.push_str("delete table inet rvpn_floor\n");
@@ -164,7 +171,9 @@ fn floor_ruleset(relays: &[IpAddr], tun_name: &str) -> String {
     rules.push_str("    chain output {\n");
     rules.push_str("        type filter hook output priority 0; policy drop;\n");
     rules.push_str("        oif \"lo\" accept\n");
-    rules.push_str(&format!("        oifname \"{}\" accept\n", tun_name));
+    if let Some(tun) = tun_name {
+        rules.push_str(&format!("        oifname \"{}\" accept\n", tun));
+    }
     rules.push_str("        udp sport 68 udp dport 67 accept\n");
     rules.push_str("        udp sport 546 udp dport 547 accept\n");
     rules.push_str("        ip6 daddr fe80::/10 icmpv6 type != 0 accept\n");
@@ -187,8 +196,11 @@ fn floor_ruleset(relays: &[IpAddr], tun_name: &str) -> String {
     // and a blanket drop would break it. Anything forwarded OFF the
     // bridge still falls to the drop below.
     rules.push_str("        iifname == oifname accept\n");
-    rules.push_str(&format!("        iifname \"{}\" accept\n", tun_name));
-    rules.push_str(&format!("        oifname \"{}\" accept\n", tun_name));
+
+    if let Some(tun) = tun_name {
+        rules.push_str(&format!("        iifname \"{}\" accept\n", tun));
+        rules.push_str(&format!("        oifname \"{}\" accept\n", tun));
+    }
     for relay in relays {
         let rule = if relay.is_ipv4() {
             format!("        ip daddr {} accept\n", relay)
@@ -499,9 +511,16 @@ impl NetOps for LinuxOps {
     /// it is absent. The table name is distinctive; DHCP renewals and IPv6
     /// neighbour discovery are passed, or a long session loses its lease or
     /// its v6 gateway.
+    fn install_floor_pre(&self, relays: &[IpAddr]) -> Result<u64> {
+        let nft = bin(NFT_CANDIDATES)?;
+        run_stdin(&[nft, "-f", "-"], &floor_ruleset(relays, None))?;
+        tracing::info!("nft floor installed (table rvpn_floor, pre-connect)");
+        Ok(0)
+    }
+
     fn install_floor(&self, relays: &[IpAddr], tun_name: &str) -> Result<u64> {
         let nft = bin(NFT_CANDIDATES)?;
-        run_stdin(&[nft, "-f", "-"], &floor_ruleset(relays, tun_name))?;
+        run_stdin(&[nft, "-f", "-"], &floor_ruleset(relays, Some(tun_name)))?;
         tracing::info!("nft floor installed (table rvpn_floor, tun {})", tun_name);
         Ok(0)
     }
@@ -511,7 +530,7 @@ impl NetOps for LinuxOps {
         // stay live until the new ones land; on failure, redeclare the old
         // device back (fail closed).
         let nft = bin(NFT_CANDIDATES)?;
-        match run_stdin(&[nft, "-f", "-"], &floor_ruleset(relays, new_tun)) {
+        match run_stdin(&[nft, "-f", "-"], &floor_ruleset(relays, Some(new_tun))) {
             Ok(_) => {
                 tracing::info!(
                     "nft floor reloaded for the new tun device {} (was {})",
@@ -521,7 +540,10 @@ impl NetOps for LinuxOps {
                 Ok(())
             }
             Err(e) => {
-                let _ = run_stdin(&[nft, "-f", "-"], &floor_ruleset(relays, old_tun));
+                // An empty old_tun is the pre-connect floor: no
+                // device rule to restore.
+                let old = if old_tun.is_empty() { None } else { Some(old_tun) };
+                let _ = run_stdin(&[nft, "-f", "-"], &floor_ruleset(relays, old));
                 Err(e).context("reload nft floor for the new tun device (old rules restored)")
             }
         }

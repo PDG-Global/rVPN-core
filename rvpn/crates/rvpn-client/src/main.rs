@@ -711,6 +711,44 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     #[cfg(unix)]
     let mut dns_carried: Option<crate::unix::routes::DnsCarried> = None;
 
+    // Unix: the blocking floor goes in BEFORE the relay connection opens.
+    // pf normalizes a bare TCP pass rule to `flags S/SA keep state`, so a
+    // floor loaded after the WebSocket connects has no state for the
+    // established stream and its next packet hits `block return` — every
+    // first connect died ~0.6 s in (device-run finding). With the
+    // pre-floor the relay connection's own SYN creates its pf state. No
+    // tun device exists yet, so the floor omits its pass rules; when
+    // apply runs it sees the carried floor's empty device name and
+    // reloads the rules for the real device.
+    #[cfg(target_os = "macos")]
+    {
+        let token = crate::unix::routes::pre_install_floor(
+            &crate::unix::macos::MacOsOps,
+            &relay_addrs,
+            &crate::unix::routes::state_path(),
+        )?;
+        dns_carried = Some(crate::unix::routes::DnsCarried {
+            backup: Default::default(),
+            dns_we_set: Vec::new(),
+            tun_name: String::new(),
+            floor_token: token,
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let token = crate::unix::routes::pre_install_floor(
+            &crate::unix::linux::LinuxOps::new(String::new()),
+            &relay_addrs,
+            &crate::unix::routes::state_path(),
+        )?;
+        dns_carried = Some(crate::unix::routes::DnsCarried {
+            backup: Default::default(),
+            dns_we_set: Vec::new(),
+            tun_name: String::new(),
+            floor_token: token,
+        });
+    }
+
     // TLS session resumption store for the single TUN-mode server. Held here
     // (outside the reconnect loop) so every reconnect offers the cached TLS
     // 1.3 ticket instead of paying a full handshake.
