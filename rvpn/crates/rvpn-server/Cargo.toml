@@ -14,7 +14,8 @@ name = "rvpn-server"
 path = "src/main.rs"
 
 [dependencies]
-hickory-proto = { version = "0.26", features = [] }
+hickory-proto = { version = "0.26" }
+hickory-resolver = { version = "0.26", features = [] }
 rvpn-core = { path = "../rvpn-core" }
 
 # Async

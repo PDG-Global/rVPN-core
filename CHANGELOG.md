@@ -39,10 +39,15 @@ All notable changes to rVPN are documented in this file.
   filter denies the gateway and the pool). The legacy
   [server.network].dns_servers feeds the advertisement when
   [server.tun].dns_servers is unset (deprecated; a startup warning says
-  so). Tunneled DNS queries to the server's /dns endpoint are now
-  resolved through its configured dns_servers, tried in order with a
-  per-resolver timeout (host resolver when unset; a configured resolver
-  that fails never silently falls back to it). Behavior change: a
+  so). Tunneled DNS queries to the server's /dns endpoint — and relay
+  and CONNECT target hostnames — are now resolved through its
+  configured dns_servers via hickory-resolver (random txids, source
+  and question checks, TCP fallback on truncation, A+AAAA in parallel,
+  dead resolvers demoted by query statistics; host resolver when
+  unset; a configured resolver that fails never silently falls back to
+  it). The server-side upstream is built from the raw operator config
+  before the client-filtered advertisement replaces tun.dns_servers.
+  Behavior change: a
   client with [tun].dns_servers unset now uses the server's advertised
   list (built-in default 8.8.8.8) instead of its own built-in default —
   which was 1.1.1.1 alone for a config file omitting the key, and

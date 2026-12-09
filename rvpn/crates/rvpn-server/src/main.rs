@@ -129,19 +129,33 @@ async fn run_server(mut config: ServerConfig) -> Result<()> {
     // advertisement when set (it used to be the only place to say this);
     // otherwise a built-in fallback. Resolvers are usable IP literals,
     // capped — same rules the client applies.
-    let (advertised, legacy_used) = rvpn_server::config::advertised_dns_servers(
-        &config.tun.dns_servers,
-        &config.network.dns_servers,
+    //
+    // Maya's B1: the server-side upstream is built from the RAW config
+    // BEFORE the advertised (client-filtered) list is injected — so
+    // loopback, private and v6 resolvers reach the server's own lookups
+    // exactly as the operator configured them, and "nothing configured"
+    // still means the host resolver server-side.
+    let (upstream, upstream_source, legacy_used) =
+        rvpn_server::handler::server_dns_setup(&mut config);
+    info!(
+        "DNS resolver source for server-side lookups: {}",
+        upstream_source
     );
     if legacy_used {
         warn!(
             "[server.network].dns_servers is deprecated for client advertisement; \
              move it to [server.tun].dns_servers ({} resolvers advertised)",
-            advertised.len()
+            config.tun.dns_servers.len()
         );
     }
-    info!("Client DNS advertisement: {:?}", advertised);
-    config.tun.dns_servers = advertised;
+    if upstream.is_host_fallback() {
+        warn!(
+            "No DNS resolvers configured; advertising built-in fallback {:?} \
+             and resolving server-side lookups through the host resolver",
+            config.tun.dns_servers
+        );
+    }
+    info!("Client DNS advertisement: {:?}", config.tun.dns_servers);
 
     // Initialize TUN server if configured (must be done before creating handlers)
     let tun_server = rvpn_server::tun_server::TunServer::new(&config.tun)?;
@@ -198,19 +212,23 @@ async fn run_server(mut config: ServerConfig) -> Result<()> {
     let handler = Arc::new(RwLock::new(VpnHandler::new(
         config.clone(),
         admission.clone(),
+        upstream.clone(),
     )?));
     let tun_handler = Arc::new(RwLock::new(TunHandler::new(
         config.clone(),
         Some(tun_server.clone()),
         admission.clone(),
+        upstream.clone(),
     )?));
     let dns_handler = Arc::new(RwLock::new(DnsHandler::new(
         config.clone(),
         admission.clone(),
+        upstream.clone(),
     )?));
     let mux_handler = Arc::new(RwLock::new(MultiplexerHandler::new(
         config.clone(),
         admission.clone(),
+        upstream.clone(),
     )?));
 
     // Decoy static site for non-VPN HTTPS requests (active-probing mask).
