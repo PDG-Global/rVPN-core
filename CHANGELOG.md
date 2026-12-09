@@ -30,9 +30,13 @@ All notable changes to rVPN are documented in this file.
   restore; a discard route the client did not install is left in place
   and never adopted.
 
-- The client now honors the DNS resolvers the server advertises in the
-  VirtualIp assignment when its own [tun].dns_servers is unset (client
-  config always wins; otherwise a built-in fallback applies). Pushed
+- The client DNS source is now one explicit switch: [tun] dns_mode =
+  "server" | "custom" (public #66). "server" uses the resolvers the
+  server advertises in the VirtualIp assignment (built-in fallback when
+  none arrive); "custom" uses [tun].dns_servers exactly as entered,
+  sent through the tunnel. A missing dns_mode with a non-empty
+  dns_servers behaves as "custom" so existing setups keep working;
+  otherwise the default is "server". Pushed
   resolvers must be usable IP literals and are deduped and capped at 4.
   Private, CGNAT and LAN addresses are always rejected: an in-subnet
   resolver could never work (no DNS listener on the tun_ip; the uplink

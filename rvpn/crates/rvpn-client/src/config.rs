@@ -484,10 +484,17 @@ pub struct TunConfig {
     #[serde(default)]
     pub ip_address: Option<String>,
 
-    /// DNS servers. Empty (or omitted) means "unset": the client honors
-    /// the resolvers the server advertises in the VirtualIp assignment
-    /// (public #66), falling back to built-in defaults at connect time.
-    /// An explicit list always wins over the push.
+    /// DNS mode (public #66): "server" uses the resolvers the server
+    /// advertises in the VirtualIp assignment (built-in fallback when
+    /// none arrive); "custom" uses dns_servers exactly as entered,
+    /// sent through the tunnel. Omitted: a non-empty dns_servers list
+    /// implies "custom" so existing setups keep working; otherwise
+    /// "server" (the recommended default for new installs).
+    #[serde(default)]
+    pub dns_mode: Option<String>,
+
+    /// DNS servers, used only when dns_mode is "custom" (explicitly or
+    /// implied by this list being non-empty).
     #[serde(default)]
     pub dns_servers: Vec<String>,
 
@@ -506,9 +513,10 @@ impl Default for TunConfig {
             enabled: false,
             interface_name: None, // Auto-assigned by OS
             ip_address: None,     // Server assigns IP dynamically
-            // Empty means "unset": the client then honors the server's
-            // pushed resolvers (public #66), with the built-in fallback
-            // applied at connect time. An explicit list always wins.
+            // No explicit mode: an empty dns_servers resolves to
+            // "server" — the advertised list with a built-in fallback
+            // (public #66). A legacy non-empty list implies "custom".
+            dns_mode: None,
             dns_servers: Vec::new(),
             routes: vec!["0.0.0.0/0".to_string()],
             mtu: 1420,

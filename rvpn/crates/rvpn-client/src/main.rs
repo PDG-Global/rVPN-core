@@ -242,44 +242,81 @@ fn filter_pushed_dns(pushed: &[std::net::IpAddr], has_v6: bool) -> Vec<std::net:
 /// user can tell who picked their resolver. `tunnel_v4` is the (network,
 /// prefix) of the server-assigned lease (needed to judge private
 /// resolvers); `has_v6` is the v6 lease state (v4-only today).
+/// DNS mode (public #66, Jeremy's pick): "server" = use the
+/// server-advertised resolvers, "custom" = the user's own list sent
+/// through the tunnel. One explicit switch instead of hidden precedence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DnsMode {
+    Server,
+    Custom,
+}
+
+/// Resolves the effective mode: an explicit dns_mode wins (unknown
+/// values warn and fall back to "server"); when it is missing, a
+/// non-empty dns_servers list implies "custom" so existing setups keep
+/// working; otherwise "server" — the default for new installs.
+fn resolve_dns_mode(dns_mode: Option<&str>, client_list: &[String]) -> DnsMode {
+    match dns_mode.map(str::to_ascii_lowercase) {
+        Some(m) if m == "server" => DnsMode::Server,
+        Some(m) if m == "custom" => DnsMode::Custom,
+        Some(m) => {
+            warn!("unknown [tun].dns_mode {:?}; using \"server\"", m);
+            DnsMode::Server
+        }
+        None => {
+            if client_list.is_empty() {
+                DnsMode::Server
+            } else {
+                info!("[tun].dns_servers set without dns_mode; treating as dns_mode = \"custom\"");
+                DnsMode::Custom
+            }
+        }
+    }
+}
+
 fn effective_dns_servers(
     client: &[String],
     pushed: Option<&[std::net::IpAddr]>,
     has_v6: bool,
+    mode: DnsMode,
 ) -> Vec<std::net::IpAddr> {
-    let client_parsed: Vec<std::net::IpAddr> =
-        client.iter().filter_map(|s| s.parse().ok()).collect();
-    if !client_parsed.is_empty() {
-        if client_parsed.len() != client.len() {
-            warn!(
-                "{} client [tun].dns_servers entries are not parseable IP literals; ignoring them",
-                client.len() - client_parsed.len()
-            );
-        }
-        info!(
-            "DNS source: client config ({} servers)",
-            client_parsed.len()
-        );
-        return client_parsed;
-    }
-    if !client.is_empty() {
-        warn!("client [tun].dns_servers has no parseable IP literals; ignoring it");
-    }
-    if let Some(p) = pushed {
-        let filtered = filter_pushed_dns(p, has_v6);
-        if !filtered.is_empty() {
-            if filtered.len() != p.len() {
-                warn!("{} pushed DNS servers dropped (not usable literals, off-tunnel LAN, or over cap)", p.len() - filtered.len());
+    match mode {
+        DnsMode::Custom => {
+            // The user's own list, as entered (their LAN resolver is a
+            // legitimate choice) — only unparseable entries are dropped.
+            let client_parsed: Vec<std::net::IpAddr> =
+                client.iter().filter_map(|s| s.parse().ok()).collect();
+            if client_parsed.len() != client.len() {
+                warn!(
+                    "{} client [tun].dns_servers entries are not parseable IP literals; ignoring them",
+                    client.len() - client_parsed.len()
+                );
             }
-            info!("DNS source: server push ({} servers)", filtered.len());
-            return filtered;
+            if !client_parsed.is_empty() {
+                info!("DNS source: custom list ({} servers)", client_parsed.len());
+                return client_parsed;
+            }
+            warn!("dns_mode = \"custom\" but [tun].dns_servers has no usable entries; using built-in defaults");
+            BUILTIN_DNS.to_vec()
+        }
+        DnsMode::Server => {
+            if let Some(p) = pushed {
+                let filtered = filter_pushed_dns(p, has_v6);
+                if !filtered.is_empty() {
+                    if filtered.len() != p.len() {
+                        warn!("{} pushed DNS servers dropped (not usable literals, off-tunnel LAN, or over cap)", p.len() - filtered.len());
+                    }
+                    info!("DNS source: server push ({} servers)", filtered.len());
+                    return filtered;
+                }
+            }
+            info!(
+                "server advertised no usable DNS servers; using built-in defaults ({} servers)",
+                BUILTIN_DNS.len()
+            );
+            BUILTIN_DNS.to_vec()
         }
     }
-    info!(
-        "DNS source: built-in fallback ({} servers)",
-        BUILTIN_DNS.len()
-    );
-    BUILTIN_DNS.to_vec()
 }
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -990,6 +1027,9 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         };
 
         let has_v6_lease = false; // VirtualIp sends ipv6: None today
+                                  // Jeremy's pick (public #66): one explicit switch — server or
+                                  // custom — resolved once per connection attempt.
+        let dns_mode = resolve_dns_mode(tun_config.dns_mode.as_deref(), &tun_config.dns_servers);
 
         // Build the IP CIDR string from the server-assigned IP
         let ip_cidr = match virtual_ip {
@@ -1296,6 +1336,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 &tun_config.dns_servers,
                 pushed_dns_servers.as_deref(),
                 has_v6_lease,
+                dns_mode,
             );
             if dns_servers.is_empty() {
                 warn!("no usable DNS servers; adapter DNS left unchanged");
@@ -1412,6 +1453,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     &tun_config.dns_servers,
                     pushed_dns_servers.as_deref(),
                     has_v6_lease,
+                    dns_mode,
                 );
                 let cfg = crate::unix::routes::RouteConfig {
                     relay_addrs: relay_addrs.clone(),
@@ -2187,39 +2229,95 @@ mod tests {
     }
 
     #[test]
-    fn effective_dns_client_config_always_wins() {
-        let client = vec!["1.0.0.1".to_string(), "9.9.9.9".to_string()];
-        let pushed = vec![v4(8, 8, 4, 4)];
-        let out = effective_dns_servers(&client, Some(&pushed), false);
+    fn dns_mode_explicit_wins_and_legacy_list_means_custom() {
+        // Jeremy's spec: explicit mode wins; a missing mode with a
+        // non-empty dns_servers implies custom (existing setups keep
+        // working); otherwise server.
         assert_eq!(
-            out,
-            vec![v4(1, 0, 0, 1), v4(9, 9, 9, 9)],
-            "an explicit client list wins over the push"
+            resolve_dns_mode(Some("server"), &["9.9.9.9".to_string()]),
+            DnsMode::Server,
+            "explicit server beats a non-empty list"
+        );
+        assert_eq!(
+            resolve_dns_mode(Some("custom"), &[]),
+            DnsMode::Custom,
+            "explicit custom even with an empty list"
+        );
+        assert_eq!(
+            resolve_dns_mode(Some("Custom"), &[]),
+            DnsMode::Custom,
+            "case-insensitive"
+        );
+        assert_eq!(
+            resolve_dns_mode(Some("bogus"), &[]),
+            DnsMode::Server,
+            "unknown mode warns and falls back to server"
+        );
+        assert_eq!(
+            resolve_dns_mode(None, &["9.9.9.9".to_string()]),
+            DnsMode::Custom,
+            "legacy: a non-empty list without dns_mode is custom"
+        );
+        assert_eq!(
+            resolve_dns_mode(None, &[]),
+            DnsMode::Server,
+            "new installs default to server"
         );
     }
 
     #[test]
-    fn effective_dns_push_fills_unset_client() {
+    fn effective_dns_custom_uses_the_list_as_entered() {
+        // Custom mode: the user's list as entered — a LAN resolver is a
+        // legitimate explicit choice, only unparseable entries drop.
+        let client = vec![
+            "192.168.1.1".to_string(),
+            "garbage".to_string(),
+            "9.9.9.9".to_string(),
+        ];
         let pushed = vec![v4(8, 8, 4, 4)];
-        let out = effective_dns_servers(&[], Some(&pushed), false);
-        assert_eq!(out, pushed, "empty client config honors the push");
+        let out = effective_dns_servers(&client, Some(&pushed), false, DnsMode::Custom);
+        assert_eq!(
+            out,
+            vec![v4(192, 168, 1, 1), v4(9, 9, 9, 9)],
+            "custom uses the list as entered, push ignored"
+        );
+        // Custom with an unusable list warns and uses the built-in pair.
+        assert_eq!(
+            effective_dns_servers(&[], Some(&pushed), false, DnsMode::Custom),
+            BUILTIN_DNS.to_vec(),
+            "custom with no usable entries falls back to built-in"
+        );
+    }
+
+    #[test]
+    fn effective_dns_server_mode_uses_the_advertised_list() {
+        let pushed = vec![v4(8, 8, 4, 4)];
+        let out = effective_dns_servers(&[], Some(&pushed), false, DnsMode::Server);
+        assert_eq!(out, pushed, "server mode honors the advertised list");
+        // A client list is IGNORED in server mode.
+        let client = vec!["9.9.9.9".to_string()];
+        assert_eq!(
+            effective_dns_servers(&client, Some(&pushed), false, DnsMode::Server),
+            pushed,
+            "server mode ignores the client list"
+        );
     }
 
     #[test]
     fn effective_dns_builtin_when_no_client_no_push() {
         assert_eq!(
-            effective_dns_servers(&[], None, false),
+            effective_dns_servers(&[], None, false, DnsMode::Server),
             BUILTIN_DNS.to_vec()
         );
         assert_eq!(
-            effective_dns_servers(&[], Some(&[]), false),
+            effective_dns_servers(&[], Some(&[]), false, DnsMode::Server),
             BUILTIN_DNS.to_vec(),
             "empty push falls back too"
         );
         // Only-unusable push falls back.
         let bad = vec![v4(127, 0, 0, 53)];
         assert_eq!(
-            effective_dns_servers(&[], Some(&bad), false),
+            effective_dns_servers(&[], Some(&bad), false, DnsMode::Server),
             BUILTIN_DNS.to_vec()
         );
     }
@@ -2244,8 +2342,12 @@ mod tests {
     fn pushed_dns_dedupes_before_cap() {
         // Six copies of one resolver occupy a single slot.
         let pushed = vec![
-            v4(9, 9, 9, 9), v4(9, 9, 9, 9), v4(9, 9, 9, 9),
-            v4(9, 9, 9, 9), v4(9, 9, 9, 9), v4(9, 9, 9, 9),
+            v4(9, 9, 9, 9),
+            v4(9, 9, 9, 9),
+            v4(9, 9, 9, 9),
+            v4(9, 9, 9, 9),
+            v4(9, 9, 9, 9),
+            v4(9, 9, 9, 9),
         ];
         let out = filter_pushed_dns(&pushed, false);
         assert_eq!(out, vec![v4(9, 9, 9, 9)], "deduped before the cap");
