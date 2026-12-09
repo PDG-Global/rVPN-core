@@ -1378,6 +1378,16 @@ mod tests {
             ["0.0.0.0/1", "128.0.0.0/1"],
             "covering set spans the whole v4 space"
         );
+        // Negative control: with a narrow prefix set the check MUST be
+        // able to fail, or it proves nothing.
+        let narrow = ["10.0.0.0/8"];
+        assert!(
+            !narrow.iter().any(|p| {
+                let (net, prefix) = p.split_once('/').unwrap();
+                in_prefix(std::net::Ipv4Addr::new(9, 9, 9, 9), net.parse().unwrap(), prefix.parse().unwrap())
+            }),
+            "control: 9.9.9.9 is not covered by 10.0.0.0/8"
+        );
         let c = cfg();
         assert!(!c.dns_servers.is_empty());
         for server in &c.dns_servers {

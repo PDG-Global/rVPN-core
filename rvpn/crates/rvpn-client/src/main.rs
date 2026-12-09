@@ -171,9 +171,6 @@ const BUILTIN_DNS: [std::net::IpAddr; 2] = [
     std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
 ];
 
-/// Keep only usable pushed resolvers (Thomas's #66 requirement): IP
-/// literals that are not loopback, link-local, multicast or unspecified,
-/// at most MAX_PUSHED_DNS entries.
 /// True when a v4 address is private (RFC1918) or CGNAT (100.64.0.0/10).
 fn is_private_v4(v4: &std::net::Ipv4Addr) -> bool {
     let o = v4.octets();
@@ -232,19 +229,17 @@ fn filter_pushed_dns(pushed: &[std::net::IpAddr], has_v6: bool) -> Vec<std::net:
     }
     out
 }
-/// Effective DNS for the tunnel: the client's own `[tun].dns_servers`
-/// always wins when set (public #66); otherwise the filtered server push;
-/// otherwise the built-in fallback. Logs which source is in effect so a
-/// user can tell who picked their resolver.
-/// Effective DNS for the tunnel: the client's own `[tun].dns_servers`
-/// always wins when set (public #66); otherwise the filtered server push;
-/// otherwise the built-in fallback. Logs which source is in effect so a
-/// user can tell who picked their resolver. `tunnel_v4` is the (network,
-/// prefix) of the server-assigned lease (needed to judge private
-/// resolvers); `has_v6` is the v6 lease state (v4-only today).
+/// Effective DNS for the tunnel (public #66): in server mode, the
+/// filtered server push (built-in fallback when the push is empty or
+/// unusable); in custom mode, the user's own validated list. Logs which
+/// source is in effect so a user can tell who picked their resolver.
+/// `has_v6` is the v6 lease state (v4-only today).
 /// DNS mode (public #66, Jeremy's pick): "server" = use the
-/// server-advertised resolvers, "custom" = the user's own list sent
-/// through the tunnel. One explicit switch instead of hidden precedence.
+/// server-advertised resolvers, "custom" = the user's own list —
+/// public IPv4 addresses only, reached through the tunnel (a LAN or
+/// loopback resolver would have to leave via the physical interface,
+/// which the kill switch forbids, so it is refused at startup). One
+/// explicit switch instead of hidden precedence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DnsMode {
     Server,
@@ -256,22 +251,87 @@ enum DnsMode {
 /// non-empty dns_servers list implies "custom" so existing setups keep
 /// working; otherwise "server" — the default for new installs.
 fn resolve_dns_mode(dns_mode: Option<&str>, client_list: &[String]) -> DnsMode {
+    // The mode never changes between reconnect attempts; log once per
+    // process, not per attempt.
+    static UNKNOWN_MODE_WARNED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static LEGACY_MODE_LOGGED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     match dns_mode.map(str::to_ascii_lowercase) {
         Some(m) if m == "server" => DnsMode::Server,
         Some(m) if m == "custom" => DnsMode::Custom,
         Some(m) => {
-            warn!("unknown [tun].dns_mode {:?}; using \"server\"", m);
+            if !UNKNOWN_MODE_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                warn!("unknown [tun].dns_mode {:?}; using \"server\"", m);
+            }
             DnsMode::Server
         }
         None => {
             if client_list.is_empty() {
                 DnsMode::Server
             } else {
-                info!("[tun].dns_servers set without dns_mode; treating as dns_mode = \"custom\"");
+                if !LEGACY_MODE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    info!("[tun].dns_servers set without dns_mode; treating as dns_mode = \"custom\"");
+                }
                 DnsMode::Custom
             }
         }
     }
+}
+
+/// Custom-mode resolvers must be public IPv4 addresses reached through
+/// the tunnel: private, CGNAT, ULA, loopback, link-local, multicast,
+/// unspecified and (while the tunnel is v4-only) IPv6 entries are
+/// refused — a non-public resolver would have to leave via the physical
+/// interface, which the kill switch forbids.
+fn custom_dns_entry_error(ip: &std::net::IpAddr) -> Option<&'static str> {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let private = o[0] == 10
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 100 && (64..=127).contains(&o[1]));
+            if v4.is_loopback() {
+                Some("a loopback address")
+            } else if v4.is_link_local() {
+                Some("a link-local address")
+            } else if v4.is_multicast() {
+                Some("a multicast address")
+            } else if v4.is_unspecified() {
+                Some("an unspecified address")
+            } else if private {
+                Some("a private/LAN address")
+            } else {
+                None
+            }
+        }
+        std::net::IpAddr::V6(_) => Some("an IPv6 address (the tunnel is IPv4-only)"),
+    }
+}
+
+/// Validate the custom list at startup (once): every entry must parse
+/// and be a public IPv4 resolver. Returns the deduped, capped list or a
+/// fatal error naming the bad entry.
+fn validate_custom_dns_list(client: &[String]) -> Result<Vec<std::net::IpAddr>, String> {
+    let mut out: Vec<std::net::IpAddr> = Vec::new();
+    for raw in client {
+        let ip: std::net::IpAddr = raw
+            .parse()
+            .map_err(|_| format!("not a parseable IP literal: {raw:?}"))?;
+        if let Some(why) = custom_dns_entry_error(&ip) {
+            return Err(format!(
+                "{raw} is {why}; custom resolvers must be public IPv4 addresses reached through the tunnel"
+            ));
+        }
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+        if out.len() >= MAX_PUSHED_DNS {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn effective_dns_servers(
@@ -282,16 +342,18 @@ fn effective_dns_servers(
 ) -> Vec<std::net::IpAddr> {
     match mode {
         DnsMode::Custom => {
-            // The user's own list, as entered (their LAN resolver is a
-            // legitimate choice) — only unparseable entries are dropped.
-            let client_parsed: Vec<std::net::IpAddr> =
-                client.iter().filter_map(|s| s.parse().ok()).collect();
-            if client_parsed.len() != client.len() {
-                warn!(
-                    "{} client [tun].dns_servers entries are not parseable IP literals; ignoring them",
-                    client.len() - client_parsed.len()
-                );
-            }
+            // Entries were validated at startup (fatal there); this arm
+            // re-derives the same list for reconnects.
+            let client_parsed: Vec<std::net::IpAddr> = client
+                .iter()
+                .filter_map(|s| s.parse().ok())
+                .filter(|ip| custom_dns_entry_error(ip).is_none())
+                .fold(Vec::new(), |mut acc, ip| {
+                    if !acc.contains(&ip) && acc.len() < MAX_PUSHED_DNS {
+                        acc.push(ip);
+                    }
+                    acc
+                });
             if !client_parsed.is_empty() {
                 info!("DNS source: custom list ({} servers)", client_parsed.len());
                 return client_parsed;
@@ -835,6 +897,17 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     // Reconnection state
     let mut reconnect_attempts: u32 = 0;
     let tun_config = config.tun.clone();
+
+    // Custom-mode DNS entries are validated ONCE, before any connect
+    // attempt: a refused entry is a fatal config error (named in the
+    // message), never an endless retry.
+    if resolve_dns_mode(tun_config.dns_mode.as_deref(), &tun_config.dns_servers) == DnsMode::Custom {
+        if let Err(e) = validate_custom_dns_list(&tun_config.dns_servers) {
+            error!("invalid [tun].dns_servers entry: {e}");
+            eprintln!("invalid [tun].dns_servers entry: {e}");
+            std::process::exit(2);
+        }
+    }
 
     // Windows: the session-lifetime leak-protection blocks (IPv6 fail-fast,
     // off-tunnel DNS, LAN name resolution, IPv4 kill switch) are owned by
@@ -2266,20 +2339,54 @@ mod tests {
     }
 
     #[test]
-    fn effective_dns_custom_uses_the_list_as_entered() {
-        // Custom mode: the user's list as entered — a LAN resolver is a
-        // legitimate explicit choice, only unparseable entries drop.
+    fn custom_list_validation_names_the_bad_entry() {
+        // A public list passes, deduped.
+        let ok = validate_custom_dns_list(&[
+            "9.9.9.9".to_string(),
+            "9.9.9.9".to_string(),
+            "1.1.1.1".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(ok, vec![v4(9, 9, 9, 9), v4(1, 1, 1, 1)]);
+        // Each refused class is named.
+        for (entry, why) in [
+            ("192.168.1.1", "private/LAN"),
+            ("10.0.0.5", "private/LAN"),
+            ("100.64.0.1", "private/LAN"),
+            ("127.0.0.1", "loopback"),
+            ("169.254.0.1", "link-local"),
+            ("224.0.0.1", "multicast"),
+            ("0.0.0.0", "unspecified"),
+            ("::1", "IPv6"),
+            ("not-an-ip", "parseable"),
+        ] {
+            let err = validate_custom_dns_list(&[entry.to_string()]).unwrap_err();
+            assert!(
+                err.contains(entry) && err.contains(why),
+                "{entry}: {err} (want {why})"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_dns_custom_drops_refused_classes_and_the_push() {
+        // Custom mode: only public IPv4 entries survive (LAN/loopback/v6
+        // are refused at startup; here they are simply not usable), the
+        // list is deduped and capped, and the push is ignored.
         let client = vec![
             "192.168.1.1".to_string(),
             "garbage".to_string(),
             "9.9.9.9".to_string(),
+            "9.9.9.9".to_string(),
+            "127.0.0.1".to_string(),
+            "1.1.1.1".to_string(),
         ];
         let pushed = vec![v4(8, 8, 4, 4)];
         let out = effective_dns_servers(&client, Some(&pushed), false, DnsMode::Custom);
         assert_eq!(
             out,
-            vec![v4(192, 168, 1, 1), v4(9, 9, 9, 9)],
-            "custom uses the list as entered, push ignored"
+            vec![v4(9, 9, 9, 9), v4(1, 1, 1, 1)],
+            "custom keeps public v4 only, deduped, push ignored"
         );
         // Custom with an unusable list warns and uses the built-in pair.
         assert_eq!(

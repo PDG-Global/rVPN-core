@@ -494,7 +494,9 @@ pub struct TunConfig {
     pub dns_mode: Option<String>,
 
     /// DNS servers, used only when dns_mode is "custom" (explicitly or
-    /// implied by this list being non-empty).
+    /// implied by this list being non-empty). Entries must be public
+    /// IPv4 addresses; private/CGNAT/loopback/link-local/multicast and
+    /// IPv6 entries are refused at startup.
     #[serde(default)]
     pub dns_servers: Vec<String>,
 
