@@ -1294,6 +1294,66 @@ mod tests {
         }
     }
 
+    /// Thomas's edge 1: give-up before any apply (pre-floor only) —
+    /// the exit restore removes the floor but touches no DNS (none was
+    /// set; the carried record is empty).
+    #[test]
+    fn give_up_with_pre_floor_removes_floor_and_touches_no_dns() {
+        let ops = MockOps::new();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let carried = DnsCarried {
+            backup: DnsBackup::default(),
+            dns_we_set: Vec::new(),
+            tun_name: String::new(),
+            floor_token: 7,
+        };
+        restore_from_carried(&ops, &carried, &state);
+        let got = ops.entries();
+        assert!(got.iter().any(|e| e == "remove_floor"), "{:?}", got);
+        assert!(got.iter().any(|e| e == "release_floor 7"), "{:?}", got);
+        assert!(
+            !got.iter().any(|e| e.starts_with("restore_dns")),
+            "no DNS was set pre-connect — nothing to restore: {:?}",
+            got
+        );
+    }
+
+    /// Thomas's edge 3: kill -9 between the pre-floor and apply — the
+    /// state file has a floor with an empty device name, and startup
+    /// restore clears it.
+    #[test]
+    fn crash_restore_clears_a_pre_connect_floor() {
+        let ops = MockOps::new();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let st = State {
+            version: STATE_VERSION,
+            pid: std::process::id(),
+            relay_addrs: vec![IpAddr::from([203, 0, 113, 7])],
+            tun_name: String::new(),
+            gateway: Gateway {
+                ip: IpAddr::from([192, 0, 2, 1]),
+                iface: "en1".into(),
+            },
+            gateway_v6: None,
+            dns_backup: DnsBackup::default(),
+            dns_we_set: Vec::new(),
+            covering_installed: Vec::new(),
+            host_routes_installed: Vec::new(),
+            has_v6_lease: false,
+            floor_installed: true,
+            floor_token: 9,
+        };
+        write_state(&state, &st).unwrap();
+        let acted = restore_from_state_file_inner(&state, |_| ops.clone(), true);
+        assert!(acted);
+        let got = ops.entries();
+        assert!(got.iter().any(|e| e == "remove_floor"), "{:?}", got);
+        assert!(got.iter().any(|e| e == "release_floor 9"), "{:?}", got);
+        assert!(!state.exists(), "state file removed after restore");
+    }
+
     #[test]
     fn pre_floor_persists_intent_before_install_and_token_after() {
         let ops = MockOps::new();
