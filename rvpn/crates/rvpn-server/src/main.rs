@@ -92,7 +92,7 @@ async fn main() -> Result<()> {
 }
 
 /// Run the VPN server
-async fn run_server(config: ServerConfig) -> Result<()> {
+async fn run_server(mut config: ServerConfig) -> Result<()> {
     info!("Starting R-VPN Server on {}", config.bind_address);
 
     // Deny relays and raw TUN egress to the host's own interface addresses —
@@ -123,6 +123,25 @@ async fn run_server(config: ServerConfig) -> Result<()> {
     )
     .context("Host egress policy initialization failed; refusing to accept clients")?;
     rvpn_server::egress::spawn_host_egress_refresh();
+
+    // Resolve the DNS servers advertised to clients (public #66): the
+    // [server.tun] list wins; the legacy [server.network] field feeds the
+    // advertisement when set (it used to be the only place to say this);
+    // otherwise a built-in fallback. Resolvers are usable IP literals,
+    // capped — same rules the client applies.
+    let (advertised, legacy_used) = rvpn_server::config::advertised_dns_servers(
+        &config.tun.dns_servers,
+        &config.network.dns_servers,
+    );
+    if legacy_used {
+        warn!(
+            "[server.network].dns_servers is deprecated for client advertisement; \
+             move it to [server.tun].dns_servers ({} resolvers advertised)",
+            advertised.len()
+        );
+    }
+    info!("Client DNS advertisement: {:?}", advertised);
+    config.tun.dns_servers = advertised;
 
     // Initialize TUN server if configured (must be done before creating handlers)
     let tun_server = rvpn_server::tun_server::TunServer::new(&config.tun)?;

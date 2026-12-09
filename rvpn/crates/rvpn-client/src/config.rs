@@ -484,8 +484,11 @@ pub struct TunConfig {
     #[serde(default)]
     pub ip_address: Option<String>,
 
-    /// DNS servers
-    #[serde(default = "default_dns_servers")]
+    /// DNS servers. Empty (or omitted) means "unset": the client honors
+    /// the resolvers the server advertises in the VirtualIp assignment
+    /// (public #66), falling back to built-in defaults at connect time.
+    /// An explicit list always wins over the push.
+    #[serde(default)]
     pub dns_servers: Vec<String>,
 
     /// Routes (CIDR notation)
@@ -503,15 +506,14 @@ impl Default for TunConfig {
             enabled: false,
             interface_name: None, // Auto-assigned by OS
             ip_address: None,     // Server assigns IP dynamically
-            dns_servers: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+            // Empty means "unset": the client then honors the server's
+            // pushed resolvers (public #66), with the built-in fallback
+            // applied at connect time. An explicit list always wins.
+            dns_servers: Vec::new(),
             routes: vec!["0.0.0.0/0".to_string()],
             mtu: 1420,
         }
     }
-}
-
-fn default_dns_servers() -> Vec<String> {
-    vec!["1.1.1.1".to_string()]
 }
 
 fn default_mtu() -> u16 {
