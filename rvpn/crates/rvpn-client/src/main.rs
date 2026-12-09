@@ -1527,7 +1527,15 @@ async fn retry_sleep(
 ) {
     tokio::select! {
         _ = tokio::time::sleep(delay) => {}
-        _ = shutdown_rx.changed() => {}
+        r = shutdown_rx.changed() => {
+            if r.is_err() {
+                // Sender dropped (the signal task panicked): changed()
+                // returns immediately forever, which would collapse every
+                // backoff to zero. Wait the delay out instead — the
+                // attempt counter still bounds the retries.
+                tokio::time::sleep(delay).await;
+            }
+        }
     }
 }
 

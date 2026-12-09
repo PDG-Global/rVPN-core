@@ -962,9 +962,9 @@ block return out quick inet6 all
     fn resolves_via_tun_v6_probe_never_bad_address() {
         // Call-site pin (Maya's M2b): the v6 probe must reach `route` with
         // -inet6. With the family flag missing, macOS answers "bad
-        // address" — the ONLY outcome this test rejects. TEST-NET-1 is
-        // documentation space: with no v6 route the probe errors (fine),
-        // with one it resolves through some interface (also fine).
+        // address" — the ONLY outcome this test rejects. 2001:db8::/32 is
+        // the v6 documentation prefix: with no v6 route the probe errors
+        // (fine), with one it resolves through some interface (also fine).
         let addr: IpAddr = "2001:db8::1".parse().unwrap();
         match MacOsOps.resolves_via_tun(addr, "utun-no-such0") {
             Ok(_) => {}

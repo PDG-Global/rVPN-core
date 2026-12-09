@@ -700,11 +700,6 @@ pub fn apply_with_ops<O: NetOps>(
     // reconnect it is already installed (carried), so only a fresh session
     // installs it. floor_installed is persisted BEFORE the install, so a
     // crash in the gap is recorded, and again WITH the token afterwards.
-    // The blocking floor goes in FIRST: every later step of this apply —
-    // and the gap between reconnect attempts — is already covered. On a
-    // reconnect it is already installed (carried), so only a fresh session
-    // installs it. floor_installed is persisted BEFORE the install, so a
-    // crash in the gap is recorded, and again WITH the token afterwards.
     if state.floor_installed {
         // Carried floor: never re-enabled (the token survives in the state
         // file). But the rules name the tun device: a retry that landed on
@@ -716,11 +711,14 @@ pub fn apply_with_ops<O: NetOps>(
         // back, and the attempt refuses (fail closed).
         let carried_tun = carried.as_ref().map(|c| c.tun_name.as_str());
         if carried_tun != Some(cfg.tun_name.as_str()) {
-            if let Err(e) = ops.reload_floor(
-                &cfg.relay_addrs,
-                carried_tun.unwrap_or(&cfg.tun_name),
-                &cfg.tun_name,
-            ) {
+            let old_tun = carried_tun.unwrap_or(&cfg.tun_name).to_string();
+            if let Err(e) = ops.reload_floor(&cfg.relay_addrs, &old_tun, &cfg.tun_name) {
+                // The live floor still names the OLD device (reload
+                // restores it best-effort). The state file must say so:
+                // written with the new name, the next retry would see
+                // "same device", skip the reload, and report connected
+                // behind a floor that passes only the dead device.
+                state.tun_name = old_tun;
                 rollback(&ops, &state, state_path);
                 return Err(e).context("reload blocking floor for the new tun device");
             }
@@ -1186,6 +1184,9 @@ mod tests {
         }
 
         fn reload_floor(&self, relays: &[IpAddr], old_tun: &str, new_tun: &str) -> Result<()> {
+            if self.fail_on.lock().unwrap().as_deref() == Some("reload_floor") {
+                anyhow::bail!("mock failure on reload_floor");
+            }
             self.record(&format!(
                 "reload_floor {} relay(s) {} -> {}",
                 relays.len(),
@@ -1897,6 +1898,42 @@ mod tests {
         drop(guard);
         let got = ops.entries();
         assert!(got.contains(&"release_floor 42".to_string()), "{:?}", got);
+    }
+
+    #[test]
+    fn floor_reload_failure_refuses_and_keeps_the_old_tun_in_state() {
+        // Maya's round-8 medium: a failed reload must (a) refuse the
+        // attempt and (b) leave the state file naming the OLD device —
+        // the live floor's rules still do. Otherwise the next retry sees
+        // "same tun", skips the reload, and reports connected behind a
+        // floor that passes only the dead device.
+        let ops = MockOps::new();
+        *ops.fail_on.lock().unwrap() = Some("reload_floor".to_string());
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let carried = DnsCarried {
+            tun_name: "utun9".to_string(),
+            ..carried()
+        };
+        let err = apply_with_ops(cfg(), &state_path, ops.clone(), Some(carried))
+            .err()
+            .expect("reload failure must refuse the attempt");
+        assert!(format!("{:#}", err).contains("reload blocking floor"), "{:#}", err);
+        let st = read_state(&state_path, true).expect("state");
+        assert_eq!(st.tun_name, "utun9", "the state names the rules' actual device");
+        // The retry picks up the old name, so it reloads again — and with
+        // the fault cleared, succeeds.
+        *ops.fail_on.lock().unwrap() = None;
+        let kept = carried_from_state_file_inner(&state_path, true).expect("handoff kept");
+        assert_eq!(kept.tun_name, "utun9");
+        let guard = apply_with_ops(cfg(), &state_path, ops.clone(), Some(kept)).expect("retry");
+        let got = ops.entries();
+        assert!(
+            got.contains(&"reload_floor 1 relay(s) utun9 -> utun5".to_string()),
+            "{:?}",
+            got
+        );
+        drop(guard);
     }
 
     fn carried() -> DnsCarried {
