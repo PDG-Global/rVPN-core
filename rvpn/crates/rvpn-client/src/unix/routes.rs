@@ -1357,6 +1357,9 @@ mod tests {
     #[test]
     fn pre_floor_persists_intent_before_install_and_token_after() {
         let ops = MockOps::new();
+        // A non-zero token on both sides: a lost token write must fail
+        // this test, not pass by matching a default 0.
+        *ops.floor_token.lock().unwrap() = 42;
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state.json");
         let token = pre_install_floor(&ops, &[IpAddr::from([203, 0, 113, 7])], &state)
