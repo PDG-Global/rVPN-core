@@ -2630,6 +2630,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "hex",
+ "hickory-proto",
  "http",
  "ip_network",
  "ip_network_table",

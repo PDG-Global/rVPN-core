@@ -4241,16 +4241,187 @@ where
 use rvpn_core::protocol::message::{DnsQuery as ProtoDnsQuery, DnsResponse as ProtoDnsResponse};
 
 /// Handler for DNS-over-WebSocket connections
+/// Upstream resolvers for the /dns handler (Jeremy's product call on
+/// public #66): the server's configured dns_servers are tried in order
+/// with a per-resolver timeout; the host resolver is used only when no
+/// list is configured — a configured resolver that fails NEVER silently
+/// falls back to the host resolver (no leak). The server resolves for
+/// ITSELF here, so loopback is legitimate (e.g. a local unbound); only
+/// unspecified and multicast are refused. This filter is intentionally
+/// looser than the one for lists pushed to clients (see
+/// config::advertised_dns_servers).
+#[derive(Clone)]
+pub struct DnsUpstream {
+    servers: Vec<std::net::IpAddr>,
+}
+
+impl DnsUpstream {
+    /// Resolve the upstream list from config: [server.tun].dns_servers
+    /// wins; the legacy [server.network].dns_servers feeds it when unset
+    /// (deprecated); empty = use the host resolver. Returns the upstream
+    /// and a label for the startup log.
+    pub fn from_config(tun_dns: &[std::net::IpAddr], legacy_dns: &[String]) -> (Self, String) {
+        fn usable(ip: &std::net::IpAddr) -> bool {
+            match ip {
+                std::net::IpAddr::V4(v4) => !v4.is_unspecified() && !v4.is_multicast(),
+                std::net::IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_multicast(),
+            }
+        }
+        fn dedupe_cap(list: impl IntoIterator<Item = std::net::IpAddr>) -> Vec<std::net::IpAddr> {
+            let mut out: Vec<std::net::IpAddr> = Vec::new();
+            for ip in list {
+                if !out.contains(&ip) {
+                    out.push(ip); // dedupe before the cap
+                }
+                if out.len() >= 4 {
+                    break;
+                }
+            }
+            out
+        }
+        if !tun_dns.is_empty() {
+            let servers = dedupe_cap(tun_dns.iter().copied().filter(usable));
+            if !servers.is_empty() {
+                return (
+                    Self { servers },
+                    "configured [server.tun].dns_servers".to_string(),
+                );
+            }
+        }
+        let legacy = dedupe_cap(
+            legacy_dns
+                .iter()
+                .filter_map(|s| s.parse().ok())
+                .filter(usable),
+        );
+        if !legacy.is_empty() {
+            return (
+                Self { servers: legacy },
+                "legacy [server.network].dns_servers (deprecated for advertisement)".to_string(),
+            );
+        }
+        (
+            Self {
+                servers: Vec::new(),
+            },
+            "host resolver".to_string(),
+        )
+    }
+
+    pub fn is_host_fallback(&self) -> bool {
+        self.servers.is_empty()
+    }
+
+    /// Resolve `domain` (A and AAAA). Configured resolvers are tried in
+    /// order with a 2s timeout each; the first resolver to answer wins,
+    /// including an empty (NODATA) answer — only transport errors move
+    /// to the next resolver. All-fail returns Err; it never falls back
+    /// to the host resolver.
+    pub async fn lookup(&self, domain: &str) -> anyhow::Result<Vec<SocketAddr>> {
+        if self.servers.is_empty() {
+            let target = format!("{domain}:0");
+            let addrs: Vec<SocketAddr> = lookup_host(target.as_str()).await?.collect();
+            return Ok(addrs);
+        }
+        self.lookup_with_port(domain, 53).await
+    }
+
+    /// lookup with an explicit upstream port (tests use high ports).
+    async fn lookup_with_port(&self, domain: &str, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
+        let mut last_err: Option<anyhow::Error> = None;
+        for server in &self.servers {
+            match Self::udp_lookup(domain, *server, port).await {
+                Ok(addrs) => return Ok(addrs),
+                Err(e) => {
+                    warn!("dns resolver {} failed: {}", server, e);
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no upstream resolver configured")))
+    }
+
+    /// A+AAAA lookup against one resolver over UDP with a timeout.
+    async fn udp_lookup(
+        domain: &str,
+        server: std::net::IpAddr,
+        port: u16,
+    ) -> anyhow::Result<Vec<SocketAddr>> {
+        use hickory_proto::op::{Message, MessageType, Query as HQuery};
+        use hickory_proto::rr::{Name, RData, RecordType};
+        use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+
+        fn fqdn(domain: &str) -> anyhow::Result<Name> {
+            let d = if domain.ends_with('.') {
+                domain.to_string()
+            } else {
+                format!("{domain}.")
+            };
+            Name::from_ascii(&d).map_err(|e| anyhow::anyhow!("invalid DNS name {domain}: {e}"))
+        }
+
+        static NEXT_ID: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+        let socket = tokio::net::UdpSocket::bind(match server {
+            std::net::IpAddr::V4(_) => "0.0.0.0:0",
+            std::net::IpAddr::V6(_) => "[::]:0",
+        })
+        .await?;
+        let mut out = Vec::new();
+        for qtype in [RecordType::A, RecordType::AAAA] {
+            let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut msg = Message::new(id, MessageType::Query, hickory_proto::op::OpCode::Query);
+            msg.metadata.recursion_desired = true;
+            msg.add_query(HQuery::query(fqdn(domain)?, qtype));
+            let bytes = msg
+                .to_bytes()
+                .map_err(|e| anyhow::anyhow!("encode query: {e}"))?;
+            socket
+                .send_to(&bytes, SocketAddr::new(server, port))
+                .await?;
+            let mut buf = [0u8; 4096];
+            let (n, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                socket.recv_from(&mut buf),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("timeout after 2s"))??;
+            let resp =
+                Message::from_bytes(&buf[..n]).map_err(|e| anyhow::anyhow!("decode reply: {e}"))?;
+            if resp.metadata.id != id {
+                return Err(anyhow::anyhow!("mismatched DNS reply id"));
+            }
+            for record in &resp.answers {
+                match &record.data {
+                    RData::A(a) => {
+                        out.push(SocketAddr::new(std::net::IpAddr::V4(a.0), 0));
+                    }
+                    RData::AAAA(aaaa) => {
+                        out.push(SocketAddr::new(std::net::IpAddr::V6(aaaa.0), 0));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 pub struct DnsHandler {
     x3dh_responder: Option<X3DHResponder>,
     rate_limiter: RwLock<RateLimiter>,
     admission: crate::admission::Admission,
+    /// Upstream resolvers for tunneled DNS (host fallback when unset)
+    upstream: DnsUpstream,
 }
 
 impl DnsHandler {
     pub fn new(config: ServerConfig, admission: crate::admission::Admission) -> Result<Self> {
         let x3dh_responder = Some(crate::private_files::load_responder(&config)?);
 
+        let (upstream, source) =
+            DnsUpstream::from_config(&config.tun.dns_servers, &config.network.dns_servers);
+        info!("DNS resolver source for tunneled queries: {}", source);
         Ok(Self {
             x3dh_responder,
             rate_limiter: RwLock::new(RateLimiter::new(
@@ -4258,6 +4429,7 @@ impl DnsHandler {
                 config.rate_limit.max_handshakes_per_minute,
             )),
             admission,
+            upstream,
         })
     }
 
@@ -4385,14 +4557,18 @@ impl DnsHandler {
                         }
 
                         let ratchet_clone = Arc::clone(&ratchet);
+                        let upstream_clone = self.upstream.clone();
                         let out_tx_clone = out_tx.clone();
                         let send_lock_clone = Arc::clone(&send_lock);
                         tokio::spawn(async move {
                             let permit = permit; // held until the response is sent
 
                             let response = if permit.is_some() {
-                                match timeout(Duration::from_secs(5), Self::resolve_domain(&query))
-                                    .await
+                                match timeout(
+                                    Duration::from_secs(5),
+                                    Self::resolve_domain(&upstream_clone, &query),
+                                )
+                                .await
                                 {
                                     Ok(r) => r,
                                     Err(_) => {
@@ -4513,9 +4689,8 @@ impl DnsHandler {
             .map_err(|_| anyhow::anyhow!("writer channel closed"))
     }
 
-    async fn resolve_domain(query: &ProtoDnsQuery) -> ProtoDnsResponse {
-        let target = format!("{}:0", query.domain);
-        let result = lookup_host(target.as_str()).await;
+    async fn resolve_domain(upstream: &DnsUpstream, query: &ProtoDnsQuery) -> ProtoDnsResponse {
+        let result = upstream.lookup(&query.domain).await;
         match result {
             Ok(addrs) => {
                 // Special-use answers are removed before qtype filtering. If no
@@ -5576,5 +5751,122 @@ mod flight_tests {
             }
             Ok(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod dns_upstream_tests {
+    use super::*;
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use hickory_proto::serialize::binary::BinEncodable;
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> std::net::IpAddr {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
+    }
+
+    #[test]
+    fn dns_upstream_filter_refuses_unspecified_and_multicast_only() {
+        // Loopback is legitimate here (a local unbound); only unspecified
+        // and multicast are refused. Thomas's review rule for the server
+        // resolving for itself.
+        let tun = vec![
+            v4(127, 0, 0, 1),     // loopback: kept
+            v4(0, 0, 0, 0),       // unspecified: refused
+            v4(224, 0, 0, 251),   // multicast: refused
+            v4(192, 168, 200, 1), // LAN: kept (the server's own network)
+        ];
+        let (up, source) = DnsUpstream::from_config(&tun, &[]);
+        assert_eq!(up.servers, vec![v4(127, 0, 0, 1), v4(192, 168, 200, 1)]);
+        assert!(source.contains("server.tun"));
+        assert!(!up.is_host_fallback());
+    }
+
+    #[test]
+    fn dns_upstream_precedence_and_host_fallback() {
+        // tun wins over legacy
+        let (up, _) = DnsUpstream::from_config(&[v4(9, 9, 9, 9)], &["8.8.8.8".to_string()]);
+        assert_eq!(up.servers, vec![v4(9, 9, 9, 9)]);
+        // legacy feeds when tun unset
+        let (up2, src2) = DnsUpstream::from_config(&[], &["8.8.4.4".to_string()]);
+        assert_eq!(up2.servers, vec![v4(8, 8, 4, 4)]);
+        assert!(src2.contains("legacy"));
+        // both unset -> host fallback
+        let (up3, src3) = DnsUpstream::from_config(&[], &[]);
+        assert!(up3.is_host_fallback());
+        assert_eq!(src3, "host resolver");
+        // tun set but all refused -> legacy feeds; legacy also bad -> host
+        let (up4, _) = DnsUpstream::from_config(&[v4(0, 0, 0, 0)], &["garbage".to_string()]);
+        assert!(up4.is_host_fallback());
+        // duplicates occupy one slot
+        let (up5, _) = DnsUpstream::from_config(
+            &[v4(9, 9, 9, 9), v4(9, 9, 9, 9), v4(8, 8, 8, 8)],
+            &[],
+        );
+        assert_eq!(up5.servers, vec![v4(9, 9, 9, 9), v4(8, 8, 8, 8)], "deduped");
+    }
+
+    /// A mock UDP resolver that answers the two round trips udp_lookup
+    /// makes (A then AAAA): an A record for the A query, NODATA for AAAA.
+    async fn mock_resolver(port: u16, answer: std::net::Ipv4Addr) {
+        let socket = tokio::net::UdpSocket::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        for _ in 0..2 {
+            let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+            let req: Message =
+                hickory_proto::serialize::binary::BinDecodable::from_bytes(&buf[..n]).unwrap();
+            let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+            resp.metadata.response_code = ResponseCode::NoError;
+            resp.queries = req.queries.clone();
+            if req.queries[0].query_type() == RecordType::A {
+                let rec = Record::from_rdata(
+                    Name::from_ascii("example.com.").unwrap(),
+                    60,
+                    RData::A(answer.into()),
+                );
+                resp.answers.push(rec);
+            }
+            let bytes = resp.to_bytes().unwrap();
+            socket.send_to(&bytes, peer).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_lookup_reads_the_answer_from_one_resolver() {
+        let server = mock_resolver(53954, std::net::Ipv4Addr::new(198, 51, 100, 9));
+        let client = async {
+            let out = DnsUpstream::udp_lookup("example.com", v4(127, 0, 0, 1), 53954)
+                .await
+                .unwrap();
+            assert_eq!(out, vec![SocketAddr::new(v4(198, 51, 100, 9), 0)]);
+        };
+        tokio::join!(server, client);
+    }
+
+    #[tokio::test]
+    async fn lookup_tries_next_on_timeout_and_never_falls_back() {
+        // The first resolver is unroutable (10.255.255.1): send succeeds,
+        // no reply ever arrives, the 2s timeout fires, and lookup moves
+        // to the second (loopback mock on 53961).
+        let server = mock_resolver(53961, std::net::Ipv4Addr::new(192, 0, 2, 44));
+        let client = async {
+            let up = DnsUpstream {
+                servers: vec![
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 255, 255, 1)),
+                    v4(127, 0, 0, 1),
+                ],
+            };
+            let out = up.lookup_with_port("example.com", 53961).await.unwrap();
+            assert_eq!(out, vec![SocketAddr::new(v4(192, 0, 2, 44), 0)]);
+        };
+        tokio::join!(server, client);
+        // All-fail returns Err (never silently resolves via the host).
+        let up = DnsUpstream {
+            servers: vec![v4(127, 0, 0, 1)],
+        };
+        let err = up.lookup_with_port("example.com", 53962).await.unwrap_err();
+        assert!(err.to_string().contains("timeout"));
     }
 }

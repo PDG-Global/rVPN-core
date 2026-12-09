@@ -904,6 +904,10 @@ pub fn apply_with_ops<O: NetOps>(
         rollback(&ops, &state, state_path);
         return Err(e).context("set tunnel DNS — refusing to connect (fail closed)");
     }
+    // F3 (Maya's gate): after a reconnect with a CHANGED list, the
+    // carried dns_we_set holds the OLD list and the watchdog would
+    // reapply it every 2s. Record what we actually set, then persist.
+    state.dns_we_set = cfg.dns_servers.clone();
     if let Err(e) = persist(&state) {
         rollback(&ops, &state, state_path);
         return Err(e).context("persist state after set DNS — refusing to connect");
@@ -2242,5 +2246,34 @@ mod tests {
         let got = carried_after_failed_apply_inner(Some(carried()), &state_path, true)
             .expect("in-memory fallback");
         assert_eq!(got.floor_token, 7);
+    }
+
+    /// F3 (Maya's gate): a reconnect with a CHANGED effective list must
+    /// update and persist dns_we_set after set_dns — otherwise the
+    /// watchdog reapplies the old carried list every 2s.
+    #[test]
+    fn reconnect_with_changed_list_persists_new_dns_we_set() {
+        let ops = MockOps::new();
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let carried = DnsCarried {
+            backup: DnsBackup {
+                entries: vec![DnsEntry {
+                    scope: "Wi-Fi".into(),
+                    original: None,
+                }],
+            },
+            dns_we_set: vec![IpAddr::from([9, 9, 9, 9])], // the OLD list
+            tun_name: "utun9".to_string(),
+            floor_token: 42,
+        };
+        let guard = apply_with_ops(cfg(), &state_path, ops.clone(), Some(carried)).expect("apply");
+        let st = read_state(&state_path, true).expect("state");
+        assert_eq!(
+            st.dns_we_set,
+            cfg().dns_servers,
+            "persisted dns_we_set is the list we actually set, not the carried one"
+        );
+        drop(guard);
     }
 }

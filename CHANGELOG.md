@@ -33,13 +33,20 @@ All notable changes to rVPN are documented in this file.
 - The client now honors the DNS resolvers the server advertises in the
   VirtualIp assignment when its own [tun].dns_servers is unset (client
   config always wins; otherwise a built-in fallback applies). Pushed
-  resolvers must be usable IP literals, are capped at 4, and private or
-  LAN addresses are accepted only inside the tunnel subnet. The legacy
-  [server.network].dns_servers now feeds the advertisement when
+  resolvers must be usable IP literals and are deduped and capped at 4.
+  Private, CGNAT and LAN addresses are always rejected: an in-subnet
+  resolver could never work (no DNS listener on the tun_ip; the uplink
+  filter denies the gateway and the pool). The legacy
+  [server.network].dns_servers feeds the advertisement when
   [server.tun].dns_servers is unset (deprecated; a startup warning says
-  so). Behavior change: a client with [tun].dns_servers unset now uses
-  the server's advertised list (default 8.8.8.8) instead of its own
-  built-in default (1.1.1.1 + 8.8.8.8).
+  so). Tunneled DNS queries to the server's /dns endpoint are now
+  resolved through its configured dns_servers, tried in order with a
+  per-resolver timeout (host resolver when unset; a configured resolver
+  that fails never silently falls back to it). Behavior change: a
+  client with [tun].dns_servers unset now uses the server's advertised
+  list (built-in default 8.8.8.8) instead of its own built-in default —
+  which was 1.1.1.1 alone for a config file omitting the key, and
+  1.1.1.1 + 8.8.8.8 with no config file.
 
 ## [1.4.0] — 2026-12-03
 
