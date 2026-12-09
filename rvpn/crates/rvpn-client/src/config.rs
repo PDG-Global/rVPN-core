@@ -486,8 +486,9 @@ pub struct TunConfig {
 
     /// DNS mode (public #66): "server" uses the resolvers the server
     /// advertises in the VirtualIp assignment (built-in fallback when
-    /// none arrive); "custom" uses dns_servers exactly as entered,
-    /// sent through the tunnel. Omitted: a non-empty dns_servers list
+    /// none arrive); "custom" uses dns_servers after startup
+    /// validation (public IPv4 only, at most 4 entries), sent through
+    /// the tunnel. Omitted: a non-empty dns_servers list
     /// implies "custom" so existing setups keep working; otherwise
     /// "server" (the recommended default for new installs).
     #[serde(default)]

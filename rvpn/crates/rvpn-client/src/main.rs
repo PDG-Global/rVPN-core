@@ -181,14 +181,14 @@ fn is_private_v4(v4: &std::net::Ipv4Addr) -> bool {
 }
 
 /// Keep only usable pushed resolvers: IP literals that are not loopback,
-/// link-local, multicast or unspecified, at most MAX_PUSHED_DNS entries.
-/// Private/LAN addresses (RFC1918, CGNAT, ULA) are accepted only inside
-/// the tunnel subnet the server assigned — a LAN route is more specific
-/// than the tunnel's covering routes, so a pushed `192.168.1.1` would
-/// otherwise resolve on the user's physical LAN (off-tunnel leak and a
-/// redirect to a LAN host). IPv6 is dropped when the tunnel has no v6
-/// lease: the blackhole covering routes make it fail closed, but a dead
-/// resolver is worse than none.
+/// link-local, multicast, unspecified or private (RFC1918/CGNAT; ULA for
+/// v6), at most MAX_PUSHED_DNS entries. An in-subnet private resolver can
+/// never work — there is no DNS listener on the tun_ip and the uplink
+/// filter denies the gateway and the pool — and a pushed `192.168.1.1`
+/// would otherwise resolve on the user's physical LAN (off-tunnel leak
+/// and a redirect to a LAN host). IPv6 is dropped when the tunnel has no
+/// v6 lease: the blackhole covering routes make it fail closed, but a
+/// dead resolver is worse than none.
 fn filter_pushed_dns(pushed: &[std::net::IpAddr], has_v6: bool) -> Vec<std::net::IpAddr> {
     let mut out: Vec<std::net::IpAddr> = Vec::new();
     for ip in pushed {
@@ -229,11 +229,7 @@ fn filter_pushed_dns(pushed: &[std::net::IpAddr], has_v6: bool) -> Vec<std::net:
     }
     out
 }
-/// Effective DNS for the tunnel (public #66): in server mode, the
-/// filtered server push (built-in fallback when the push is empty or
-/// unusable); in custom mode, the user's own validated list. Logs which
-/// source is in effect so a user can tell who picked their resolver.
-/// `has_v6` is the v6 lease state (v4-only today).
+
 /// DNS mode (public #66, Jeremy's pick): "server" = use the
 /// server-advertised resolvers, "custom" = the user's own list —
 /// public IPv4 addresses only, reached through the tunnel (a LAN or
@@ -370,6 +366,11 @@ fn validate_startup_dns(tun_config: &crate::config::TunConfig) -> Result<(), Str
     validate_custom_dns_list(&tun_config.dns_servers).map(|_| ())
 }
 
+/// Effective DNS for the tunnel (public #66): in server mode, the
+/// filtered server push (built-in fallback when the push is empty or
+/// unusable); in custom mode, the user's own validated list. Logs which
+/// source is in effect so a user can tell who picked their resolver.
+/// `has_v6` is the v6 lease state (v4-only today).
 fn effective_dns_servers(
     client: &[String],
     pushed: Option<&[std::net::IpAddr]>,

@@ -4476,7 +4476,6 @@ impl DnsUpstream {
         }
     }
 
-    /// Resolve `domain` for ONE record family (the /dns path, Maya's
     /// Background re-probe of the first marked server, at most one per
     /// `probe_interval`, single-flight. Never blocks or delays the
     /// caller's lookup: the probe runs as a detached task. A success
@@ -4530,6 +4529,7 @@ impl DnsUpstream {
         });
     }
 
+    /// Resolve `domain` for ONE record family (the /dns path, Maya's
     /// X2: a query asks for exactly one type). Servers are tried IN
     /// LIST ORDER, one shot each, 2s per server, under 2.5s total.
     /// SERVFAIL/REFUSED/transport errors move to the next server (X1);
@@ -4578,8 +4578,9 @@ impl DnsUpstream {
                 resolver.lookup(domain, family),
             )
             .await;
-            // A timeout/transport failure marks the server dead for 60s;
-            // a server-sent status (REFUSED/SERVFAIL) never does.
+            // A timeout/transport failure marks the server dead (tried
+            // last until a background re-probe clears it); a server-sent
+            // status (REFUSED/SERVFAIL) never does.
             let mark_dead = |m: bool| {
                 if let Ok(mut marks) = self.fail_marks.lock().map_err(|e| e.into_inner()) {
                     marks[i] = if m {
@@ -4672,11 +4673,6 @@ impl DnsUpstream {
     }
 }
 
-/// Maya's B1: the server-side upstream must be built from the RAW config
-/// BEFORE the advertised (client-filtered) list is injected into
-/// config.tun.dns_servers — otherwise loopback, private and v6 resolvers
-/// are dropped and the host-fallback branch is unreachable. main() runs
-/// exactly this sequence.
 /// True when an operator configured a DNS list but the advertised list
 /// fell back to the builtin pair (every configured entry was refused) —
 /// the setup warns then, and this predicate is the pinned decision.
@@ -4687,6 +4683,11 @@ fn builtin_advertised_for_configured(
     operator_configured && advertised == [crate::config::BUILTIN_DNS]
 }
 
+/// Maya's B1: the server-side upstream must be built from the RAW config
+/// BEFORE the advertised (client-filtered) list is injected into
+/// config.tun.dns_servers — otherwise loopback, private and v6 resolvers
+/// are dropped and the host-fallback branch is unreachable. main() runs
+/// exactly this sequence.
 pub fn server_dns_setup(config: &mut ServerConfig) -> (DnsUpstream, String, bool) {
     let operator_configured =
         !config.tun.dns_servers.is_empty() || !config.network.dns_servers.is_empty();
@@ -6766,6 +6767,34 @@ mod dns_upstream_tests {
             "an all-marked list is still walked: {:?}",
             start.elapsed()
         );
+    }
+
+    /// P7: marks do NOT expire — a mark stamped 61s ago still orders
+    /// that server last (kills the mutant that re-introduces expiry).
+    #[tokio::test]
+    async fn a_stale_dead_mark_still_orders_last() {
+        let server = mock_resolver(53992, std::net::Ipv4Addr::new(192, 0, 2, 66));
+        let client = async {
+            let (_silent, silent_port) = silent_server().await;
+            let mut up = DnsUpstream::for_test_pairs(vec![
+                (v4(127, 0, 0, 1), silent_port),
+                (v4(127, 0, 0, 1), 53992),
+            ]);
+            // A mark stamped 61s ago — long past the round-7 window.
+            up.fail_marks.lock().unwrap()[0] =
+                Some(std::time::Instant::now() - std::time::Duration::from_secs(61));
+            // No probe may fire during the assertion.
+            up.set_probe_interval(std::time::Duration::from_secs(3600));
+            let t0 = std::time::Instant::now();
+            let addrs = up.lookup("example.com").await.expect("live server answers");
+            assert_eq!(addrs, vec!["192.0.2.66:0".parse().unwrap()]);
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(500),
+                "the stale-marked server was NOT tried first (no 2s timeout)"
+            );
+            assert!(up.fail_marks.lock().unwrap()[0].is_some(), "mark persists");
+        };
+        let _ = tokio::join!(server, client);
     }
 
     /// A dead mark NEVER expires on its own: the server stays last until
