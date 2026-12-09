@@ -7,7 +7,47 @@ use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
-use super::routes::{DnsBackup, DnsEntry, Gateway, NetOps};
+use super::routes::{CoveringAdd, DnsBackup, DnsEntry, Gateway, NetOps};
+
+/// argv for `route -n get`: macOS `route` refuses a bare IPv6 address
+/// ("bad address") unless the family is given explicitly with -inet6 —
+/// without it every v6 probe fails and route setup can never succeed
+/// (Lumberg device run, 2026-12-09).
+fn route_get_argv(addr_s: &str, is_v6: bool) -> Vec<&str> {
+    let mut argv = vec!["/sbin/route", "-n", "get"];
+    if is_v6 {
+        argv.push("-inet6");
+    }
+    argv.push(addr_s);
+    argv
+}
+
+/// What `route -n get -inet6 <prefix>` reported about an existing v6
+/// route. macOS prints nothing on stdout — and even exits 0 — when the
+/// route is not in the table, so presence is the `interface:` line.
+struct V6RouteProbe {
+    interface: String,
+    /// RTF_BLACKHOLE or RTF_REJECT: v6 traffic is discarded, which is the
+    /// fail-closed state the no-lease covering routes exist for.
+    discards: bool,
+}
+
+fn parse_route_get_v6(out: &str) -> Option<V6RouteProbe> {
+    let mut interface: Option<String> = None;
+    let mut flags = String::new();
+    for line in out.lines() {
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("interface:") {
+            interface = Some(v.trim().to_string());
+        } else if let Some(v) = t.strip_prefix("flags:") {
+            flags = v.trim().to_string();
+        }
+    }
+    Some(V6RouteProbe {
+        interface: interface?,
+        discards: flags.contains("BLACKHOLE") || flags.contains("REJECT"),
+    })
+}
 
 #[derive(Clone)]
 pub struct MacOsOps;
@@ -249,10 +289,33 @@ impl NetOps for MacOsOps {
         }
     }
 
-    fn add_covering_route(&self, prefix: &str, tun_name: &str, v6_blackhole: bool) -> Result<()> {
+    fn add_covering_route(
+        &self,
+        prefix: &str,
+        tun_name: &str,
+        v6_blackhole: bool,
+    ) -> Result<CoveringAdd> {
         if prefix.contains(':') {
             if v6_blackhole {
-                // No v6 lease: blackhole, never leak direct.
+                // A discard route may already be there (a crashed pre-fix
+                // client left one, or another VPN installed its own). When
+                // it discards, the fail-closed state we want is already in
+                // place: leave it, and report AlreadyPresent so the caller
+                // never records it — a route we did not install is never
+                // adopted and never removed at restore. Any other owner (a
+                // real interface, another VPN's tun) means v6 is NOT
+                // covered: refuse.
+                let probe = run(&["/sbin/route", "-n", "get", "-inet6", prefix]).ok();
+                if let Some(p) = probe.as_deref().and_then(parse_route_get_v6) {
+                    if p.discards {
+                        return Ok(CoveringAdd::AlreadyPresent);
+                    }
+                    bail!(
+                        "IPv6 covering route {} already exists via {} — refusing to connect",
+                        prefix,
+                        p.interface
+                    );
+                }
                 run(&[
                     "/sbin/route",
                     "-n",
@@ -263,7 +326,7 @@ impl NetOps for MacOsOps {
                     "::1",
                     "-blackhole",
                 ])
-                .map(|_| ())
+                .map(|_| CoveringAdd::Installed)
             } else {
                 run(&[
                     "/sbin/route",
@@ -275,7 +338,7 @@ impl NetOps for MacOsOps {
                     "-interface",
                     tun_name,
                 ])
-                .map(|_| ())
+                .map(|_| CoveringAdd::Installed)
             }
         } else {
             run(&[
@@ -287,7 +350,7 @@ impl NetOps for MacOsOps {
                 "-interface",
                 tun_name,
             ])
-            .map(|_| ())
+            .map(|_| CoveringAdd::Installed)
         }
     }
 
@@ -296,6 +359,13 @@ impl NetOps for MacOsOps {
     /// -n get` reports the interface; a mismatch (another VPN's route, or
     /// the kernel already dropped ours with the dead device) means SKIP,
     /// not delete.
+    /// v6 exception: a discard route (blackhole/reject) always shows
+    /// interface lo0, never our tun, so the device check alone would never
+    /// match the no-lease covering routes — that is how stale ::/1 and
+    /// 8000::/1 blackholes got left behind. Delete a v6 route when it is
+    /// on our device OR when it discards; the caller only ever iterates
+    /// routes WE recorded as installed, and an identical route cannot be
+    /// added on top of ours while ours exists.
     fn del_covering_route(&self, prefix: &str, tun_name: &str) -> Result<()> {
         let get = if prefix.contains(':') {
             run(&["/sbin/route", "-n", "get", "-inet6", prefix])
@@ -303,6 +373,12 @@ impl NetOps for MacOsOps {
             run(&["/sbin/route", "-n", "get", prefix])
         };
         let owned = match &get {
+            Ok(out) if prefix.contains(':') => match parse_route_get_v6(out) {
+                Some(p) => p.interface == tun_name || p.discards,
+                // Route gone already (a missing route prints nothing on
+                // stdout and even exits 0 on macOS) — nothing to do.
+                None => false,
+            },
             Ok(out) => out
                 .lines()
                 .find_map(|l| l.trim().strip_prefix("interface:"))
@@ -522,6 +598,10 @@ impl NetOps for MacOsOps {
                 );
             }
         }
+        tracing::info!(
+            "pf floor installed: {} rules loaded into anchor com.apple/rvpn and verified",
+            expected.len()
+        );
         // Enable pf if it is not already running and return the token WE
         // created (0 when pf was already enabled — the token belongs to
         // whoever enabled it and must not be released by us). The token
@@ -555,8 +635,16 @@ impl NetOps for MacOsOps {
                 })
                 .and_then(|t| t.parse::<u64>().ok())
                 .unwrap_or(0);
+            if token == 0 {
+                tracing::warn!(
+                    "pf enabled but no enable token parsed from pfctl -E output — pf will stay enabled after disconnect"
+                );
+            } else {
+                tracing::info!("pf enabled by us (enable token {})", token);
+            }
             Ok(token)
         } else {
+            tracing::info!("pf was already enabled — not ours to release");
             Ok(0)
         }
     }
@@ -564,6 +652,7 @@ impl NetOps for MacOsOps {
     /// Release the pf enable token captured when WE enabled pf.
     fn release_floor(&self, token: u64) -> Result<()> {
         run(&["/sbin/pfctl", "-X", &token.to_string()])?;
+        tracing::info!("pf enable token {} released", token);
         Ok(())
     }
 
@@ -571,11 +660,13 @@ impl NetOps for MacOsOps {
         // Flush ONLY the rules of our anchor: "-F all" would also drop the
         // global state table and kill every established flow system-wide.
         run(&["/sbin/pfctl", "-a", "com.apple/rvpn", "-F", "rules"])?;
+        tracing::info!("pf floor removed (anchor com.apple/rvpn rules flushed)");
         Ok(())
     }
 
     fn resolves_via_tun(&self, addr: IpAddr, tun_name: &str) -> Result<bool> {
-        let out = run(&["/sbin/route", "-n", "get", &addr.to_string()])?;
+        let addr_s = addr.to_string();
+        let out = run(&route_get_argv(&addr_s, addr.is_ipv6()))?;
         for line in out.lines() {
             if let Some(iface) = line.trim().strip_prefix("interface:") {
                 return Ok(iface.trim() == tun_name);
@@ -749,5 +840,41 @@ block return out quick inet6 all
         assert!(!rules.contains("neighboradv"), "{rules}");
         assert!(rules.contains("pass out quick inet to 203.0.113.7"));
         assert!(rules.contains("pass out quick inet6 to 2001:db8::1"));
+    }
+
+    #[test]
+    fn route_get_argv_has_inet6_for_v6() {
+        // The Lumberg failure: a bare v6 address makes macOS `route`
+        // answer "bad address" and every v6 probe failed. The family must
+        // be explicit for v6 and absent for v4.
+        assert_eq!(
+            route_get_argv("2606:4700:4700::1111", true),
+            vec!["/sbin/route", "-n", "get", "-inet6", "2606:4700:4700::1111"]
+        );
+        assert_eq!(
+            route_get_argv("1.1.1.1", false),
+            vec!["/sbin/route", "-n", "get", "1.1.1.1"]
+        );
+    }
+
+    #[test]
+    fn parse_route_get_v6_blackhole_real_bytes() {
+        // Real bytes from Lumberg (2026-12-09, `route -n get -inet6 ::/1`
+        // on the leftover blackhole). Note `destination:` prints as `::` —
+        // the mask line carries the /1 — and the flags name BLACKHOLE.
+        let sample = "   route to: ::\n destination: ::\n        mask: 8000::\n     gateway: ::1\n   interface: lo0\n        flags: <UP,GATEWAY,DONE,STATIC,BLACKHOLE,PRCLONING,GLOBAL>\n  recvpipe  sendpipe  ssthresh  rtt,msec    rttvar  hopcount      mtu     expire\n        0         0         0         0         0         0     16384         0\n";
+        let p = parse_route_get_v6(sample).expect("a route is present");
+        assert_eq!(p.interface, "lo0");
+        assert!(p.discards);
+        // Same shape without BLACKHOLE (a route via a real device): not a
+        // discard route. Kills the mutation that drops the flags check.
+        let real_route = sample
+            .replace("interface: lo0", "interface: utun7")
+            .replace(",BLACKHOLE", "");
+        let p = parse_route_get_v6(&real_route).expect("a route is present");
+        assert_eq!(p.interface, "utun7");
+        assert!(!p.discards);
+        // Not in table: empty stdout (macOS even exits 0) → None.
+        assert!(parse_route_get_v6("").is_none());
     }
 }

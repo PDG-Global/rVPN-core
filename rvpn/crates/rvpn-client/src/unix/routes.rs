@@ -40,6 +40,19 @@ pub struct RouteConfig {
     pub has_v6_lease: bool,
 }
 
+/// Outcome of [`NetOps::add_covering_route`]: whether the caller records
+/// the route in the state file (and so removes it at restore).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoveringAdd {
+    /// We installed it: record it so restore removes it.
+    Installed,
+    /// An equivalent fail-closed route was already present (a v6 discard
+    /// route left by a crashed older client, or another VPN's). It is left
+    /// in place and logged at INFO — a route we did not install is never
+    /// adopted and never removed at restore.
+    AlreadyPresent,
+}
+
 /// Platform operations, so tests inject a mock instead of touching the
 /// system. The real implementations shell out with argv lists.
 pub trait NetOps {
@@ -53,8 +66,15 @@ pub trait NetOps {
     fn add_host_route(&self, relay: IpAddr, gw: &Gateway) -> Result<()>;
     fn del_host_route(&self, relay: IpAddr) -> Result<()>;
     /// Add/remove the covering routes via the tun device. v6 routes are
-    /// blackholed (rejected) when `v6_blackhole` is set.
-    fn add_covering_route(&self, prefix: &str, tun_name: &str, v6_blackhole: bool) -> Result<()>;
+    /// blackholed (rejected) when `v6_blackhole` is set. The add reports
+    /// whether it installed the route or found an equivalent fail-closed
+    /// one already present (see [`CoveringAdd`]).
+    fn add_covering_route(
+        &self,
+        prefix: &str,
+        tun_name: &str,
+        v6_blackhole: bool,
+    ) -> Result<CoveringAdd>;
     /// Delete only if the route still belongs to OUR device: deleting by
     /// prefix alone would remove another VPN's identical /1 routes. When
     /// our tun is gone the kernel dropped the routes with it — skip.
@@ -404,6 +424,32 @@ pub fn restore_from_state_file<O: NetOps>(
     restore_from_state_file_inner(state_path, make_ops, false)
 }
 
+/// After a FAILED apply attempt: when the attempt kept the blocking floor
+/// (and possibly tunnel DNS) for the retry — rollback keeps both — the
+/// caller needs the handoff record so the retry does not re-install the
+/// floor (a second pfctl -E token would strand pf enabled) or re-capture
+/// the tunnel DNS as "original". Reads the state file the attempt left
+/// behind; None when the file is missing/unreadable or holds nothing to
+/// keep (floor never installed, no DNS backup).
+pub fn carried_from_state_file(state_path: &Path) -> Option<DnsCarried> {
+    carried_from_state_file_inner(state_path, false)
+}
+
+fn carried_from_state_file_inner(state_path: &Path, test_mode: bool) -> Option<DnsCarried> {
+    // read_state enforces the same strict parse and root/0600 permission
+    // checks as startup restore.
+    let state = read_state(state_path, test_mode).ok()?;
+    if !state.floor_installed && state.dns_backup.entries.is_empty() {
+        return None;
+    }
+    Some(DnsCarried {
+        backup: state.dns_backup,
+        dns_we_set: state.dns_we_set,
+        tun_name: state.tun_name,
+        floor_token: state.floor_token,
+    })
+}
+
 /// Instance lock: flock on `<state dir>/lock`, held for the whole process
 /// life. A second instance cannot even START a crash-restore while a live
 /// session holds it (the restore would tear the live session's routes and
@@ -636,14 +682,14 @@ pub fn apply_with_ops<O: NetOps>(
             Ok(token) => {
                 state.floor_token = token;
                 if let Err(e) = persist(&state) {
-                    rollback(&ops, &state, state_path, carried.is_some());
+                    rollback(&ops, &state, state_path);
                     return Err(e).context("persist state after floor — refusing to connect");
                 }
             }
             Err(e) => {
                 state.floor_installed = false;
                 state.floor_token = 0;
-                rollback(&ops, &state, state_path, carried.is_some());
+                rollback(&ops, &state, state_path);
                 return Err(e).context("install blocking floor — refusing to connect");
             }
         }
@@ -672,12 +718,12 @@ pub fn apply_with_ops<O: NetOps>(
             Ok(()) => {
                 state.host_routes_installed.push(*relay);
                 if let Err(e) = persist(&state) {
-                    rollback(&ops, &state, state_path, carried.is_some());
+                    rollback(&ops, &state, state_path);
                     return Err(e).context("persist state after host route — refusing to connect");
                 }
             }
             Err(e) => {
-                rollback(&ops, &state, state_path, carried.is_some());
+                rollback(&ops, &state, state_path);
                 return Err(e).with_context(|| format!("add host route to {}", relay));
             }
         }
@@ -687,52 +733,60 @@ pub fn apply_with_ops<O: NetOps>(
         let is_v6 = prefix.contains(':');
         let blackhole = is_v6 && !cfg.has_v6_lease;
         match ops.add_covering_route(prefix, &cfg.tun_name, blackhole) {
-            Ok(()) => {
+            Ok(CoveringAdd::Installed) => {
                 state.covering_installed.push(prefix.to_string());
                 if let Err(e) = persist(&state) {
-                    rollback(&ops, &state, state_path, carried.is_some());
+                    rollback(&ops, &state, state_path);
                     return Err(e)
                         .context("persist state after covering route — refusing to connect");
                 }
             }
+            Ok(CoveringAdd::AlreadyPresent) => {
+                // Not recorded: a route we did not install is never adopted
+                // and never removed at restore.
+                tracing::info!(
+                    "covering route {} is already present in a fail-closed form — leaving it in place (not ours)",
+                    prefix
+                );
+            }
             Err(e) => {
-                rollback(&ops, &state, state_path, carried.is_some());
+                rollback(&ops, &state, state_path);
                 return Err(e).with_context(|| format!("add covering route {}", prefix));
             }
         }
     }
 
     // DNS last: capture the previous config (persisted BEFORE set_dns), then
-    // point at the tunnel. Failing here refuses the connect (and rolls back
-    // the routes). On a reconnect device swap the backup is CARRIED from the
-    // previous session — re-capturing would record the tunnel DNS as
-    // "original" and leave macOS pointing at the tunnel resolver on stop.
-    // On a reconnect the backup came in with the initial state (carried);
-    // only a fresh session captures. Re-capturing here would record the
-    // tunnel DNS as "original" and leave macOS pointing at the tunnel
-    // resolver on stop.
-    if carried.is_none() {
+    // point at the tunnel. Failing here refuses the connect (the attempt's
+    // routes roll back; the floor and DNS stay for the retry — see
+    // rollback). Capture only when there is no backup yet: on a reconnect
+    // the backup is CARRIED from the previous session, and a failed first
+    // attempt hands its backup forward the same way (see
+    // carried_from_state_file). Re-capturing while tunnel DNS is active
+    // would record the tunnel DNS as "original" and leave macOS pointing
+    // at the tunnel resolver on stop.
+    if state.dns_backup.entries.is_empty() {
         match ops.capture_dns() {
             Ok(backup) => {
                 state.dns_backup = backup;
                 if let Err(e) = persist(&state) {
-                    rollback(&ops, &state, state_path, false);
+                    rollback(&ops, &state, state_path);
                     return Err(e).context("persist DNS backup — refusing to connect");
                 }
             }
             Err(e) => {
-                rollback(&ops, &state, state_path, false);
+                rollback(&ops, &state, state_path);
                 return Err(e).context("capture DNS configuration");
             }
         }
     }
     if let Err(e) = ops.set_dns(&cfg.dns_servers) {
         let _ = ops.restore_dns(&state.dns_backup, &state.dns_we_set);
-        rollback(&ops, &state, state_path, carried.is_some());
+        rollback(&ops, &state, state_path);
         return Err(e).context("set tunnel DNS — refusing to connect (fail closed)");
     }
     if let Err(e) = persist(&state) {
-        rollback(&ops, &state, state_path, carried.is_some());
+        rollback(&ops, &state, state_path);
         return Err(e).context("persist state after set DNS — refusing to connect");
     }
 
@@ -762,7 +816,7 @@ pub fn apply_with_ops<O: NetOps>(
         match ops.resolves_via_tun(addr, &cfg.tun_name) {
             Ok(via) if via == expect_tun => {}
             Ok(via) => {
-                rollback(&ops, &state, state_path, carried.is_some());
+                rollback(&ops, &state, state_path);
                 bail!(
                     "leak verify failed: {} resolves via {}, expected {} — refusing to connect",
                     addr,
@@ -779,7 +833,7 @@ pub fn apply_with_ops<O: NetOps>(
                 );
             }
             Err(e) => {
-                rollback(&ops, &state, state_path, carried.is_some());
+                rollback(&ops, &state, state_path);
                 return Err(e).with_context(|| format!("leak verify probe for {}", addr));
             }
         }
@@ -901,56 +955,39 @@ where
     }
 }
 
-fn rollback<O: NetOps>(ops: &O, state: &State, state_path: &Path, keep_dns_and_floor: bool) {
-    if keep_dns_and_floor {
-        // A failed reconnect ATTEMPT must not restore DNS or drop the
-        // floor: the client sleeps and retries, and between retries
-        // traffic would be in the clear. Undo only this attempt's routes
-        // and rewrite the DNS-only record. Full restore happens on stop,
-        // give-up or signal.
-        for prefix in &state.covering_installed {
-            let _ = ops.del_covering_route(prefix, &state.tun_name);
-        }
-        for relay in &state.host_routes_installed {
-            let _ = ops.del_host_route(*relay);
-        }
-        let mut dns_only = state.clone();
-        dns_only.covering_installed = Vec::new();
-        dns_only.host_routes_installed = Vec::new();
-        if let Err(e) = write_state(state_path, &dns_only) {
-            tracing::error!(
-                "failed to rewrite the DNS-only state record {}: {:#} — a crash now would leave tunnel DNS with no record",
-                state_path.display(),
-                e
-            );
-        }
-        return;
-    }
-    // DNS first when it was captured: a refused connect must never leave
-    // the system pointed at tunnel servers (that is a leak in the other
-    // direction — and breaks resolution once the routes are gone).
-    // An empty backup (failure before capture) makes restore a no-op.
-    if !state.dns_backup.entries.is_empty() {
-        let _ = ops.restore_dns(&state.dns_backup, &state.dns_we_set);
-    }
+/// Undo a failed connect ATTEMPT (first connect or reconnect alike):
+/// remove only this attempt's routes — they reference a tun device that is
+/// about to close — but KEEP the blocking floor and the tunnel DNS. The
+/// client sleeps and retries after every failure, and traffic between
+/// retries must stay blocked, not leak (the 2026-12-09 Lumberg run leaked
+/// DNS exactly through the first-connect retry gap, when a failed attempt
+/// used to drop the floor). The floor and DNS come out only on stop,
+/// give-up or signal — the loop-exit restore in main.rs — or via startup
+/// restore after a crash; both go through the state file, so a failed
+/// attempt rewrites it (routes-only cleared) and never deletes it.
+fn rollback<O: NetOps>(ops: &O, state: &State, state_path: &Path) {
     for prefix in &state.covering_installed {
         let _ = ops.del_covering_route(prefix, &state.tun_name);
     }
     for relay in &state.host_routes_installed {
         let _ = ops.del_host_route(*relay);
     }
-    // The floor comes out LAST and the state file is removed only AFTER it
-    // is gone: a crash between unlink and removal would leave the block
-    // installed with no record and the user offline until reboot.
-    if state.floor_installed {
-        let _ = ops.remove_floor();
-        if state.floor_token != 0 {
-            let _ = ops.release_floor(state.floor_token);
-        }
+    let mut held = state.clone();
+    held.covering_installed = Vec::new();
+    held.host_routes_installed = Vec::new();
+    if !held.floor_installed && held.dns_backup.entries.is_empty() {
+        // Nothing is held (the floor never went in and no DNS backup was
+        // captured): leave no record behind — there is nothing to restore.
+        let _ = std::fs::remove_file(state_path);
+        return;
     }
-    // A CONTROLLED rollback undoes everything: the crash-recovery file goes
-    // with it (it would otherwise describe an empty-but-present record).
-    let _ = std::fs::remove_file(state_path);
+    if let Err(e) = write_state(state_path, &held) {
+        tracing::error!(
+            "failed to rewrite the DNS-only state record {}: {:#} — a crash now would leave tunnel DNS with no record",
+            state_path.display(),
+            e
+        );
+    }
 }
 
 #[cfg(test)]
@@ -969,6 +1006,9 @@ mod tests {
         probe_via: Arc<Mutex<Option<bool>>>,
         dns_drifted: Arc<Mutex<bool>>,
         gateway6: Arc<Mutex<Option<Gateway>>>,
+        /// When true, v6 blackhole adds report AlreadyPresent (a leftover
+        /// discard route is already there) instead of Installed.
+        already_present_v6: Arc<Mutex<bool>>,
     }
 
     impl MockOps {
@@ -983,6 +1023,7 @@ mod tests {
                     ip: IpAddr::from([192, 168, 1, 1]),
                     iface: "en0".into(),
                 },
+                already_present_v6: Arc::new(Mutex::new(false)),
             }
         }
         fn record(&self, entry: &str) -> Result<()> {
@@ -1011,12 +1052,21 @@ mod tests {
         fn del_host_route(&self, relay: IpAddr) -> Result<()> {
             self.record(&format!("del_host {}", relay))
         }
-        fn add_covering_route(&self, prefix: &str, _: &str, blackhole: bool) -> Result<()> {
+        fn add_covering_route(
+            &self,
+            prefix: &str,
+            _: &str,
+            blackhole: bool,
+        ) -> Result<CoveringAdd> {
             self.record(&format!(
                 "add_cover {}{}",
                 prefix,
                 if blackhole { " blackhole" } else { "" }
-            ))
+            ))?;
+            if blackhole && *self.already_present_v6.lock().unwrap() {
+                return Ok(CoveringAdd::AlreadyPresent);
+            }
+            Ok(CoveringAdd::Installed)
         }
         fn del_covering_route(&self, prefix: &str, tun_name: &str) -> Result<()> {
             self.record(&format!("del_cover {} dev {}", prefix, tun_name))
@@ -1201,7 +1251,10 @@ mod tests {
     }
 
     #[test]
-    fn leak_verify_probe_mismatch_rolls_back() {
+    fn leak_verify_probe_mismatch_keeps_floor_and_dns() {
+        // A failed FIRST attempt rolls back only the attempt's routes: the
+        // floor and tunnel DNS stay up for the retry (fail closed), and the
+        // state file survives so stop/give-up/crash restore can undo them.
         let ops = MockOps::new();
         *ops.probe_via.lock().unwrap() = Some(false); // nothing resolves via the tun
         let dir = tempfile::tempdir().unwrap();
@@ -1211,9 +1264,8 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.to_string().contains("leak verify failed"), "{err}");
-        // Rolled back: DNS restored, routes deleted.
         let got = ops.entries();
-        assert!(got.contains(&"restore_dns".to_string()), "{:?}", got);
+        // The attempt's routes are rolled back ...
         assert!(
             got.contains(&"del_cover 0.0.0.0/1 dev utun5".to_string()),
             "{:?}",
@@ -1224,11 +1276,22 @@ mod tests {
             "{:?}",
             got
         );
-        assert!(!state.exists(), "no state file left behind");
+        // ... but the floor and DNS are KEPT for the retry.
+        assert!(!got.contains(&"restore_dns".to_string()), "{:?}", got);
+        assert!(!got.contains(&"remove_floor".to_string()), "{:?}", got);
+        assert!(
+            !got.iter().any(|c| c.starts_with("release_floor")),
+            "{:?}",
+            got
+        );
+        let st = read_state(&state, true).expect("state file kept for the retry");
+        assert!(st.floor_installed);
+        assert!(st.covering_installed.is_empty());
+        assert_eq!(st.dns_backup.entries.len(), 1);
     }
 
     #[test]
-    fn leak_verify_relay_via_tun_rolls_back() {
+    fn leak_verify_relay_via_tun_keeps_floor_and_dns() {
         let ops = MockOps::new();
         *ops.probe_via.lock().unwrap() = Some(true); // EVERYTHING resolves via the tun
         let dir = tempfile::tempdir().unwrap();
@@ -1239,7 +1302,9 @@ mod tests {
         };
         assert!(err.to_string().contains("leak verify failed"), "{err}");
         let got = ops.entries();
-        assert!(got.contains(&"restore_dns".to_string()), "{:?}", got);
+        assert!(!got.contains(&"restore_dns".to_string()), "{:?}", got);
+        assert!(!got.contains(&"remove_floor".to_string()), "{:?}", got);
+        assert!(state.exists(), "state file kept for the retry");
     }
 
     #[test]
@@ -1365,7 +1430,12 @@ mod tests {
             got
         );
         assert!(got.contains(&"restore_dns".to_string()), "{:?}", got);
-        assert!(!state_path.exists());
+        // The floor is KEPT for the retry: the state file survives with
+        // floor_installed so stop/give-up/crash restore can undo it.
+        assert!(!got.contains(&"remove_floor".to_string()), "{:?}", got);
+        let st = read_state(&state_path, true).expect("state file kept");
+        assert!(st.floor_installed);
+        assert!(st.covering_installed.is_empty());
     }
 
     #[test]
@@ -1526,5 +1596,147 @@ mod tests {
         assert_eq!(st.floor_token, 42);
         assert!(st.floor_installed);
         drop(guard);
+    }
+
+    #[test]
+    fn first_connect_floor_failure_leaves_no_state() {
+        // The floor itself never went in: nothing is held, so the failed
+        // attempt leaves no state file and nothing to hand to a retry.
+        let ops = MockOps::new();
+        ops.fail_next_op_named("install_floor");
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        assert!(apply_with_ops(cfg(), &state_path, ops.clone(), None).is_err());
+        let got = ops.entries();
+        assert!(!got.contains(&"remove_floor".to_string()), "{:?}", got);
+        assert!(!state_path.exists(), "nothing held — no state file");
+        assert!(carried_from_state_file_inner(&state_path, true).is_none());
+    }
+
+    #[test]
+    fn first_connect_failure_hands_floor_and_dns_to_the_retry() {
+        // The Lumberg fail-open: a failed FIRST connect used to drop the
+        // floor and DNS, so the retry slept with traffic in the clear (8 of
+        // the device run's own probes leaked to the router there). Now the
+        // failed attempt keeps both, the state file hands them to the
+        // retry, and the retry neither re-installs the floor (a second
+        // pfctl -E token would strand pf enabled) nor re-captures DNS.
+        let ops = MockOps::new();
+        *ops.probe_via.lock().unwrap() = Some(false);
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        assert!(apply_with_ops(cfg(), &state_path, ops.clone(), None).is_err());
+        {
+            let got = ops.entries();
+            assert!(!got.contains(&"remove_floor".to_string()), "{:?}", got);
+            assert!(!got.contains(&"restore_dns".to_string()), "{:?}", got);
+        }
+
+        let carried = carried_from_state_file_inner(&state_path, true)
+            .expect("a failed attempt leaves a carried record for the retry");
+        assert_eq!(carried.backup.entries.len(), 1);
+
+        // The retry, with the carried record, succeeds without touching the
+        // floor install or the DNS capture.
+        *ops.probe_via.lock().unwrap() = None;
+        let before = ops.entries().len();
+        let guard =
+            apply_with_ops(cfg(), &state_path, ops.clone(), Some(carried)).expect("retry applies");
+        let delta = &ops.entries()[before..];
+        assert!(
+            !delta.iter().any(|c| c.starts_with("install_floor")),
+            "{delta:?}"
+        );
+        assert!(
+            !delta.iter().any(|c| c.starts_with("capture_dns")),
+            "{delta:?}"
+        );
+        let st = read_state(&state_path, true).expect("state");
+        assert!(st.floor_installed);
+
+        // The final restore (stop) removes everything and the state file.
+        drop(guard);
+        let got = ops.entries();
+        assert!(got.contains(&"remove_floor".to_string()), "{:?}", got);
+        assert!(got.contains(&"restore_dns".to_string()), "{:?}", got);
+        assert!(!state_path.exists());
+    }
+
+    #[test]
+    fn retry_after_failure_before_capture_still_captures_dns() {
+        // First attempt fails AFTER the floor install but BEFORE the DNS
+        // capture: the retry gets a carried record with an EMPTY backup and
+        // must still capture — skipping it (a `carried.is_none()` gate)
+        // would set tunnel DNS with no backup to restore on stop.
+        let ops = MockOps::new();
+        ops.fail_next_op_named("add_cover");
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        assert!(apply_with_ops(cfg(), &state_path, ops.clone(), None).is_err());
+        let carried = carried_from_state_file_inner(&state_path, true)
+            .expect("the floor is held — a carried record exists");
+        assert!(carried.backup.entries.is_empty(), "failed before capture");
+
+        *ops.fail_on.lock().unwrap() = None; // disarm for the retry
+        let before = ops.entries().len();
+        let guard =
+            apply_with_ops(cfg(), &state_path, ops.clone(), Some(carried)).expect("retry applies");
+        let delta = &ops.entries()[before..];
+        assert!(
+            delta.iter().any(|c| c.starts_with("capture_dns")),
+            "{delta:?}"
+        );
+        assert!(
+            !delta.iter().any(|c| c.starts_with("install_floor")),
+            "{delta:?}"
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn v6_blackholes_recorded_and_removed_at_restore() {
+        // No v6 lease: ::/1 and 8000::/1 go in as blackholes, are recorded
+        // in the state file, and the final restore deletes them — the
+        // #52-era builds left them behind on Lumberg, and the delete path
+        // must cover the v6 pair like the v4 one.
+        let ops = MockOps::new();
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let guard = apply_with_ops(cfg(), &state_path, ops.clone(), None).expect("apply");
+        let st = read_state(&state_path, true).expect("state");
+        assert!(st.covering_installed.contains(&"::/1".to_string()));
+        assert!(st.covering_installed.contains(&"8000::/1".to_string()));
+        let before = ops.entries().len();
+        drop(guard);
+        let delta = &ops.entries()[before..];
+        assert!(
+            delta.contains(&"del_cover ::/1 dev utun5".to_string()),
+            "{delta:?}"
+        );
+        assert!(
+            delta.contains(&"del_cover 8000::/1 dev utun5".to_string()),
+            "{delta:?}"
+        );
+    }
+
+    #[test]
+    fn already_present_v6_blackhole_not_recorded_not_removed() {
+        // A leftover discard route (a crashed older client's) is used as
+        // the fail-closed cover but NOT adopted: it is not recorded in the
+        // state file and the final restore never deletes it.
+        let ops = MockOps::new();
+        *ops.already_present_v6.lock().unwrap() = true;
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let guard = apply_with_ops(cfg(), &state_path, ops.clone(), None).expect("apply");
+        let st = read_state(&state_path, true).expect("state");
+        assert_eq!(
+            st.covering_installed,
+            vec!["0.0.0.0/1".to_string(), "128.0.0.0/1".to_string()]
+        );
+        let before = ops.entries().len();
+        drop(guard);
+        let delta = &ops.entries()[before..];
+        assert!(!delta.iter().any(|c| c.contains("::/1")), "{delta:?}");
     }
 }

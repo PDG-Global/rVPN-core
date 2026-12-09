@@ -1289,6 +1289,23 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     }
                     Err(e) => {
                         error!("Failed to set up tunnel routes: {:#}", e);
+                        // The failed attempt KEPT the blocking floor (and
+                        // any captured DNS) for the retry — pick up its
+                        // record so the retry neither re-installs the floor
+                        // (a second pfctl -E token would strand pf enabled)
+                        // nor re-captures tunnel DNS as "original". The
+                        // loop-exit restore below puts everything back on
+                        // stop, give-up or signal.
+                        if let Some(c) = crate::unix::routes::carried_from_state_file(
+                            &crate::unix::routes::state_path(),
+                        ) {
+                            if dns_carried.is_none() {
+                                info!(
+                                    "the blocking floor and tunnel DNS stay up while route setup is retried — restored on stop or give-up"
+                                );
+                            }
+                            dns_carried = Some(c);
+                        }
                         reconnect_attempts += 1;
                         let delay = retry_delay(reconnect_attempts);
                         warn!(
@@ -1421,15 +1438,16 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     }
 
     // Unix: a loop exit WITHOUT a route guard but WITH a carried DNS
-    // record means a reconnect attempt failed and the retry never landed —
-    // DNS is still pointed at the tunnel and the blocking floor is still
-    // loaded. Restore from the state file (rewritten DNS-only by the
-    // failed attempt's rollback), so stopping during the gap never
-    // strands the block or the tunnel DNS across a reboot.
+    // record means a connect attempt (first connect or reconnect) failed
+    // and the retry never landed — DNS is still pointed at the tunnel and
+    // the blocking floor is still loaded. Restore from the state file
+    // (rewritten DNS+floor-only by the failed attempt's rollback), so
+    // stopping during the gap never strands the block or the tunnel DNS
+    // across a reboot.
     #[cfg(unix)]
     if unix_route_guard.is_none() && dns_carried.is_some() {
         tracing::warn!(
-            "exiting with DNS and the blocking floor still held from a failed reconnect — restoring"
+            "exiting with DNS and the blocking floor still held from a failed connect attempt — restoring"
         );
         #[cfg(target_os = "macos")]
         let restored_from_file = crate::unix::routes::restore_from_state_file(
@@ -1477,6 +1495,9 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     service_disconnect_if_held(service_blocks_held);
     info!("TUN mode shutdown complete");
     if let Some(e) = give_up_err {
+        error!(
+            "the VPN has stopped after too many failed attempts — traffic is no longer protected"
+        );
         return Err(e);
     }
     Ok(())

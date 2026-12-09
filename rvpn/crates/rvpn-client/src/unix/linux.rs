@@ -8,7 +8,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use super::routes::{DnsBackup, DnsEntry, Gateway, NetOps};
+use super::routes::{CoveringAdd, DnsBackup, DnsEntry, Gateway, NetOps};
 
 #[derive(Clone)]
 pub struct LinuxOps {
@@ -228,9 +228,36 @@ impl NetOps for LinuxOps {
         run(&argv).map(|_| ())
     }
 
-    fn add_covering_route(&self, prefix: &str, tun_name: &str, v6_blackhole: bool) -> Result<()> {
+    fn add_covering_route(
+        &self,
+        prefix: &str,
+        tun_name: &str,
+        v6_blackhole: bool,
+    ) -> Result<CoveringAdd> {
         if prefix.contains(':') {
             if v6_blackhole {
+                // A discard route may already be there (a crashed older
+                // client left one, or another VPN installed its own). When
+                // it discards, the fail-closed state we want is already in
+                // place: leave it and report AlreadyPresent so the caller
+                // never records it — a route we did not install is never
+                // adopted and never removed at restore (`ip route add`
+                // would fail "File exists" over it anyway). Any other
+                // existing route for the prefix means v6 is NOT covered:
+                // refuse.
+                if let Ok(out) = run(&[bin(IP_CANDIDATES)?, "-6", "route", "show", prefix]) {
+                    let first = out.split_whitespace().next().unwrap_or("");
+                    if !out.trim().is_empty() {
+                        if matches!(first, "blackhole" | "unreachable" | "prohibit") {
+                            return Ok(CoveringAdd::AlreadyPresent);
+                        }
+                        bail!(
+                            "IPv6 covering route {} already exists ({}) — refusing to connect",
+                            prefix,
+                            out.lines().next().unwrap_or("").trim()
+                        );
+                    }
+                }
                 run(&[
                     bin(IP_CANDIDATES)?,
                     "-6",
@@ -239,7 +266,7 @@ impl NetOps for LinuxOps {
                     "blackhole",
                     prefix,
                 ])
-                .map(|_| ())
+                .map(|_| CoveringAdd::Installed)
             } else {
                 run(&[
                     bin(IP_CANDIDATES)?,
@@ -250,10 +277,11 @@ impl NetOps for LinuxOps {
                     "dev",
                     tun_name,
                 ])
-                .map(|_| ())
+                .map(|_| CoveringAdd::Installed)
             }
         } else {
-            run(&[bin(IP_CANDIDATES)?, "route", "add", prefix, "dev", tun_name]).map(|_| ())
+            run(&[bin(IP_CANDIDATES)?, "route", "add", prefix, "dev", tun_name])
+                .map(|_| CoveringAdd::Installed)
         }
     }
 
@@ -261,12 +289,36 @@ impl NetOps for LinuxOps {
     /// <tun>`), so another VPN's identical /1 routes are untouched. The
     /// kernel treats a missing route as an error; a dead device already
     /// dropped its routes, so that is a no-op for us.
+    /// v6 exception: a discard route (blackhole/unreachable/prohibit) has
+    /// no `dev`, so the `dev <tun>` delete would never match the no-lease
+    /// covering routes — delete those by their discard form instead. The
+    /// caller only ever iterates routes WE recorded as installed.
     fn del_covering_route(&self, prefix: &str, tun_name: &str) -> Result<()> {
-        let mut argv: Vec<&str> = vec![bin(IP_CANDIDATES)?];
-        if prefix.contains(':') {
+        let ip = bin(IP_CANDIDATES)?;
+        let is_v6 = prefix.contains(':');
+        // A v6 discard route (blackhole/unreachable/prohibit) has no
+        // `dev`, so the `dev <tun>` delete below would never match it —
+        // delete those by their discard form instead. The caller only ever
+        // iterates routes WE recorded as installed.
+        let discard_kind: Option<String> = if is_v6 {
+            run(&[ip, "-6", "route", "show", prefix])
+                .ok()
+                .and_then(|out| {
+                    let first = out.split_whitespace().next()?.to_string();
+                    matches!(first.as_str(), "blackhole" | "unreachable" | "prohibit")
+                        .then_some(first)
+                })
+        } else {
+            None
+        };
+        let mut argv: Vec<&str> = vec![ip];
+        if is_v6 {
             argv.push("-6");
         }
-        argv.extend(["route", "delete", prefix, "dev", tun_name]);
+        match &discard_kind {
+            Some(kind) => argv.extend(["route", "delete", kind, prefix]),
+            None => argv.extend(["route", "delete", prefix, "dev", tun_name]),
+        }
         match run(&argv) {
             Ok(_) => Ok(()),
             Err(e) => {

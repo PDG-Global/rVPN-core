@@ -4,6 +4,23 @@ All notable changes to rVPN are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **macOS: fail-open gap between first-connect attempts closed.** When the
+  first connect failed partway (for example on a route probe error), the
+  client removed its blocking firewall rules before retrying, leaving
+  traffic unprotected in the gap. The block now stays in place through
+  every retry and is removed only on stop, give-up or signal; on give-up
+  the client exits with an error saying traffic is no longer protected.
+- **macOS: the IPv6 leak probe now passes the address family.** macOS
+  `route -n get` rejects a bare IPv6 address; the probe passes `-inet6`,
+  so route setup no longer retries forever on Macs.
+- **macOS/Linux: the IPv6 discard routes are cleaned up.** The
+  no-IPv6-lease covering routes (`::/1` and `8000::/1` blackholes) are
+  recorded in the recovery state and removed on stop, give-up and crash
+  restore; a discard route the client did not install is left in place
+  and never adopted.
+
 ## [1.4.0] — 2026-12-03
 
 ### Added
