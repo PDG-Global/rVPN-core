@@ -98,6 +98,12 @@ fn filter_pfctl_stderr(stderr: &str) -> String {
             warning_continuations_left = 2;
             continue;
         }
+        // Loading rules while pf is DISABLED always prints this pair
+        // (no ALTQ in the XNU kernel): informational, not a failure —
+        // recorded live on a pf-disabled Mac during the #67 device run.
+        if trimmed == "No ALTQ support in kernel" || trimmed == "ALTQ related functions disabled" {
+            continue;
+        }
         if !trimmed.is_empty() {
             kept.push(trimmed);
         }
@@ -659,6 +665,20 @@ unexpected next line
         assert_eq!(
             filter_pfctl_stderr(truncated).trim(),
             "unexpected next line"
+        );
+        // pf disabled: the ALTQ pair (real bytes from the #67 device
+        // run, 2026-12-09) strips clean; anything else still fails.
+        let altq = "No ALTQ support in kernel
+ALTQ related functions disabled
+";
+        assert_eq!(filter_pfctl_stderr(altq).trim(), "");
+        let altq_plus_error = "No ALTQ support in kernel
+ALTQ related functions disabled
+stdin:1: syntax error
+";
+        assert_eq!(
+            filter_pfctl_stderr(altq_plus_error).trim(),
+            "stdin:1: syntax error"
         );
     }
 
