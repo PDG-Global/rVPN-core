@@ -69,7 +69,7 @@ use std::process::id as process_id;
 
 use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
-use tracing::{error, info, warn, Level};
+use tracing::{Level, error, info, warn};
 use tracing_subscriber::FmtSubscriber;
 
 use config::ClientConfig;
@@ -174,35 +174,91 @@ const BUILTIN_DNS: [std::net::IpAddr; 2] = [
 /// Keep only usable pushed resolvers (Thomas's #66 requirement): IP
 /// literals that are not loopback, link-local, multicast or unspecified,
 /// at most MAX_PUSHED_DNS entries.
-fn filter_pushed_dns(pushed: &[std::net::IpAddr]) -> Vec<std::net::IpAddr> {
+/// True when a v4 address is private (RFC1918) or CGNAT (100.64.0.0/10).
+fn is_private_v4(v4: &std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 10
+        || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 100 && o[1] >= 64 && o[1] <= 127)
+}
+
+/// True when `a` is inside the (network, prefix) subnet.
+fn v4_in_subnet(a: &std::net::Ipv4Addr, net: &std::net::Ipv4Addr, prefix: u8) -> bool {
+    if prefix == 0 {
+        return true;
+    }
+    let mask: u32 = if prefix >= 32 {
+        !0
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    (u32::from(*a) & mask) == (u32::from(*net) & mask)
+}
+
+/// Keep only usable pushed resolvers: IP literals that are not loopback,
+/// link-local, multicast or unspecified, at most MAX_PUSHED_DNS entries.
+/// Private/LAN addresses (RFC1918, CGNAT, ULA) are accepted only inside
+/// the tunnel subnet the server assigned — a LAN route is more specific
+/// than the tunnel's covering routes, so a pushed `192.168.1.1` would
+/// otherwise resolve on the user's physical LAN (off-tunnel leak and a
+/// redirect to a LAN host). IPv6 is dropped when the tunnel has no v6
+/// lease: the blackhole covering routes make it fail closed, but a dead
+/// resolver is worse than none.
+fn filter_pushed_dns(
+    pushed: &[std::net::IpAddr],
+    tunnel_v4: Option<(std::net::Ipv4Addr, u8)>,
+    has_v6: bool,
+) -> Vec<std::net::IpAddr> {
     pushed
         .iter()
         .copied()
         .filter(|ip| match ip {
             std::net::IpAddr::V4(v4) => {
-                !v4.is_loopback()
-                    && !v4.is_link_local()
-                    && !v4.is_multicast()
-                    && !v4.is_unspecified()
+                if v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_multicast()
+                    || v4.is_unspecified()
+                {
+                    return false;
+                }
+                if is_private_v4(v4) {
+                    return match tunnel_v4 {
+                        Some((net, prefix)) => v4_in_subnet(v4, &net, prefix),
+                        None => false, // no lease yet: no private resolvers
+                    };
+                }
+                true
             }
             std::net::IpAddr::V6(v6) => {
+                if !has_v6 {
+                    return false; // v4-only tunnel: no v6 resolver
+                }
                 !v6.is_loopback()
                     && !v6.is_unicast_link_local()
                     && !v6.is_multicast()
                     && !v6.is_unspecified()
+                    && (v6.segments()[0] & 0xfe00) != 0xfc00 // not ULA fc00::/7
             }
         })
         .take(MAX_PUSHED_DNS)
         .collect()
 }
-
 /// Effective DNS for the tunnel: the client's own `[tun].dns_servers`
 /// always wins when set (public #66); otherwise the filtered server push;
 /// otherwise the built-in fallback. Logs which source is in effect so a
 /// user can tell who picked their resolver.
+/// Effective DNS for the tunnel: the client's own `[tun].dns_servers`
+/// always wins when set (public #66); otherwise the filtered server push;
+/// otherwise the built-in fallback. Logs which source is in effect so a
+/// user can tell who picked their resolver. `tunnel_v4` is the (network,
+/// prefix) of the server-assigned lease (needed to judge private
+/// resolvers); `has_v6` is the v6 lease state (v4-only today).
 fn effective_dns_servers(
     client: &[String],
     pushed: Option<&[std::net::IpAddr]>,
+    tunnel_v4: Option<(std::net::Ipv4Addr, u8)>,
+    has_v6: bool,
 ) -> Vec<std::net::IpAddr> {
     let client_parsed: Vec<std::net::IpAddr> =
         client.iter().filter_map(|s| s.parse().ok()).collect();
@@ -213,14 +269,14 @@ fn effective_dns_servers(
         );
         return client_parsed;
     }
+    if !client.is_empty() {
+        warn!("client [tun].dns_servers has no parseable IP literals; ignoring it");
+    }
     if let Some(p) = pushed {
-        let filtered = filter_pushed_dns(p);
+        let filtered = filter_pushed_dns(p, tunnel_v4, has_v6);
         if !filtered.is_empty() {
             if filtered.len() != p.len() {
-                warn!(
-                    "{} pushed DNS servers dropped (not usable literals or over cap)",
-                    p.len() - filtered.len()
-                );
+                warn!("{} pushed DNS servers dropped (not usable literals, off-tunnel LAN, or over cap)", p.len() - filtered.len());
             }
             info!("DNS source: server push ({} servers)", filtered.len());
             return filtered;
@@ -232,7 +288,6 @@ fn effective_dns_servers(
     );
     BUILTIN_DNS.to_vec()
 }
-
 #[tokio::main]
 async fn main() -> Result<()> {
     // Release builds panic=abort: the panic hook is the last chance to
@@ -941,6 +996,14 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             )
         };
 
+        // The lease is a /24 today; the tunnel v4 subnet judges whether a
+        // pushed private resolver is inside the tunnel. No v6 lease.
+        let tunnel_v4: Option<(std::net::Ipv4Addr, u8)> = virtual_ip.map(|ip| {
+            let net = std::net::Ipv4Addr::from(u32::from(ip) & 0xffffff00u32);
+            (net, 24u8)
+        });
+        let has_v6_lease = false; // VirtualIp sends ipv6: None today
+
         // Build the IP CIDR string from the server-assigned IP
         let ip_cidr = match virtual_ip {
             Some(ip) => {
@@ -1242,8 +1305,12 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         // reconnect, shutdown) everything is restored.
         #[cfg(windows)]
         let _route_guard = {
-            let dns_servers =
-                effective_dns_servers(&tun_config.dns_servers, pushed_dns_servers.as_deref());
+            let dns_servers = effective_dns_servers(
+                &tun_config.dns_servers,
+                pushed_dns_servers.as_deref(),
+                tunnel_v4,
+                has_v6_lease,
+            );
             if dns_servers.is_empty() {
                 warn!("no usable DNS servers; adapter DNS left unchanged");
             }
@@ -1355,8 +1422,12 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     );
                     dns_carried = Some(old.replace_for_reconnect());
                 }
-                let dns_servers =
-                    effective_dns_servers(&tun_config.dns_servers, pushed_dns_servers.as_deref());
+                let dns_servers = effective_dns_servers(
+                    &tun_config.dns_servers,
+                    pushed_dns_servers.as_deref(),
+                    tunnel_v4,
+                    has_v6_lease,
+                );
                 let cfg = crate::unix::routes::RouteConfig {
                     relay_addrs: relay_addrs.clone(),
                     tun_name: tun_name.clone(),
@@ -1863,7 +1934,7 @@ fn parse_server_url(url: &str) -> (String, u16, String) {
 
 /// Generate a new identity key
 fn keygen(output: PathBuf) -> Result<()> {
-    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
     use rvpn_core::crypto::IdentityKey;
 
     let identity = IdentityKey::generate();
@@ -2100,29 +2171,28 @@ mod tests {
     #[test]
     fn pushed_dns_filter_drops_unusable_literals() {
         let pushed = vec![
-            v4(127, 0, 0, 53),                                             // loopback
-            v4(169, 254, 1, 1),                                            // link-local
-            v4(224, 0, 0, 251),                                            // multicast
-            v4(0, 0, 0, 0),                                                // unspecified
-            std::net::IpAddr::V6("::1".parse().unwrap()),                  // v6 loopback
-            std::net::IpAddr::V6("fe80::1".parse().unwrap()),              // v6 link-local
-            std::net::IpAddr::V6("ff02::1".parse().unwrap()),              // v6 multicast
-            std::net::IpAddr::V6("::".parse().unwrap()),                   // v6 unspecified
-            v4(9, 9, 9, 9),                                                // usable
-            std::net::IpAddr::V6("2001:4860:4860::8888".parse().unwrap()), // usable
+            v4(127, 0, 0, 53),                                // loopback
+            v4(169, 254, 1, 1),                               // link-local
+            v4(224, 0, 0, 251),                               // multicast
+            v4(0, 0, 0, 0),                                   // unspecified
+            std::net::IpAddr::V6("::1".parse().unwrap()),     // v6 loopback
+            std::net::IpAddr::V6("fe80::1".parse().unwrap()), // v6 link-local
+            std::net::IpAddr::V6("ff02::1".parse().unwrap()), // v6 multicast
+            std::net::IpAddr::V6("::".parse().unwrap()),      // v6 unspecified
+            v4(9, 9, 9, 9),                                   // usable
         ];
-        let out = filter_pushed_dns(&pushed);
+        let out = filter_pushed_dns(&pushed, None, false);
         assert_eq!(
             out,
-            vec![v4(9, 9, 9, 9), "2001:4860:4860::8888".parse().unwrap()],
-            "only usable literals survive, order kept"
+            vec![v4(9, 9, 9, 9)],
+            "only usable v4 literals survive on a v4-only tunnel"
         );
     }
 
     #[test]
     fn pushed_dns_filter_caps_at_four() {
-        let pushed: Vec<_> = (1u8..=8).map(|n| v4(10, 0, 0, n)).collect();
-        let out = filter_pushed_dns(&pushed);
+        let pushed: Vec<_> = (1u8..=8).map(|n| v4(203, 0, 113, n)).collect();
+        let out = filter_pushed_dns(&pushed, None, false);
         assert_eq!(out.len(), MAX_PUSHED_DNS, "capped at the push cap");
         assert_eq!(
             out,
@@ -2135,7 +2205,7 @@ mod tests {
     fn effective_dns_client_config_always_wins() {
         let client = vec!["1.0.0.1".to_string(), "9.9.9.9".to_string()];
         let pushed = vec![v4(8, 8, 4, 4)];
-        let out = effective_dns_servers(&client, Some(&pushed));
+        let out = effective_dns_servers(&client, Some(&pushed), None, false);
         assert_eq!(
             out,
             vec![v4(1, 0, 0, 1), v4(9, 9, 9, 9)],
@@ -2146,24 +2216,76 @@ mod tests {
     #[test]
     fn effective_dns_push_fills_unset_client() {
         let pushed = vec![v4(8, 8, 4, 4)];
-        let out = effective_dns_servers(&[], Some(&pushed));
+        let out = effective_dns_servers(&[], Some(&pushed), None, false);
         assert_eq!(out, pushed, "empty client config honors the push");
     }
 
     #[test]
     fn effective_dns_builtin_when_no_client_no_push() {
-        assert_eq!(effective_dns_servers(&[], None), BUILTIN_DNS.to_vec());
         assert_eq!(
-            effective_dns_servers(&[], Some(&[])),
+            effective_dns_servers(&[], None, None, false),
+            BUILTIN_DNS.to_vec()
+        );
+        assert_eq!(
+            effective_dns_servers(&[], Some(&[]), None, false),
             BUILTIN_DNS.to_vec(),
             "empty push falls back too"
         );
         // Only-unusable push falls back.
         let bad = vec![v4(127, 0, 0, 53)];
-        assert_eq!(effective_dns_servers(&[], Some(&bad)), BUILTIN_DNS.to_vec());
+        assert_eq!(
+            effective_dns_servers(&[], Some(&bad), None, false),
+            BUILTIN_DNS.to_vec()
+        );
     }
 
-    use super::*;
+    #[test]
+    fn pushed_private_rejected_unless_inside_tunnel_subnet() {
+        let tun = Some((std::net::Ipv4Addr::new(10, 200, 0, 0), 24));
+        let pushed = vec![
+            v4(10, 200, 0, 2),  // inside tunnel subnet: allowed
+            v4(192, 168, 1, 1), // LAN: rejected (more specific than /1s)
+            v4(10, 0, 5, 1),    // RFC1918 outside tunnel: rejected
+            v4(172, 16, 0, 1),  // RFC1918 outside tunnel: rejected
+            v4(100, 64, 0, 1),  // CGNAT outside tunnel: rejected
+            v4(9, 9, 9, 9),     // public: allowed
+        ];
+        let out = filter_pushed_dns(&pushed, tun, false);
+        assert_eq!(
+            out,
+            vec![v4(10, 200, 0, 2), v4(9, 9, 9, 9)],
+            "private allowed only inside the tunnel subnet"
+        );
+        // No lease yet: every private resolver is rejected.
+        let out2 = filter_pushed_dns(&pushed, None, false);
+        assert_eq!(out2, vec![v4(9, 9, 9, 9)], "no lease: all private rejected");
+    }
+
+    #[test]
+    fn pushed_v6_dropped_on_v4_only_tunnel() {
+        let pushed = vec![
+            std::net::IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+            v4(9, 9, 9, 9),
+        ];
+        let out = filter_pushed_dns(&pushed, None, false);
+        assert_eq!(out, vec![v4(9, 9, 9, 9)], "v6 dropped on a v4-only tunnel");
+        // With a v6 lease a global v6 resolver survives, ULA does not.
+        let out2 = filter_pushed_dns(
+            &[
+                std::net::IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+                std::net::IpAddr::V6("fd00::1".parse().unwrap()),
+            ],
+            None,
+            true,
+        );
+        assert_eq!(
+            out2,
+            vec![std::net::IpAddr::V6(
+                "2001:4860:4860::8888".parse().unwrap()
+            )],
+            "global v6 survives with a v6 lease, ULA is dropped"
+        );
+    }
 
     /// Retry delays must grow exponentially up to the cap, with jitter
     /// staying within ±20% and never collapsing to zero, so a deterministic

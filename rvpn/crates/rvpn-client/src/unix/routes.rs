@@ -1354,6 +1354,38 @@ mod tests {
         assert!(!state.exists(), "state file removed after restore");
     }
 
+    /// Every DNS resolver rides the tunnel: the two /1 covering routes
+    /// span the whole v4 space, so a resolver address can never match a
+    /// more specific route than the tunnel's. (The desktop client is
+    /// full-tunnel only — there is no split-route path; the #66 review
+    /// pinned this invariant explicitly.)
+    #[test]
+    fn every_resolver_is_covered_by_the_tunnel_routes() {
+        fn in_prefix(a: std::net::Ipv4Addr, net: std::net::Ipv4Addr, prefix: u8) -> bool {
+            let mask: u32 = if prefix >= 32 {
+                !0
+            } else {
+                !0u32 << (32 - prefix)
+            };
+            (u32::from(a) & mask) == (u32::from(net) & mask)
+        }
+        assert_eq!(
+            V4_COVERING,
+            ["0.0.0.0/1", "128.0.0.0/1"],
+            "covering set spans the whole v4 space"
+        );
+        let c = cfg();
+        assert!(!c.dns_servers.is_empty());
+        for server in &c.dns_servers {
+            if let std::net::IpAddr::V4(v4) = server {
+                let covered = V4_COVERING.iter().any(|p| {
+                    let (net, prefix) = p.split_once('/').unwrap();
+                    in_prefix(*v4, net.parse().unwrap(), prefix.parse().unwrap())
+                });
+                assert!(covered, "resolver {server} is covered by the tunnel routes");
+            }
+        }
+    }
     #[test]
     fn pre_floor_persists_intent_before_install_and_token_after() {
         let ops = MockOps::new();

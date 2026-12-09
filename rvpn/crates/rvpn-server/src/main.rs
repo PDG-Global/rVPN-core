@@ -132,6 +132,7 @@ async fn run_server(mut config: ServerConfig) -> Result<()> {
     let (advertised, legacy_used) = rvpn_server::config::advertised_dns_servers(
         &config.tun.dns_servers,
         &config.network.dns_servers,
+        &config.tun.tun_ip,
     );
     if legacy_used {
         warn!(

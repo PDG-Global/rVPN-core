@@ -376,31 +376,91 @@ const BUILTIN_DNS: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::n
 /// Resolvers must be usable IP literals — loopback, link-local,
 /// multicast and unspecified are rejected — and the list is capped.
 /// Returns the list and whether the legacy field supplied it.
+/// True when a v4 address is private (RFC1918) or CGNAT (100.64.0.0/10).
+fn is_private_v4(v4: &std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 10
+        || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 100 && o[1] >= 64 && o[1] <= 127)
+}
+
+/// True when `a` is inside the (network, prefix) subnet.
+fn v4_in_subnet(a: &std::net::Ipv4Addr, net: &std::net::Ipv4Addr, prefix: u8) -> bool {
+    if prefix == 0 {
+        return true;
+    }
+    let mask: u32 = if prefix >= 32 {
+        !0
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    (u32::from(*a) & mask) == (u32::from(*net) & mask)
+}
+
+/// Parse "10.200.0.1/24" into (network, prefix); None on any parse error
+/// (fail closed: no private resolvers are then advertised).
+fn parse_tun_subnet(cidr: &str) -> Option<(std::net::Ipv4Addr, u8)> {
+    let (ip_s, prefix_s) = cidr.split_once('/')?;
+    let ip: std::net::Ipv4Addr = ip_s.parse().ok()?;
+    let prefix: u8 = prefix_s.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let mask: u32 = if prefix == 0 {
+        0
+    } else if prefix >= 32 {
+        !0
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    let net = std::net::Ipv4Addr::from(u32::from(ip) & mask);
+    Some((net, prefix))
+}
+
+/// DNS servers advertised to clients in the VirtualIp assignment
+/// (public #66): `[server.tun].dns_servers` when set; otherwise the
+/// legacy `[server.network].dns_servers` (kept for backward
+/// compatibility — that field used to be the only place to say this and
+/// existing configs rely on it); otherwise the built-in fallback.
+/// Resolvers must be usable IP literals — loopback, link-local,
+/// multicast and unspecified are rejected — and private/LAN addresses
+/// (RFC1918, CGNAT, ULA) are accepted only inside the server's own TUN
+/// subnet (the gateway/DNS proxy the client can actually reach through
+/// the tunnel). IPv6 is dropped: the lease is IPv4-only. The list is
+/// capped. Returns the list and whether the legacy field supplied it.
 pub fn advertised_dns_servers(
     tun_dns: &[std::net::IpAddr],
     legacy_dns: &[String],
+    tun_cidr: &str,
 ) -> (Vec<std::net::IpAddr>, bool) {
-    fn usable(ip: &std::net::IpAddr) -> bool {
+    let subnet = parse_tun_subnet(tun_cidr);
+    fn usable(ip: &std::net::IpAddr, subnet: &Option<(std::net::Ipv4Addr, u8)>) -> bool {
         match ip {
             std::net::IpAddr::V4(v4) => {
-                !v4.is_loopback()
-                    && !v4.is_link_local()
-                    && !v4.is_multicast()
-                    && !v4.is_unspecified()
+                if v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_multicast()
+                    || v4.is_unspecified()
+                {
+                    return false;
+                }
+                if is_private_v4(v4) {
+                    return match subnet {
+                        Some((net, prefix)) => v4_in_subnet(v4, net, *prefix),
+                        None => false,
+                    };
+                }
+                true
             }
-            std::net::IpAddr::V6(v6) => {
-                !v6.is_loopback()
-                    && !v6.is_unicast_link_local()
-                    && !v6.is_multicast()
-                    && !v6.is_unspecified()
-            }
+            std::net::IpAddr::V6(_) => false, // IPv4-only lease: never advertise v6
         }
     }
     if !tun_dns.is_empty() {
         let out: Vec<std::net::IpAddr> = tun_dns
             .iter()
             .copied()
-            .filter(usable)
+            .filter(|ip| usable(ip, &subnet))
             .take(MAX_ADVERTISED_DNS)
             .collect();
         return (out, false);
@@ -408,7 +468,7 @@ pub fn advertised_dns_servers(
     let legacy: Vec<std::net::IpAddr> = legacy_dns
         .iter()
         .filter_map(|s| s.parse().ok())
-        .filter(usable)
+        .filter(|ip| usable(ip, &subnet))
         .take(MAX_ADVERTISED_DNS)
         .collect();
     if !legacy.is_empty() {
@@ -416,7 +476,6 @@ pub fn advertised_dns_servers(
     }
     (vec![BUILTIN_DNS], false)
 }
-
 impl Default for TunNetworkConfig {
     fn default() -> Self {
         Self {
@@ -513,7 +572,7 @@ mod tests {
     fn advertised_dns_tun_list_wins() {
         let tun = vec![v4(9, 9, 9, 9)];
         let legacy = vec!["8.8.8.8".to_string()];
-        let (out, legacy_used) = advertised_dns_servers(&tun, &legacy);
+        let (out, legacy_used) = advertised_dns_servers(&tun, &legacy, "10.200.0.1/24");
         assert_eq!(out, tun);
         assert!(!legacy_used, "tun list wins, legacy not used");
     }
@@ -521,14 +580,14 @@ mod tests {
     #[test]
     fn advertised_dns_legacy_feeds_when_tun_unset() {
         let legacy = vec!["8.8.8.8".to_string(), "8.8.4.4".to_string()];
-        let (out, legacy_used) = advertised_dns_servers(&[], &legacy);
+        let (out, legacy_used) = advertised_dns_servers(&[], &legacy, "10.200.0.1/24");
         assert_eq!(out, vec![v4(8, 8, 8, 8), v4(8, 8, 4, 4)]);
         assert!(legacy_used, "legacy field feeds the advertisement");
     }
 
     #[test]
     fn advertised_dns_fallback_when_both_unset() {
-        let (out, legacy_used) = advertised_dns_servers(&[], &[]);
+        let (out, legacy_used) = advertised_dns_servers(&[], &[], "10.200.0.1/24");
         assert_eq!(out, vec![BUILTIN_DNS]);
         assert!(!legacy_used);
     }
@@ -537,18 +596,39 @@ mod tests {
     fn advertised_dns_filters_unusable_and_caps() {
         let tun: Vec<_> = vec![
             v4(127, 0, 0, 53), // loopback: dropped
-            v4(10, 0, 0, 1),
-            v4(10, 0, 0, 2),
-            v4(10, 0, 0, 3),
-            v4(10, 0, 0, 4),
-            v4(10, 0, 0, 5),
+            v4(203, 0, 113, 1),
+            v4(203, 0, 113, 2),
+            v4(203, 0, 113, 3),
+            v4(203, 0, 113, 4),
+            v4(203, 0, 113, 5),
         ];
-        let (out, _) = advertised_dns_servers(&tun, &[]);
+        let (out, _) = advertised_dns_servers(&tun, &[], "10.200.0.1/24");
         assert_eq!(out.len(), MAX_ADVERTISED_DNS, "capped");
         assert!(!out.contains(&v4(127, 0, 0, 53)), "loopback rejected");
         let legacy = vec!["127.0.0.53".to_string(), "not-an-ip".to_string()];
-        let (out2, _) = advertised_dns_servers(&[], &legacy);
+        let (out2, _) = advertised_dns_servers(&[], &legacy, "10.200.0.1/24");
         assert_eq!(out2, vec![BUILTIN_DNS], "unusable legacy strings fall back");
+    }
+
+    #[test]
+    fn advertised_dns_private_only_inside_tun_subnet() {
+        let tun = vec![
+            v4(10, 200, 0, 2),  // inside TUN subnet (10.200.0.0/24): allowed
+            v4(192, 168, 1, 1), // LAN: rejected
+            v4(10, 0, 5, 1),    // RFC1918 outside subnet: rejected
+            v4(100, 64, 0, 1),  // CGNAT outside subnet: rejected
+            v4(9, 9, 9, 9),     // public: allowed
+            std::net::IpAddr::V6("2001:4860:4860::8888".parse().unwrap()), // v6: dropped (v4-only lease)
+        ];
+        let (out, _) = advertised_dns_servers(&tun, &[], "10.200.0.1/24");
+        assert_eq!(
+            out,
+            vec![v4(10, 200, 0, 2), v4(9, 9, 9, 9)],
+            "private allowed only inside the TUN subnet, v6 dropped"
+        );
+        // Unparsable TUN CIDR: fail closed — no private resolvers.
+        let (out2, _) = advertised_dns_servers(&tun, &[], "garbage");
+        assert_eq!(out2, vec![v4(9, 9, 9, 9)], "bad CIDR rejects all private");
     }
 
     use super::ServerConfig;

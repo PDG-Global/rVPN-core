@@ -30,6 +30,17 @@ All notable changes to rVPN are documented in this file.
   restore; a discard route the client did not install is left in place
   and never adopted.
 
+- The client now honors the DNS resolvers the server advertises in the
+  VirtualIp assignment when its own [tun].dns_servers is unset (client
+  config always wins; otherwise a built-in fallback applies). Pushed
+  resolvers must be usable IP literals, are capped at 4, and private or
+  LAN addresses are accepted only inside the tunnel subnet. The legacy
+  [server.network].dns_servers now feeds the advertisement when
+  [server.tun].dns_servers is unset (deprecated; a startup warning says
+  so). Behavior change: a client with [tun].dns_servers unset now uses
+  the server's advertised list (default 8.8.8.8) instead of its own
+  built-in default (1.1.1.1 + 8.8.8.8).
+
 ## [1.4.0] — 2026-12-03
 
 ### Added
