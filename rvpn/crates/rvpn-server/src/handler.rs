@@ -4403,6 +4403,9 @@ impl DnsUpstream {
         opts.timeout = Duration::from_secs(2);
         opts.attempts = 1; // no retries against a failing resolver
         opts.cache_size = 0; // the handler caches; caching here wastes memory
+                             // A and AAAA in parallel, A ordered first (M1): the default
+                             // strategy queries the second family only when the first is empty.
+        opts.ip_strategy = hickory_resolver::config::LookupIpStrategy::Ipv4AndIpv6;
         Resolver::builder_with_config(config, TokioRuntimeProvider::default())
             .with_options(opts)
             .build()
@@ -4439,10 +4442,27 @@ impl DnsUpstream {
         };
         match resolver.lookup_ip(domain).await {
             Ok(ips) => Ok(ips.iter().map(|ip| SocketAddr::new(ip, 0)).collect()),
-            // A definitive empty answer IS an answer: return empty,
-            // never try another resolver or the host.
-            Err(e) if e.is_no_records_found() => Ok(Vec::new()),
-            Err(e) => Err(anyhow::Error::from(e)).context("all configured resolvers failed"),
+            Err(e) => {
+                // Thomas: only NXDOMAIN and NOERROR/NODATA are definitive
+                // empty answers. SERVFAIL/REFUSED must NOT count — hickory
+                // already retried them against the next resolver, so
+                // reaching here with anything else means all failed.
+                use hickory_resolver::net::{DnsError, NetError};
+                let definitive = matches!(
+                    &e,
+                    NetError::Dns(DnsError::NoRecordsFound(no_records))
+                        if matches!(
+                            no_records.response_code,
+                            hickory_proto::op::ResponseCode::NoError
+                                | hickory_proto::op::ResponseCode::NXDomain
+                        )
+                );
+                if definitive {
+                    Ok(Vec::new())
+                } else {
+                    Err(anyhow::Error::from(e)).context("all configured resolvers failed")
+                }
+            }
         }
     }
 }
@@ -5879,6 +5899,29 @@ mod dns_upstream_tests {
     /// A mock UDP resolver that answers the two round trips a lookup
     /// makes (A and AAAA): an A record for example.com's A query,
     /// NODATA for anything else.
+    /// Records the query names it receives when `seen` is given.
+    async fn mock_resolver_recording(
+        port: u16,
+        answer: std::net::Ipv4Addr,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let socket = tokio::net::UdpSocket::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        for _ in 0..2 {
+            let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+            let req: Message =
+                hickory_proto::serialize::binary::BinDecodable::from_bytes(&buf[..n]).unwrap();
+            seen.lock().unwrap().push(req.queries[0].name().to_ascii());
+            let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+            resp.metadata.response_code = ResponseCode::NoError;
+            resp.queries = req.queries.clone();
+            let bytes = resp.to_bytes().unwrap();
+            socket.send_to(&bytes, peer).await.unwrap();
+        }
+        let _ = answer;
+    }
     async fn mock_resolver(port: u16, answer: std::net::Ipv4Addr) {
         let socket = tokio::net::UdpSocket::bind(("127.0.0.1", port))
             .await
@@ -5956,6 +5999,56 @@ mod dns_upstream_tests {
             assert!(out.is_empty(), "NODATA returns empty, no fall-through");
         };
         tokio::join!(server, client);
+    }
+
+    /// Thomas's rule 1: SERVFAIL is a resolver failure, never an answer.
+    #[tokio::test]
+    async fn servfail_is_never_treated_as_an_answer() {
+        let server = async {
+            let socket = tokio::net::UdpSocket::bind(("127.0.0.1", 53967))
+                .await
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            // A and AAAA both get SERVFAIL.
+            for _ in 0..2 {
+                let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+                let req: Message =
+                    hickory_proto::serialize::binary::BinDecodable::from_bytes(&buf[..n]).unwrap();
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.response_code = ResponseCode::ServFail;
+                resp.queries = req.queries.clone();
+                let bytes = resp.to_bytes().unwrap();
+                socket.send_to(&bytes, peer).await.unwrap();
+            }
+        };
+        let client = async {
+            let up = DnsUpstream::for_test(vec![v4(127, 0, 0, 1)], 53967);
+            let err = up.lookup("example.com").await.unwrap_err();
+            assert!(
+                err.to_string().contains("all configured resolvers failed"),
+                "SERVFAIL is a failure, not an empty answer: {err}"
+            );
+        };
+        tokio::join!(server, client);
+    }
+
+    /// Thomas: no search domains — a bare name goes out as the bare FQDN,
+    /// never with a host search suffix appended.
+    #[tokio::test]
+    async fn bare_name_is_queried_as_is() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server =
+            mock_resolver_recording(53966, std::net::Ipv4Addr::new(192, 0, 2, 1), seen.clone());
+        let client = async {
+            let up = DnsUpstream::for_test(vec![v4(127, 0, 0, 1)], 53966);
+            let _ = up.lookup("intranet").await;
+        };
+        tokio::join!(server, client);
+        let names = seen.lock().unwrap();
+        assert!(!names.is_empty());
+        for n in names.iter() {
+            assert_eq!(n, "intranet.", "no search suffix appended");
+        }
     }
 
     /// B1 (Maya): server_dns_setup is main's exact wiring order — the

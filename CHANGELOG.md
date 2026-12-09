@@ -42,8 +42,11 @@ All notable changes to rVPN are documented in this file.
   so). Tunneled DNS queries to the server's /dns endpoint — and relay
   and CONNECT target hostnames — are now resolved through its
   configured dns_servers via hickory-resolver (random txids, source
-  and question checks, TCP fallback on truncation, A+AAAA in parallel,
-  dead resolvers demoted by query statistics; host resolver when
+  and question checks, TCP fallback on truncation, A+AAAA truly in
+  parallel, dead resolvers demoted by query statistics; SERVFAIL and
+  REFUSED are failures, never answers — only NXDOMAIN and NODATA are
+  definitive; bare names are queried as-is with no search suffix; host
+  resolver when
   unset; a configured resolver that fails never silently falls back to
   it). The server-side upstream is built from the raw operator config
   before the client-filtered advertisement replaces tun.dns_servers.
