@@ -369,7 +369,8 @@ pub struct TunNetworkConfig {
 const MAX_ADVERTISED_DNS: usize = 4;
 /// Built-in fallback when neither `[server.tun].dns_servers` nor the
 /// legacy `[server.network].dns_servers` supplies a resolver.
-const BUILTIN_DNS: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8));
+pub(crate) const BUILTIN_DNS: std::net::IpAddr =
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8));
 
 /// DNS servers advertised to clients in the VirtualIp assignment
 /// (public #66): `[server.tun].dns_servers` when set; otherwise the

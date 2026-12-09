@@ -137,10 +137,18 @@ async fn run_server(mut config: ServerConfig) -> Result<()> {
     // still means the host resolver server-side.
     let (upstream, upstream_source, legacy_used) =
         rvpn_server::handler::server_dns_setup(&mut config);
-    info!(
-        "DNS resolver source for server-side lookups: {}",
-        upstream_source
-    );
+    if upstream.is_host_fallback() {
+        info!(
+            "DNS resolver source for server-side lookups: {}",
+            upstream_source
+        );
+    } else {
+        info!(
+            "DNS resolver source for server-side lookups: {} ({:?})",
+            upstream_source,
+            upstream.servers()
+        );
+    }
     if legacy_used {
         warn!(
             "[server.network].dns_servers is deprecated for client advertisement; \
