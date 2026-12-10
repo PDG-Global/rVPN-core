@@ -9,8 +9,8 @@
 //! - The entire frame (including header) is encrypted with Double Ratchet
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use tokio::sync::{Mutex, RwLock, mpsc};
@@ -23,11 +23,11 @@ use rvpn_core::protocol::{HandshakeMessage, MultiplexedFrame};
 
 use crate::config::ServerIdentityConfig;
 use crate::identity_verification::{
-    KnownHosts, VerificationResult, mismatch_is_fatal, persist_known_hosts, verify_server_identity,
+    mismatch_is_fatal, persist_known_hosts, verify_server_identity, KnownHosts, VerificationResult,
 };
 use crate::websocket::{
-    Message, WebSocketReader, WebSocketTaskHandle, WebSocketWriter, connect_websocket,
-    split_websocket,
+    connect_websocket, split_websocket, Message, WebSocketReader, WebSocketTaskHandle,
+    WebSocketWriter,
 };
 use rvpn_tls::{ResumptionStore, TlsFingerprint};
 
@@ -52,6 +52,8 @@ pub struct VpnTunnel {
     pub gateway_ip: Option<std::net::Ipv4Addr>,
     /// MTU from server
     pub mtu: u16,
+    /// DNS servers advertised by the server via VirtualIp (raw, unfiltered)
+    pub pushed_dns_servers: Option<Vec<std::net::IpAddr>>,
     /// Holds the reader/writer/ping helper tasks' shutdown signal. When this
     /// tunnel is dropped, the handle's Drop signals the tasks to stop so the
     /// ping task cannot keep the dead tunnel's WebSocket alive forever.
@@ -211,21 +213,21 @@ impl VpnTunnel {
         let virtual_ip_assignment =
             tokio::time::timeout(std::time::Duration::from_secs(5), virtual_ip_rx.recv()).await;
 
-        let (virtual_ip, gateway_ip, mtu) = match virtual_ip_assignment {
+        let (virtual_ip, gateway_ip, pushed_dns, mtu) = match virtual_ip_assignment {
             Ok(Some(vip)) => {
                 info!(
                     "Received VirtualIp assignment: ipv4={:?}, gateway={:?}, dns={:?}, mtu={}",
                     vip.ipv4, vip.gateway_ip, vip.dns_servers, vip.mtu
                 );
-                (vip.ipv4, vip.gateway_ip, vip.mtu)
+                (vip.ipv4, vip.gateway_ip, Some(vip.dns_servers), vip.mtu)
             }
             Ok(None) => {
                 warn_no_virtual_ip(path, "channel closed without an assignment");
-                (None, None, 1420) // Default MTU
+                (None, None, None, 1420) // Default MTU
             }
             Err(_) => {
                 warn_no_virtual_ip(path, "timed out after 5s");
-                (None, None, 1420) // Default MTU
+                (None, None, None, 1420) // Default MTU
             }
         };
 
@@ -237,6 +239,7 @@ impl VpnTunnel {
             virtual_ip,
             gateway_ip,
             mtu,
+            pushed_dns_servers: pushed_dns,
             _ws_tasks: ws_tasks,
         };
 

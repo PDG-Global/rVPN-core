@@ -92,7 +92,7 @@ async fn main() -> Result<()> {
 }
 
 /// Run the VPN server
-async fn run_server(config: ServerConfig) -> Result<()> {
+async fn run_server(mut config: ServerConfig) -> Result<()> {
     info!("Starting R-VPN Server on {}", config.bind_address);
 
     // Deny relays and raw TUN egress to the host's own interface addresses —
@@ -123,6 +123,47 @@ async fn run_server(config: ServerConfig) -> Result<()> {
     )
     .context("Host egress policy initialization failed; refusing to accept clients")?;
     rvpn_server::egress::spawn_host_egress_refresh();
+
+    // Resolve the DNS servers advertised to clients (public #66): the
+    // [server.tun] list wins; the legacy [server.network] field feeds the
+    // advertisement when set (it used to be the only place to say this);
+    // otherwise a built-in fallback. Resolvers are usable IP literals,
+    // capped — same rules the client applies.
+    //
+    // Maya's B1: the server-side upstream is built from the RAW config
+    // BEFORE the advertised (client-filtered) list is injected — so
+    // loopback, private and v6 resolvers reach the server's own lookups
+    // exactly as the operator configured them, and "nothing configured"
+    // still means the host resolver server-side.
+    let (upstream, upstream_source, legacy_used) =
+        rvpn_server::handler::server_dns_setup(&mut config);
+    if upstream.is_host_fallback() {
+        info!(
+            "DNS resolver source for server-side lookups: {}",
+            upstream_source
+        );
+    } else {
+        info!(
+            "DNS resolver source for server-side lookups: {} ({:?})",
+            upstream_source,
+            upstream.servers()
+        );
+    }
+    if legacy_used {
+        warn!(
+            "[server.network].dns_servers is deprecated for client advertisement; \
+             move it to [server.tun].dns_servers ({} resolvers advertised)",
+            config.tun.dns_servers.len()
+        );
+    }
+    if upstream.is_host_fallback() {
+        warn!(
+            "No DNS resolvers configured; advertising built-in fallback {:?} \
+             and resolving server-side lookups through the host resolver",
+            config.tun.dns_servers
+        );
+    }
+    info!("Client DNS advertisement: {:?}", config.tun.dns_servers);
 
     // Initialize TUN server if configured (must be done before creating handlers)
     let tun_server = rvpn_server::tun_server::TunServer::new(&config.tun)?;
@@ -179,19 +220,23 @@ async fn run_server(config: ServerConfig) -> Result<()> {
     let handler = Arc::new(RwLock::new(VpnHandler::new(
         config.clone(),
         admission.clone(),
+        upstream.clone(),
     )?));
     let tun_handler = Arc::new(RwLock::new(TunHandler::new(
         config.clone(),
         Some(tun_server.clone()),
         admission.clone(),
+        upstream.clone(),
     )?));
     let dns_handler = Arc::new(RwLock::new(DnsHandler::new(
         config.clone(),
         admission.clone(),
+        upstream.clone(),
     )?));
     let mux_handler = Arc::new(RwLock::new(MultiplexerHandler::new(
         config.clone(),
         admission.clone(),
+        upstream.clone(),
     )?));
 
     // Decoy static site for non-VPN HTTPS requests (active-probing mask).

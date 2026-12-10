@@ -484,8 +484,23 @@ pub struct TunConfig {
     #[serde(default)]
     pub ip_address: Option<String>,
 
-    /// DNS servers
-    #[serde(default = "default_dns_servers")]
+    /// DNS mode (public #66): "server" uses the resolvers the server
+    /// advertises in the VirtualIp assignment (built-in fallback when
+    /// none arrive); "custom" uses dns_servers after startup
+    /// validation (public IPv4 only, at most 4 entries), sent through
+    /// the tunnel. Omitted: a non-empty dns_servers list
+    /// implies "custom" so existing setups keep working; otherwise
+    /// "server" (the recommended default for new installs).
+    #[serde(default)]
+    pub dns_mode: Option<String>,
+
+    /// DNS servers, used only when dns_mode is "custom" (explicitly or
+    /// implied by this list being non-empty). Entries must be public
+    /// IPv4 addresses; private/CGNAT/loopback/link-local/multicast/
+    /// reserved entries are refused at startup (fatal, named), while
+    /// unparseable and IPv6 entries are dropped with a warning —
+    /// existing setups keep working.
+    #[serde(default)]
     pub dns_servers: Vec<String>,
 
     /// Routes (CIDR notation)
@@ -503,15 +518,15 @@ impl Default for TunConfig {
             enabled: false,
             interface_name: None, // Auto-assigned by OS
             ip_address: None,     // Server assigns IP dynamically
-            dns_servers: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+            // No explicit mode: an empty dns_servers resolves to
+            // "server" — the advertised list with a built-in fallback
+            // (public #66). A legacy non-empty list implies "custom".
+            dns_mode: None,
+            dns_servers: Vec::new(),
             routes: vec!["0.0.0.0/0".to_string()],
             mtu: 1420,
         }
     }
-}
-
-fn default_dns_servers() -> Vec<String> {
-    vec!["1.1.1.1".to_string()]
 }
 
 fn default_mtu() -> u16 {

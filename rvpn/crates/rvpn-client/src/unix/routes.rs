@@ -904,6 +904,10 @@ pub fn apply_with_ops<O: NetOps>(
         rollback(&ops, &state, state_path);
         return Err(e).context("set tunnel DNS — refusing to connect (fail closed)");
     }
+    // F3 (Maya's gate): after a reconnect with a CHANGED list, the
+    // carried dns_we_set holds the OLD list and the watchdog would
+    // reapply it every 2s. Record what we actually set, then persist.
+    state.dns_we_set = cfg.dns_servers.clone();
     if let Err(e) = persist(&state) {
         rollback(&ops, &state, state_path);
         return Err(e).context("persist state after set DNS — refusing to connect");
@@ -1354,6 +1358,52 @@ mod tests {
         assert!(!state.exists(), "state file removed after restore");
     }
 
+    /// Every DNS resolver rides the tunnel: the two /1 covering routes
+    /// span the whole v4 space, so a resolver address can never match a
+    /// more specific route than the tunnel's. (The desktop client is
+    /// full-tunnel only — there is no split-route path; the #66 review
+    /// pinned this invariant explicitly.)
+    #[test]
+    fn every_resolver_is_covered_by_the_tunnel_routes() {
+        fn in_prefix(a: std::net::Ipv4Addr, net: std::net::Ipv4Addr, prefix: u8) -> bool {
+            let mask: u32 = if prefix >= 32 {
+                !0
+            } else {
+                !0u32 << (32 - prefix)
+            };
+            (u32::from(a) & mask) == (u32::from(net) & mask)
+        }
+        assert_eq!(
+            V4_COVERING,
+            ["0.0.0.0/1", "128.0.0.0/1"],
+            "covering set spans the whole v4 space"
+        );
+        // Negative control: with a narrow prefix set the check MUST be
+        // able to fail, or it proves nothing.
+        let narrow = ["10.0.0.0/8"];
+        assert!(
+            !narrow.iter().any(|p| {
+                let (net, prefix) = p.split_once('/').unwrap();
+                in_prefix(
+                    std::net::Ipv4Addr::new(9, 9, 9, 9),
+                    net.parse().unwrap(),
+                    prefix.parse().unwrap(),
+                )
+            }),
+            "control: 9.9.9.9 is not covered by 10.0.0.0/8"
+        );
+        let c = cfg();
+        assert!(!c.dns_servers.is_empty());
+        for server in &c.dns_servers {
+            if let std::net::IpAddr::V4(v4) = server {
+                let covered = V4_COVERING.iter().any(|p| {
+                    let (net, prefix) = p.split_once('/').unwrap();
+                    in_prefix(*v4, net.parse().unwrap(), prefix.parse().unwrap())
+                });
+                assert!(covered, "resolver {server} is covered by the tunnel routes");
+            }
+        }
+    }
     #[test]
     fn pre_floor_persists_intent_before_install_and_token_after() {
         let ops = MockOps::new();
@@ -2210,5 +2260,34 @@ mod tests {
         let got = carried_after_failed_apply_inner(Some(carried()), &state_path, true)
             .expect("in-memory fallback");
         assert_eq!(got.floor_token, 7);
+    }
+
+    /// F3 (Maya's gate): a reconnect with a CHANGED effective list must
+    /// update and persist dns_we_set after set_dns — otherwise the
+    /// watchdog reapplies the old carried list every 2s.
+    #[test]
+    fn reconnect_with_changed_list_persists_new_dns_we_set() {
+        let ops = MockOps::new();
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let carried = DnsCarried {
+            backup: DnsBackup {
+                entries: vec![DnsEntry {
+                    scope: "Wi-Fi".into(),
+                    original: None,
+                }],
+            },
+            dns_we_set: vec![IpAddr::from([9, 9, 9, 9])], // the OLD list
+            tun_name: "utun9".to_string(),
+            floor_token: 42,
+        };
+        let guard = apply_with_ops(cfg(), &state_path, ops.clone(), Some(carried)).expect("apply");
+        let st = read_state(&state_path, true).expect("state");
+        assert_eq!(
+            st.dns_we_set,
+            cfg().dns_servers,
+            "persisted dns_we_set is the list we actually set, not the carried one"
+        );
+        drop(guard);
     }
 }

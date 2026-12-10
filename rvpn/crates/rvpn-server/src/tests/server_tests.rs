@@ -13,8 +13,11 @@ async fn test_server_startup() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let mut config = crate::config::ServerConfig::default();
     crate::tests::fixtures::configure_test_keys(&mut config, directory.path());
-    let _handler =
-        crate::handler::VpnHandler::new(config, crate::admission::Admission::disabled())?;
+    let _handler = crate::handler::VpnHandler::new(
+        config,
+        crate::admission::Admission::disabled(),
+        crate::handler::DnsUpstream::from_config(&[], &[]).0,
+    )?;
 
     // Just verify we can create the handler
     Ok(())
@@ -171,7 +174,11 @@ async fn relay_test_rig(
     let key_directory = tempfile::tempdir()?;
     let mut config = crate::config::ServerConfig::default();
     crate::tests::fixtures::configure_test_keys(&mut config, key_directory.path());
-    let handler = crate::handler::VpnHandler::new(config, crate::admission::Admission::disabled())?;
+    let handler = crate::handler::VpnHandler::new(
+        config,
+        crate::admission::Admission::disabled(),
+        crate::handler::DnsUpstream::from_config(&[], &[]).0,
+    )?;
 
     // TCP origin the relay will target.
     let target_listener = TcpListener::bind("127.0.0.1:0").await?;

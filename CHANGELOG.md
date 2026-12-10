@@ -30,6 +30,39 @@ All notable changes to rVPN are documented in this file.
   restore; a discard route the client did not install is left in place
   and never adopted.
 
+- The client DNS source is now one explicit switch: [tun] dns_mode =
+  "server" | "custom" (public #66). "server" uses the resolvers the
+  server advertises in the VirtualIp assignment (built-in fallback when
+  none arrive); "custom" uses [tun].dns_servers, which must be public
+  IPv4 resolvers reached through the tunnel (LAN/loopback/reserved
+  entries are refused at startup with a naming error; unparseable and
+  IPv6 entries are dropped with a warning). A missing dns_mode
+  with a non-empty
+  dns_servers behaves as "custom" so existing setups keep working;
+  otherwise the default is "server". Pushed
+  resolvers must be usable IP literals and are deduped and capped at 4.
+  Private, CGNAT and LAN addresses are always rejected: an in-subnet
+  resolver could never work (no DNS listener on the tun_ip; the uplink
+  filter denies the gateway and the pool). The legacy
+  [server.network].dns_servers feeds the advertisement when
+  [server.tun].dns_servers is unset (deprecated; a startup warning says
+  so). Tunneled DNS queries to the server's /dns endpoint — and relay
+  and CONNECT target hostnames — are now resolved through its
+  configured dns_servers via hickory-resolver (random txids, source
+  and question checks, TCP fallback on truncation, A+AAAA truly in
+  parallel, dead resolvers demoted by query statistics; SERVFAIL and
+  REFUSED are failures, never answers — only NXDOMAIN and NODATA are
+  definitive; bare names are queried as-is with no search suffix; host
+  resolver when
+  unset; a configured resolver that fails never silently falls back to
+  it). The server-side upstream is built from the raw operator config
+  before the client-filtered advertisement replaces tun.dns_servers.
+  Behavior change: a
+  client with [tun].dns_servers unset now uses the server's advertised
+  list (built-in default 8.8.8.8) instead of its own built-in default —
+  which was 1.1.1.1 alone for a config file omitting the key, and
+  1.1.1.1 + 8.8.8.8 with no config file.
+
 ## [1.4.0] — 2026-12-03
 
 ### Added

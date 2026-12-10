@@ -312,7 +312,10 @@ impl Default for NetworkConfig {
         Self {
             nat_enabled: true,
             dhcp_range: "10.200.0.0/24".to_string(),
-            dns_servers: vec!["1.1.1.1".to_string()],
+            // Empty means "unset": the advertisement falls back to the
+            // built-in resolver (public #66 F1 — a default of 1.1.1.1 would
+            // silently feed the legacy field into the advertisement).
+            dns_servers: Vec::new(),
             public_addresses: Vec::new(),
             allow_client_to_client: false,
             allowed_internal_ranges: Vec::new(),
@@ -361,6 +364,77 @@ pub struct TunNetworkConfig {
     pub shaper_bandwidth_kbit: Option<u32>,
 }
 
+/// The max DNS servers advertised to a client (matches the client-side
+/// cap from the public #66 fix).
+const MAX_ADVERTISED_DNS: usize = 4;
+/// Built-in fallback when neither `[server.tun].dns_servers` nor the
+/// legacy `[server.network].dns_servers` supplies a resolver.
+pub(crate) const BUILTIN_DNS: std::net::IpAddr =
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8));
+
+/// DNS servers advertised to clients in the VirtualIp assignment
+/// (public #66): `[server.tun].dns_servers` when set; otherwise the
+/// legacy `[server.network].dns_servers` (kept for backward
+/// compatibility — that field used to be the only place to say this and
+/// existing configs rely on it); otherwise the built-in fallback.
+/// Resolvers must be usable IP literals — loopback, link-local,
+/// multicast and unspecified are refused — and ALL private/LAN
+/// addresses are rejected (F2, Maya's gate: there is no DNS listener
+/// on the tun_ip and the uplink filter denies the gateway and the
+/// pool, so an in-subnet private resolver can never work). IPv6 is
+/// dropped: the lease is IPv4-only. The list is deduped and capped.
+/// Returns the list and whether the legacy field supplied it.
+pub fn advertised_dns_servers(
+    tun_dns: &[std::net::IpAddr],
+    legacy_dns: &[String],
+) -> (Vec<std::net::IpAddr>, bool) {
+    fn is_private_v4(v4: &std::net::Ipv4Addr) -> bool {
+        let o = v4.octets();
+        o[0] == 10
+            || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
+            || (o[0] == 192 && o[1] == 168)
+            || (o[0] == 100 && o[1] >= 64 && o[1] <= 127)
+    }
+    fn usable(ip: &std::net::IpAddr) -> bool {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                !v4.is_loopback()
+                    && !v4.is_link_local()
+                    && !v4.is_multicast()
+                    && !v4.is_unspecified()
+                    && !is_private_v4(v4)
+            }
+            std::net::IpAddr::V6(_) => false, // IPv4-only lease: never advertise v6
+        }
+    }
+    fn filter(list: impl IntoIterator<Item = std::net::IpAddr>) -> Vec<std::net::IpAddr> {
+        let mut out: Vec<std::net::IpAddr> = Vec::new();
+        for ip in list {
+            if usable(&ip) && !out.contains(&ip) {
+                out.push(ip); // dedupe before the cap (Maya's low)
+            }
+            if out.len() >= MAX_ADVERTISED_DNS {
+                break;
+            }
+        }
+        out
+    }
+    if !tun_dns.is_empty() {
+        let out = filter(tun_dns.iter().copied());
+        if !out.is_empty() {
+            return (out, false);
+        }
+        // Everything was filtered out — warn and fall through rather
+        // than advertising an empty list silently (Maya's low).
+        // (tracing is not a config-module dep; the caller logs.)
+        return advertised_dns_servers(&[], legacy_dns);
+    }
+    let legacy = filter(legacy_dns.iter().filter_map(|s| s.parse().ok()));
+    if !legacy.is_empty() {
+        return (legacy, true);
+    }
+    (vec![BUILTIN_DNS], false)
+}
 impl Default for TunNetworkConfig {
     fn default() -> Self {
         Self {
@@ -368,7 +442,9 @@ impl Default for TunNetworkConfig {
             tun_ip: "10.200.0.1/24".to_string(),
             mtu: 1420,
             interface_name: "tun0".to_string(),
-            dns_servers: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))],
+            // Empty means "unset": startup resolution picks the legacy
+            // [server.network].dns_servers or the built-in fallback (public #66).
+            dns_servers: Vec::new(),
             shaper_bandwidth_kbit: None,
         }
     }
@@ -445,6 +521,130 @@ fn default_admission_audit_file() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> std::net::IpAddr {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
+    }
+
+    #[test]
+    fn advertised_dns_tun_list_wins() {
+        let tun = vec![v4(9, 9, 9, 9)];
+        let legacy = vec!["8.8.8.8".to_string()];
+        let (out, legacy_used) = advertised_dns_servers(&tun, &legacy);
+        assert_eq!(out, tun);
+        assert!(!legacy_used, "tun list wins, legacy not used");
+    }
+
+    #[test]
+    fn advertised_dns_legacy_feeds_when_tun_unset() {
+        let legacy = vec!["8.8.8.8".to_string(), "8.8.4.4".to_string()];
+        let (out, legacy_used) = advertised_dns_servers(&[], &legacy);
+        assert_eq!(out, vec![v4(8, 8, 8, 8), v4(8, 8, 4, 4)]);
+        assert!(legacy_used, "legacy field feeds the advertisement");
+    }
+
+    #[test]
+    fn advertised_dns_fallback_when_both_unset() {
+        let (out, legacy_used) = advertised_dns_servers(&[], &[]);
+        assert_eq!(out, vec![BUILTIN_DNS]);
+        assert!(!legacy_used);
+    }
+
+    #[test]
+    fn advertised_dns_filters_unusable_and_caps() {
+        let tun: Vec<_> = vec![
+            v4(127, 0, 0, 53), // loopback: dropped
+            v4(203, 0, 113, 1),
+            v4(203, 0, 113, 2),
+            v4(203, 0, 113, 3),
+            v4(203, 0, 113, 4),
+            v4(203, 0, 113, 5),
+        ];
+        let (out, _) = advertised_dns_servers(&tun, &[]);
+        assert_eq!(out.len(), MAX_ADVERTISED_DNS, "capped");
+        assert!(!out.contains(&v4(127, 0, 0, 53)), "loopback rejected");
+        let legacy = vec!["127.0.0.53".to_string(), "not-an-ip".to_string()];
+        let (out2, _) = advertised_dns_servers(&[], &legacy);
+        assert_eq!(out2, vec![BUILTIN_DNS], "unusable legacy strings fall back");
+    }
+
+    #[test]
+    fn advertised_dns_private_always_rejected() {
+        // F2 (Maya's gate): ALL private/CGNAT/ULA addresses are rejected —
+        // no DNS listener on the tun_ip and the uplink filter denies the
+        // gateway and the pool, so an in-subnet resolver can never work.
+        let tun = vec![
+            v4(10, 200, 0, 2),  // inside the TUN subnet: still rejected
+            v4(192, 168, 1, 1), // LAN: rejected
+            v4(10, 0, 5, 1),    // RFC1918: rejected
+            v4(100, 64, 0, 1),  // CGNAT: rejected
+            v4(9, 9, 9, 9),     // public: kept
+            std::net::IpAddr::V6("2001:4860:4860::8888".parse().unwrap()), // v6: dropped
+        ];
+        let (out, _) = advertised_dns_servers(&tun, &[]);
+        assert_eq!(
+            out,
+            vec![v4(9, 9, 9, 9)],
+            "all private resolvers rejected, v6 dropped"
+        );
+    }
+
+    #[test]
+    fn advertised_dns_empty_default_network_is_builtin_fallback() {
+        // F1 (Maya's gate): with no [server.network] section the default
+        // legacy list is empty, so the built-in fallback is advertised —
+        // not a hardcoded 1.1.1.1.
+        let network = NetworkConfig::default();
+        assert!(network.dns_servers.is_empty(), "legacy default is empty");
+        let (out, legacy_used) = advertised_dns_servers(&[], &network.dns_servers);
+        assert_eq!(out, vec![BUILTIN_DNS]);
+        assert!(!legacy_used);
+    }
+
+    #[test]
+    fn advertised_dns_dedupes_before_cap_and_warns_through_fallback() {
+        // Dedupe: six copies of 9.9.9.9 occupy one slot.
+        let tun = vec![
+            v4(9, 9, 9, 9),
+            v4(9, 9, 9, 9),
+            v4(9, 9, 9, 9),
+            v4(9, 9, 9, 9),
+            v4(9, 9, 9, 9),
+            v4(9, 9, 9, 9),
+        ];
+        let (out, _) = advertised_dns_servers(&tun, &[]);
+        assert_eq!(out, vec![v4(9, 9, 9, 9)], "deduped before the cap");
+        // Cap: the exact FIRST four usable literals survive, in order.
+        let tun2 = vec![
+            v4(203, 0, 113, 1),
+            v4(203, 0, 113, 2),
+            v4(203, 0, 113, 3),
+            v4(203, 0, 113, 4),
+            v4(203, 0, 113, 5),
+            v4(203, 0, 113, 6),
+        ];
+        let (out2, _) = advertised_dns_servers(&tun2, &[]);
+        assert_eq!(
+            out2,
+            vec![
+                v4(203, 0, 113, 1),
+                v4(203, 0, 113, 2),
+                v4(203, 0, 113, 3),
+                v4(203, 0, 113, 4)
+            ],
+            "exact first four survive, order kept"
+        );
+        // All-filtered tun list falls through to legacy, then builtin.
+        let bad = vec![v4(0, 0, 0, 0)];
+        let (out3, legacy3) = advertised_dns_servers(&bad, &["8.8.4.4".to_string()]);
+        assert_eq!(out3, vec![v4(8, 8, 4, 4)]);
+        assert!(legacy3, "all-filtered tun list falls back to legacy");
+        let (out4, legacy4) = advertised_dns_servers(&bad, &[]);
+        assert_eq!(out4, vec![BUILTIN_DNS]);
+        assert!(!legacy4, "then to builtin");
+    }
+
     use super::ServerConfig;
 
     fn load_str(name: &str, content: &str) -> anyhow::Result<ServerConfig> {

@@ -52,6 +52,7 @@ pub async fn start_test_server(port: u16) -> Result<Arc<RwLock<crate::handler::V
     let handler = Arc::new(RwLock::new(VpnHandler::new(
         config,
         crate::admission::Admission::disabled(),
+        crate::handler::DnsUpstream::from_config(&[], &[]).0,
     )?));
     Ok(handler)
 }
