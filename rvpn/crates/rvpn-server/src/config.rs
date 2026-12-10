@@ -373,7 +373,7 @@ pub struct TunNetworkConfig {
 
 /// The max DNS servers advertised to a client (matches the client-side
 /// cap from the public #66 fix).
-const MAX_ADVERTISED_DNS: usize = 4;
+pub(crate) const MAX_ADVERTISED_DNS: usize = 4;
 /// Built-in fallback when neither `[server.tun].dns_servers` nor the
 /// legacy `[server.network].dns_servers` supplies a resolver.
 pub(crate) const BUILTIN_DNS: std::net::IpAddr =

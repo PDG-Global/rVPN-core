@@ -2568,6 +2568,21 @@ mod tests {
     }
 
     #[test]
+    fn server_real_output_flows_through_filter() {
+        // Thomas's round-2 high: the server's real output for
+        // allowed_internal_ranges=["10.0.0.0/8"] +
+        // dns_servers=["10.0.0.5","8.8.8.8"] is
+        // push=["10.0.0.5","8.8.8.8"], internal=["10.0.0.5"]
+        // (asserted server-side in
+        // server_dns_setup_populates_internal_advertisement_from_raw_list).
+        // The client must accept the internal entry from exactly that pair.
+        let push = vec![v4(10, 0, 5, 1), v4(8, 8, 8, 8)];
+        let internal = vec![v4(10, 0, 5, 1)];
+        let out = filter_pushed_dns(&push, false, &internal);
+        assert_eq!(out, vec![v4(10, 0, 5, 1), v4(8, 8, 8, 8)]);
+    }
+
+    #[test]
     fn pushed_reserved_v4_dropped_like_custom_mode() {
         // Thomas's review low: the push filter accepted reserved classes
         // that custom mode refuses — same predicate now.

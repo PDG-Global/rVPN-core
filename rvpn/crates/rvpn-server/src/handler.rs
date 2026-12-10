@@ -4732,24 +4732,47 @@ pub fn server_dns_setup(config: &mut ServerConfig) -> (DnsUpstream, String, bool
     // below would always yield an empty list (Thomas's review high). Runs
     // after the egress policy and host addresses are initialized (main()
     // order), so `client_destination_permitted` sees the real policy.
-    {
-        // Same source selection as the advertisement: the tun list when
-        // configured, otherwise the legacy [server.network] list. In the
-        // exotic fall-through (every tun entry filtered out and the legacy
-        // list advertised instead) a tun-only internal entry is inert —
-        // the client only exempts entries that also appear in the push.
-        let raw_source: Vec<std::net::IpAddr> = if !config.tun.dns_servers.is_empty() {
-            config.tun.dns_servers.clone()
+    // Same source selection as the advertisement: the tun list when
+    // configured, otherwise the legacy [server.network] list. Computed
+    // once at startup: the host-address set refreshes every 60 s, but a
+    // stale advertisement only fails closed — the uplink filter re-checks
+    // the live policy per packet and still denies a fresh host address.
+    let raw_source_for_push: Vec<std::net::IpAddr> = if !config.tun.dns_servers.is_empty() {
+        config.tun.dns_servers.clone()
+    } else {
+        config
+            .network
+            .dns_servers
+            .iter()
+            .filter_map(|s| s.parse().ok())
+            .collect()
+    };
+    config.tun.internal_dns_servers = internal_dns_advertisement(&raw_source_for_push);
+    // The push keeps internal entries too (Thomas's round-2 high): the
+    // client only exempts private entries it finds in the push, so
+    // advertising one without pushing it makes the feature inert. Rebuild
+    // from the raw source in raw order — `usable` OR internal — deduped
+    // and capped; the builtin fallback (nothing usable at all) is
+    // unchanged.
+    let advertised = if config.tun.internal_dns_servers.is_empty() {
+        advertised
+    } else {
+        let mut merged: Vec<std::net::IpAddr> = Vec::new();
+        for ip in &raw_source_for_push {
+            let keep = advertised.contains(ip) || config.tun.internal_dns_servers.contains(ip);
+            if keep && !merged.contains(ip) {
+                merged.push(*ip);
+            }
+            if merged.len() >= crate::config::MAX_ADVERTISED_DNS {
+                break;
+            }
+        }
+        if merged.is_empty() {
+            advertised
         } else {
-            config
-                .network
-                .dns_servers
-                .iter()
-                .filter_map(|s| s.parse().ok())
-                .collect()
-        };
-        config.tun.internal_dns_servers = internal_dns_advertisement(&raw_source);
-    }
+            merged
+        }
+    };
     // Maya's low: a loopback/LAN/v6-only advertised list is dropped and
     // the builtin pair is advertised instead — that must not be silent.
     if builtin_advertised_for_configured(operator_configured, &advertised) {
@@ -5519,6 +5542,29 @@ mod egress_policy_tests {
     }
 
     #[test]
+    fn internal_advertisement_excludes_pool_addresses() {
+        // Review low: with allow_client_to_client on, a pool address passes
+        // the uplink exemption — but an in-pool resolver can never work
+        // (no listener on the pool), so it is never advertised.
+        let _guard = crate::egress::host_policy_test_lock().lock().unwrap();
+        crate::egress::set_host_policy_for_test(&[]);
+        crate::egress::set_client_policy_for_test(crate::egress::ClientEgressPolicy {
+            allow_client_to_client: true,
+            tun_subnet: Some(("10.200.0.0".parse().unwrap(), 24)),
+            tun_gateway: Some("10.200.0.1".parse().unwrap()),
+            allowed_ranges: vec![("10.0.0.0".parse().unwrap(), 8)],
+        });
+        let push: Vec<IpAddr> = vec![
+            "10.200.0.5".parse().unwrap(), // pool: reachable via the flag, still never a resolver
+            "10.0.0.5".parse().unwrap(),   // opened range: advertised
+        ];
+        assert_eq!(
+            internal_dns_advertisement(&push),
+            vec!["10.0.0.5".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[test]
     fn server_dns_setup_populates_internal_advertisement_from_raw_list() {
         // Thomas's review high: the advertised list replaces
         // config.tun.dns_servers and drops every private entry — the
@@ -5542,9 +5588,10 @@ mod egress_policy_tests {
             vec!["10.0.0.5".parse::<IpAddr>().unwrap()],
             "raw private entry in an opened range is advertised as internal"
         );
-        assert!(
-            !c.tun.dns_servers.contains(&"10.0.0.5".parse().unwrap()),
-            "the public advertisement still drops the private entry"
+        assert_eq!(
+            c.tun.dns_servers,
+            vec!["10.0.0.5".parse::<IpAddr>().unwrap(), "8.8.8.8".parse::<IpAddr>().unwrap()],
+            "the push keeps the internal entry in raw order — the client only exempts what is pushed"
         );
 
         // With nothing open, the internal list is empty even though the
