@@ -4737,8 +4737,9 @@ pub fn server_dns_setup(config: &mut ServerConfig) -> (DnsUpstream, String, bool
     // once at startup: the host-address set refreshes every 60 s, but a
     // stale advertisement only fails closed — the uplink filter re-checks
     // the live policy per packet and still denies a fresh host address.
-    let raw_source_for_push: Vec<std::net::IpAddr> = if !config.tun.dns_servers.is_empty() {
-        config.tun.dns_servers.clone()
+    let tun_raw: Vec<std::net::IpAddr> = config.tun.dns_servers.clone();
+    let raw_source_for_push: Vec<std::net::IpAddr> = if !tun_raw.is_empty() {
+        tun_raw.clone()
     } else {
         config
             .network
@@ -4781,8 +4782,32 @@ pub fn server_dns_setup(config: &mut ServerConfig) -> (DnsUpstream, String, bool
             advertised
         );
     }
+    // #76 review L1 (Maya's placement): the tun list was set, but no
+    // entry reached the final push (all filtered as private with no
+    // opened range, or unusable) — name what is pushed instead. Fires
+    // once at startup, and NOT for the setup #74 exists for (a private
+    // entry inside an opened range reaches the push via the merge).
+    if tun_push_came_from_nowhere(&tun_raw, &advertised) {
+        // Name what was actually pushed (Maya's round-3 note): the
+        // legacy list can itself filter down to the builtin.
+        let pushed = if advertised == [crate::config::BUILTIN_DNS] {
+            "the built-in resolver"
+        } else {
+            "the [server.network].dns_servers list"
+        };
+        tracing::warn!(
+            "[server.tun].dns_servers is set but no entry reached the push \
+             (every entry was filtered out as private or unusable); pushing {pushed} instead"
+        );
+    }
     config.tun.dns_servers = advertised;
     (upstream, source, legacy_used)
+}
+
+/// The L1 warning condition as a pure predicate (tests): the tun list
+/// is set but no entry survived into the final push.
+fn tun_push_came_from_nowhere(tun_raw: &[std::net::IpAddr], advertised: &[std::net::IpAddr]) -> bool {
+    !tun_raw.is_empty() && !advertised.iter().any(|ip| tun_raw.contains(ip))
 }
 
 pub struct DnsHandler {
@@ -5564,6 +5589,22 @@ mod egress_policy_tests {
         );
     }
 
+    /// #76 review L1: the fallback warning fires only when the tun
+    /// list is set but no entry reached the final push.
+    #[test]
+    fn tun_push_fallback_warning_condition() {
+        let v4 = |a: u8, b: u8, c: u8, d: u8| IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d));
+        // Loopback-only tun list, legacy supplies the push: warns.
+        assert!(tun_push_came_from_nowhere(&[v4(127, 0, 0, 1)], &[v4(8, 8, 8, 8)]));
+        // Private tun entry inside an opened range reaches the push via
+        // the merge: no warning (the setup #74 exists for).
+        assert!(!tun_push_came_from_nowhere(&[v4(10, 0, 0, 53)], &[v4(10, 0, 0, 53)]));
+        // Usable tun entry pushed directly: no warning.
+        assert!(!tun_push_came_from_nowhere(&[v4(9, 9, 9, 9)], &[v4(9, 9, 9, 9)]));
+        // No tun list: never warns.
+        assert!(!tun_push_came_from_nowhere(&[], &[v4(8, 8, 8, 8)]));
+    }
+
     #[test]
     fn server_dns_setup_populates_internal_advertisement_from_raw_list() {
         // Thomas's review high: the advertised list replaces
@@ -5602,6 +5643,53 @@ mod egress_policy_tests {
         c2.network.dns_servers = Vec::new();
         let _ = server_dns_setup(&mut c2);
         assert!(c2.tun.internal_dns_servers.is_empty());
+    }
+
+    #[test]
+    fn server_dns_setup_merge_dedupes_and_caps_in_raw_order() {
+        // #74 review low: the push is rebuilt from the raw source —
+        // usable or internal — deduped before the cap, in raw order.
+        let _guard = crate::egress::host_policy_test_lock().lock().unwrap();
+        crate::egress::set_host_policy_for_test(&[]);
+        crate::egress::set_client_policy_for_test(crate::egress::ClientEgressPolicy {
+            allow_client_to_client: false,
+            tun_subnet: Some(("10.200.0.0".parse().unwrap(), 24)),
+            tun_gateway: Some("10.200.0.1".parse().unwrap()),
+            allowed_ranges: vec![("10.0.0.0".parse().unwrap(), 8)],
+        });
+        let mut c = ServerConfig::default();
+        // Two internal entries, duplicates, and six usable entries — the
+        // merged push keeps first occurrences in raw order and stops at
+        // the cap.
+        c.tun.dns_servers = vec![
+            "10.0.0.5".parse().unwrap(),
+            "9.9.9.9".parse().unwrap(),
+            "9.9.9.9".parse().unwrap(),
+            "10.0.0.6".parse().unwrap(),
+            "8.8.8.8".parse().unwrap(),
+            "1.1.1.1".parse().unwrap(),
+            "1.0.0.1".parse().unwrap(),
+            "8.8.4.4".parse().unwrap(),
+        ];
+        c.network.dns_servers = Vec::new();
+        let _ = server_dns_setup(&mut c);
+        let want: Vec<IpAddr> = vec![
+            "10.0.0.5".parse().unwrap(),
+            "9.9.9.9".parse().unwrap(),
+            "10.0.0.6".parse().unwrap(),
+            "8.8.8.8".parse().unwrap(),
+        ];
+        assert_eq!(
+            c.tun.dns_servers,
+            want,
+            "raw order, duplicates removed before the cap of {}",
+            crate::config::MAX_ADVERTISED_DNS
+        );
+        assert_eq!(
+            c.tun.internal_dns_servers.len(),
+            2,
+            "both internal entries advertised (the internal list is not capped by the push cap)"
+        );
     }
 
     #[test]
@@ -7252,13 +7340,15 @@ mod dns_upstream_tests {
         assert_eq!(c4.tun.dns_servers, vec![v4(8, 8, 8, 8)]);
 
         // tun loopback + legacy 9.9.9.9: upstream keeps loopback,
-        // legacy feeds the advertisement
+        // legacy feeds the advertisement — but WITHOUT the deprecation
+        // flag: the tun field was set (to an unusable entry), so
+        // "move it to [server.tun]" would mislead (#74 review low).
         let mut c5 = ServerConfig::default();
         c5.tun.dns_servers = vec![v4(127, 0, 0, 1)];
         c5.network.dns_servers = vec!["9.9.9.9".to_string()];
         let (up5, _, legacy5) = server_dns_setup(&mut c5);
         assert_eq!(up5.servers, vec![v4(127, 0, 0, 1)]);
         assert_eq!(c5.tun.dns_servers, vec![v4(9, 9, 9, 9)]);
-        assert!(legacy5);
+        assert!(!legacy5);
     }
 }

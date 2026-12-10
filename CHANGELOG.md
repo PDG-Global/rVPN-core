@@ -18,8 +18,14 @@ All notable changes to rVPN are documented in this file.
   contains them. Custom-mode LAN resolvers remain refused at startup.
   A resolver that sits inside a local network's own prefix (whose
   connected route beats the tunnel's) is refused at connect time with a
-  message saying so, on every platform. Nothing changes unless the
-  operator opens a range.
+  message saying so, on every platform, and the Windows connection
+  watchdog re-probes the configured resolver IPs while connected, so a
+  LAN prefix that appears mid-session is reported instead of silently
+  leaking queries to it. One behaviour changes even with no range
+  opened: a `/dns` answer from a pool address now passes when
+  client-to-client traffic is allowed (before this release pool
+  answers were always dropped). With client-to-client off, nothing
+  changes unless the operator opens a range.
 
 ### Fixed
 

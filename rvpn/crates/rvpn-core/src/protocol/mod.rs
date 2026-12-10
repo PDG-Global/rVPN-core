@@ -228,13 +228,14 @@ pub struct VirtualIp {
     pub gateway_ip: Option<std::net::Ipv4Addr>,
     /// DNS servers
     pub dns_servers: Vec<std::net::IpAddr>,
-    /// The subset of `dns_servers` that lives inside operator-opened
-    /// internal ranges, validated server-side (public #66 follow-up): an
-    /// entry here is permitted even though private, because the operator
-    /// opened its range with `allowed_internal_ranges`. Loopback,
-    /// link-local, multicast and unspecified entries are never listed.
-    /// Defaults to empty so an older server's assignment (field absent)
-    /// keeps the status quo.
+    /// The configured resolvers that live inside operator-opened internal
+    /// ranges, validated server-side (public #66 follow-up): an entry here
+    /// is permitted even though private, because the operator opened its
+    /// range with `allowed_internal_ranges`. Not strictly a subset of
+    /// `dns_servers` — that list is capped, so an entry past the cap can
+    /// appear here without being pushed. Loopback, link-local, multicast
+    /// and unspecified entries are never listed. Defaults to empty so an
+    /// older server's assignment (field absent) keeps the status quo.
     #[serde(default)]
     pub internal_dns_servers: Vec<std::net::IpAddr>,
     /// MTU for the tunnel
