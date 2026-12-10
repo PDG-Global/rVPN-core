@@ -431,10 +431,15 @@ pub fn advertised_dns_servers(
         if !out.is_empty() {
             return (out, false);
         }
-        // Everything was filtered out — warn and fall through rather
-        // than advertising an empty list silently (Maya's low).
-        // (tracing is not a config-module dep; the caller logs.)
-        return advertised_dns_servers(&[], legacy_dns);
+        // Everything was filtered out — fall through to the
+        // legacy/builtin chain rather than advertising an empty list
+        // silently (Maya's low), but do NOT report the legacy field as
+        // used: the operator DID set [server.tun].dns_servers, and an
+        // all-private list is legitimate now that those entries are
+        // advertised via internal_dns_servers — the deprecation warning
+        // would mislead (#74 review low). The caller logs via the flag.
+        let (out, _) = advertised_dns_servers(&[], legacy_dns);
+        return (out, false);
     }
     let legacy = filter(legacy_dns.iter().filter_map(|s| s.parse().ok()));
     if !legacy.is_empty() {
@@ -545,6 +550,19 @@ mod tests {
     }
 
     #[test]
+    fn advertised_dns_all_private_tun_list_is_not_legacy() {
+        // #74 review low: an all-private tun list falls through to the
+        // legacy/builtin chain, but the deprecation warning must not
+        // fire — the private entries are advertised via
+        // internal_dns_servers, so the tun field IS set and intentional.
+        let tun = vec![v4(10, 0, 0, 5)];
+        let legacy = vec!["8.8.8.8".to_string()];
+        let (out, legacy_used) = advertised_dns_servers(&tun, &legacy);
+        assert_eq!(out, vec![v4(8, 8, 8, 8)], "legacy still supplies the push");
+        assert!(!legacy_used, "no legacy deprecation warning");
+    }
+
+    #[test]
     fn advertised_dns_legacy_feeds_when_tun_unset() {
         let legacy = vec!["8.8.8.8".to_string(), "8.8.4.4".to_string()];
         let (out, legacy_used) = advertised_dns_servers(&[], &legacy);
@@ -643,11 +661,17 @@ mod tests {
             ],
             "exact first four survive, order kept"
         );
-        // All-filtered tun list falls through to legacy, then builtin.
+        // All-filtered tun list falls through to legacy, then builtin —
+        // but the legacy DEPRECATION flag stays false: the tun field was
+        // set, so "move it to [server.tun]" would be wrong (#74 review
+        // low). The list itself still falls back.
         let bad = vec![v4(0, 0, 0, 0)];
         let (out3, legacy3) = advertised_dns_servers(&bad, &["8.8.4.4".to_string()]);
         assert_eq!(out3, vec![v4(8, 8, 4, 4)]);
-        assert!(legacy3, "all-filtered tun list falls back to legacy");
+        assert!(
+            !legacy3,
+            "all-filtered tun list falls back without the deprecation flag"
+        );
         let (out4, legacy4) = advertised_dns_servers(&bad, &[]);
         assert_eq!(out4, vec![BUILTIN_DNS]);
         assert!(!legacy4, "then to builtin");

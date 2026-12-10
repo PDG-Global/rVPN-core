@@ -561,12 +561,6 @@ pub fn permitted_tun_destination(packet: &[u8]) -> Option<IpAddr> {
     client_destination_permitted(destination).then_some(destination)
 }
 
-/// Client uplink destination policy (C24). Order is load-bearing:
-/// fail-closed uninitialized state, then host-address denial (wins over every
-/// exemption — the pool contains the gateway, a listed range could contain a
-/// host address), then the opt-in pool/list exemptions, then the special-use
-/// boundary. The server's own relay paths use [`is_blocked_egress`] instead
-/// and never consult the exemptions.
 /// True when `ip` falls inside the server's own TUN pool (regardless of
 /// the client-to-client flag). An in-pool resolver can never work — there
 /// is no DNS listener on the pool — so it is never advertised as an
@@ -580,6 +574,12 @@ pub(crate) fn in_tun_pool(ip: IpAddr) -> bool {
     false
 }
 
+/// Client uplink destination policy (C24). Order is load-bearing:
+/// fail-closed uninitialized state, then host-address denial (wins over every
+/// exemption — the pool contains the gateway, a listed range could contain a
+/// host address), then the opt-in pool/list exemptions, then the special-use
+/// boundary. The server's own relay paths use [`is_blocked_egress`] instead
+/// and never consult the exemptions.
 pub(crate) fn client_destination_permitted(dest: IpAddr) -> bool {
     let state = match host_address_state().read() {
         Ok(state) => state,

@@ -1692,6 +1692,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         let watchdog = crate::windows::routes::watchdog(
             _route_guard.watchdog_luid(),
             crate::windows::routes::WIN32_WATCHDOG_OPS,
+            _route_guard.watchdog_dns_servers(),
         );
         // Unix: same contract — re-verify every 2s that DNS is still ours
         // (macOS network-service changes silently re-point it; the watchdog

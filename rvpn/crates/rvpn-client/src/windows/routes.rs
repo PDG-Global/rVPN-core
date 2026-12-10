@@ -471,6 +471,13 @@ impl RouteGuard {
         self.adapter_luid()
     }
 
+    /// The configured DNS server IPs, for the watchdog's re-probe: a LAN
+    /// prefix that appears mid-session would beat the covering routes for
+    /// a resolver that verified clean at connect (#74 review follow-up).
+    pub fn watchdog_dns_servers(&self) -> Vec<IpAddr> {
+        self.cfg.dns_servers.clone()
+    }
+
     fn apply_all(&mut self) -> Result<()> {
         let luid = self.adapter_luid();
 
@@ -1424,13 +1431,20 @@ fn adapter_is_up(luid: NET_LUID_LH) -> Result<()> {
     Ok(())
 }
 
-/// One watchdog iteration: the adapter must still be up and both route
-/// lookups must still resolve via it. The error names exactly which check
-/// failed (adapter gone or down / route leaked), so the caller can report
-/// loudly.
-fn watchdog_check(luid: NET_LUID_LH, ops: &WatchdogOps) -> Result<()> {
+/// One watchdog iteration: the adapter must still be up and the route
+/// lookups must still resolve via it — the two fixed probes plus every
+/// configured DNS server IP, the same set `verify_attempt` checks at
+/// connect (#74 review follow-up): a LAN prefix that appears mid-session
+/// beats the covering routes for a resolver that verified clean at
+/// connect, and queries would leak to the LAN. The error names exactly
+/// which check failed (adapter gone or down / route leaked / resolver
+/// leaked), so the caller can report loudly.
+fn watchdog_check(luid: NET_LUID_LH, ops: &WatchdogOps, dns_servers: &[IpAddr]) -> Result<()> {
     (ops.adapter_up)(luid).context("wintun adapter check failed")?;
-    for dest in [IpAddr::V4(VERIFY_V4), IpAddr::V6(VERIFY_V6)] {
+    let probes = [IpAddr::V4(VERIFY_V4), IpAddr::V6(VERIFY_V6)]
+        .into_iter()
+        .chain(dns_servers.iter().copied());
+    for dest in probes {
         let best = match (ops.best_route)(dest) {
             Ok(best) => best,
             Err(err) => {
@@ -1442,6 +1456,14 @@ fn watchdog_check(luid: NET_LUID_LH, ops: &WatchdogOps) -> Result<()> {
         };
         if !luid_matches(best, luid) {
             dump_route_leak(dest, luid);
+            if dns_servers.contains(&dest) {
+                bail!(
+                    "DNS server {dest} no longer resolves via the tunnel adapter — \
+                     a local network's prefix (new since connect) beats the \
+                     tunnel's covering routes; refusing to keep the session up \
+                     with a resolver that would leak to the LAN"
+                );
+            }
             bail!("route lookup for {dest} no longer resolves via the tunnel adapter");
         }
     }
@@ -1454,11 +1476,15 @@ fn watchdog_check(luid: NET_LUID_LH, ops: &WatchdogOps) -> Result<()> {
 /// anything back, so it cannot report spuriously. The first failed check is
 /// logged and returned, never self-healed: the caller tears the session
 /// down.
-pub async fn watchdog(luid: NET_LUID_LH, ops: WatchdogOps) -> Result<()> {
+pub async fn watchdog(
+    luid: NET_LUID_LH,
+    ops: WatchdogOps,
+    dns_servers: Vec<IpAddr>,
+) -> Result<()> {
     let mut interval = tokio::time::interval(WATCHDOG_INTERVAL);
     loop {
         interval.tick().await;
-        if let Err(e) = watchdog_check(luid, &ops) {
+        if let Err(e) = watchdog_check(luid, &ops, &dns_servers) {
             error!("connection watchdog: {e:#}; treating the connection as lost");
             return Err(e.context("connection watchdog"));
         }
@@ -2791,7 +2817,7 @@ mod tests {
             adapter_up: stub_adapter_ok,
             best_route: stub_best_route_adapter,
         };
-        assert!(watchdog_check(luid_from_value(TEST_ADAPTER_LUID), &ops).is_ok());
+        assert!(watchdog_check(luid_from_value(TEST_ADAPTER_LUID), &ops, &[]).is_ok());
     }
 
     /// An adapter vanishing mid-connection must fail the watchdog check,
@@ -2802,7 +2828,7 @@ mod tests {
             adapter_up: stub_adapter_gone,
             best_route: stub_best_route_adapter,
         };
-        let e = watchdog_check(luid_from_value(TEST_ADAPTER_LUID), &ops).unwrap_err();
+        let e = watchdog_check(luid_from_value(TEST_ADAPTER_LUID), &ops, &[]).unwrap_err();
         assert!(format!("{e:#}").contains("adapter check failed"));
     }
 
@@ -2814,10 +2840,38 @@ mod tests {
             adapter_up: stub_adapter_ok,
             best_route: stub_best_route_physical,
         };
-        let e = watchdog_check(luid_from_value(TEST_ADAPTER_LUID), &ops).unwrap_err();
+        let e = watchdog_check(luid_from_value(TEST_ADAPTER_LUID), &ops, &[]).unwrap_err();
         let msg = format!("{e:#}");
         assert!(msg.contains("route lookup"));
         assert!(msg.contains("1.1.1.1"));
+    }
+
+    /// A configured DNS server IP whose route starts resolving via the
+    /// physical NIC mid-session (a LAN prefix appeared after connect) must
+    /// fail the watchdog check, naming the resolver — same set
+    /// verify_attempt probes at connect (#74 review follow-up).
+    #[test]
+    fn watchdog_check_fails_when_dns_ip_leaks() {
+        // Healthy for the fixed probes, physical for 192.168.1.1.
+        fn best_route_split(dest: IpAddr) -> Result<NET_LUID_LH> {
+            match dest {
+                IpAddr::V4(a) if a == Ipv4Addr::new(192, 168, 1, 1) => {
+                    stub_best_route_physical(dest)
+                }
+                _ => stub_best_route_adapter(dest),
+            }
+        }
+        let ops = WatchdogOps {
+            adapter_up: stub_adapter_ok,
+            best_route: best_route_split,
+        };
+        let dns = [IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))];
+        let e = watchdog_check(luid_from_value(TEST_ADAPTER_LUID), &ops, &dns).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("DNS server 192.168.1.1"), "{msg}");
+        assert!(msg.contains("no longer resolves via the tunnel adapter"), "{msg}");
+        // And with no DNS list the fixed probes alone stay healthy.
+        assert!(watchdog_check(luid_from_value(TEST_ADAPTER_LUID), &ops, &[]).is_ok());
     }
 
     // ---- tunnel address DAD -------------------------------------------------

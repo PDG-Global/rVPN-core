@@ -5605,6 +5605,53 @@ mod egress_policy_tests {
     }
 
     #[test]
+    fn server_dns_setup_merge_dedupes_and_caps_in_raw_order() {
+        // #74 review low: the push is rebuilt from the raw source —
+        // usable or internal — deduped before the cap, in raw order.
+        let _guard = crate::egress::host_policy_test_lock().lock().unwrap();
+        crate::egress::set_host_policy_for_test(&[]);
+        crate::egress::set_client_policy_for_test(crate::egress::ClientEgressPolicy {
+            allow_client_to_client: false,
+            tun_subnet: Some(("10.200.0.0".parse().unwrap(), 24)),
+            tun_gateway: Some("10.200.0.1".parse().unwrap()),
+            allowed_ranges: vec![("10.0.0.0".parse().unwrap(), 8)],
+        });
+        let mut c = ServerConfig::default();
+        // Two internal entries, duplicates, and six usable entries — the
+        // merged push keeps first occurrences in raw order and stops at
+        // the cap.
+        c.tun.dns_servers = vec![
+            "10.0.0.5".parse().unwrap(),
+            "9.9.9.9".parse().unwrap(),
+            "9.9.9.9".parse().unwrap(),
+            "10.0.0.6".parse().unwrap(),
+            "8.8.8.8".parse().unwrap(),
+            "1.1.1.1".parse().unwrap(),
+            "1.0.0.1".parse().unwrap(),
+            "8.8.4.4".parse().unwrap(),
+        ];
+        c.network.dns_servers = Vec::new();
+        let _ = server_dns_setup(&mut c);
+        let want: Vec<IpAddr> = vec![
+            "10.0.0.5".parse().unwrap(),
+            "9.9.9.9".parse().unwrap(),
+            "10.0.0.6".parse().unwrap(),
+            "8.8.8.8".parse().unwrap(),
+        ];
+        assert_eq!(
+            c.tun.dns_servers,
+            want,
+            "raw order, duplicates removed before the cap of {}",
+            crate::config::MAX_ADVERTISED_DNS
+        );
+        assert_eq!(
+            c.tun.internal_dns_servers.len(),
+            2,
+            "both internal entries advertised (the internal list is not capped by the push cap)"
+        );
+    }
+
+    #[test]
     fn internal_dns_advertisement_lists_only_opened_private_entries() {
         // #60: the advertisement lists a private resolver only when its
         // range is open, never a relay host address inside a listed range,
@@ -7252,13 +7299,15 @@ mod dns_upstream_tests {
         assert_eq!(c4.tun.dns_servers, vec![v4(8, 8, 8, 8)]);
 
         // tun loopback + legacy 9.9.9.9: upstream keeps loopback,
-        // legacy feeds the advertisement
+        // legacy feeds the advertisement — but WITHOUT the deprecation
+        // flag: the tun field was set (to an unusable entry), so
+        // "move it to [server.tun]" would mislead (#74 review low).
         let mut c5 = ServerConfig::default();
         c5.tun.dns_servers = vec![v4(127, 0, 0, 1)];
         c5.network.dns_servers = vec!["9.9.9.9".to_string()];
         let (up5, _, legacy5) = server_dns_setup(&mut c5);
         assert_eq!(up5.servers, vec![v4(127, 0, 0, 1)]);
         assert_eq!(c5.tun.dns_servers, vec![v4(9, 9, 9, 9)]);
-        assert!(legacy5);
+        assert!(!legacy5);
     }
 }
