@@ -45,7 +45,7 @@ use rvpn_core::crypto::IdentityKey;
 use rvpn_tls::TlsFingerprint;
 
 use crate::config::Socks5Config;
-use crate::server_pool::{ResolvedServer, ServerPool, DEFAULT_SERVER_NAME};
+use crate::server_pool::{DEFAULT_SERVER_NAME, ResolvedServer, ServerPool};
 use crate::socks5_tunnel::Socks5Tunnel;
 
 /// Pool metrics cadence, matching the spec ("INFO every 60 s").

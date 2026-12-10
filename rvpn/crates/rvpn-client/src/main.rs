@@ -30,6 +30,8 @@ mod stream_relay;
 mod tun;
 mod tunnel;
 mod tunnel_pool;
+#[cfg(unix)]
+mod unix;
 mod websocket;
 #[cfg(windows)]
 mod windows;
@@ -67,7 +69,7 @@ use std::process::id as process_id;
 
 use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
-use tracing::{error, info, warn, Level};
+use tracing::{Level, error, info, warn};
 use tracing_subscriber::FmtSubscriber;
 
 use config::ClientConfig;
@@ -161,6 +163,37 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Release builds panic=abort: the panic hook is the last chance to
+    // restore routes/DNS/floor from the state file before the process
+    // dies. Best effort only — a partial restore beats leaving the host
+    // blocked. Runs BEFORE anything else can panic.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            eprintln!("panic — restoring routes/DNS from the state file before abort");
+            crate::unix::routes::restore_from_state_file(
+                &crate::unix::routes::state_path(),
+                |state| {
+                    #[cfg(target_os = "linux")]
+                    {
+                        crate::unix::linux::LinuxOps::new(state.tun_name.clone())
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = state;
+                        crate::unix::macos::MacOsOps
+                    }
+                },
+            );
+        }
+        // Release builds panic=abort so the runtime aborts anyway; a debug
+        // (unwind) build must NOT unwind past the hook with the floor
+        // still loaded — abort explicitly.
+        std::process::abort();
+    }));
+
     let args = Args::parse();
 
     // Setup logging
@@ -289,20 +322,27 @@ async fn start_dashboard(
         .filter_map(|c| match c.parse() {
             Ok(net) => Some(net),
             Err(e) => {
-                warn!("Dashboard: ignoring invalid allow_cidrs entry {:?}: {}", c, e);
+                warn!(
+                    "Dashboard: ignoring invalid allow_cidrs entry {:?}: {}",
+                    c, e
+                );
                 None
             }
         })
         .collect();
     if allow.is_empty() {
-        warn!("Dashboard: allow_cidrs is empty after parsing — not starting (would 403 everything)");
+        warn!(
+            "Dashboard: allow_cidrs is empty after parsing — not starting (would 403 everything)"
+        );
         return;
     }
     if !config.dashboard.listen_address.starts_with("127.")
         && !config.dashboard.listen_address.starts_with("[::1]")
-        && config.dashboard.allow_cidrs.iter().all(|c| {
-            c.starts_with("127.") || c.starts_with("::1")
-        })
+        && config
+            .dashboard
+            .allow_cidrs
+            .iter()
+            .all(|c| c.starts_with("127.") || c.starts_with("::1"))
     {
         warn!(
             "Dashboard: listening on {} but allow_cidrs only covers localhost — \
@@ -384,7 +424,10 @@ async fn run_socks5(config: ClientConfig) -> Result<()> {
                     match with_port.parse() {
                         Ok(addr) => nameservers.push(addr),
                         Err(e) => {
-                            warn!("Failed to parse DNS nameserver '{}': {}. Expected format: ip:port or bare ip", ns_str, e);
+                            warn!(
+                                "Failed to parse DNS nameserver '{}': {}. Expected format: ip:port or bare ip",
+                                ns_str, e
+                            );
                         }
                     }
                 }
@@ -431,12 +474,13 @@ async fn run_socks5(config: ClientConfig) -> Result<()> {
 
     // Optionally start HTTP proxy (shares mux tunnel with SOCKS5)
     if config.http_proxy.enabled {
-        let http_listen: SocketAddr = config.http_proxy.listen_address.parse().with_context(|| {
-            format!(
-                "Invalid HTTP proxy listen address: {}",
-                config.http_proxy.listen_address
-            )
-        })?;
+        let http_listen: SocketAddr =
+            config.http_proxy.listen_address.parse().with_context(|| {
+                format!(
+                    "Invalid HTTP proxy listen address: {}",
+                    config.http_proxy.listen_address
+                )
+            })?;
 
         let http_proxy = http_proxy::HttpProxy::new(
             http_listen,
@@ -482,7 +526,11 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
 
     info!("Starting R-VPN Client in TUN mode (full VPN)");
     info!("Server: {}", config.server_address);
-    let if_name = config.tun.interface_name.as_deref().unwrap_or("(auto-assigned by OS)");
+    let if_name = config
+        .tun
+        .interface_name
+        .as_deref()
+        .unwrap_or("(auto-assigned by OS)");
     info!("TUN interface: {} (IP will be assigned by server)", if_name);
 
     // Save PID file
@@ -514,6 +562,47 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         .context("Failed to prepare the route state directory")?;
     #[cfg(windows)]
     crate::windows::routes::restore_from_state_file(&route_state_path);
+    // Unix: same crash-restore contract — if a previous run died after
+    // writing its state file, put the routing/DNS state back before
+    // anything touches the network. The file is only trusted when it is
+    // root-owned and not group/world-writable (checked in read_state);
+    // restore is only performed when we are root, since route/networksetup
+    // mutations need it.
+    // Take the instance lock BEFORE any startup restore, and hold it
+    // for the process life — a second instance's crash-restore would tear
+    // the live session's routes and DNS down. `_instance_lock` must stay
+    // alive until process exit.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let _instance_lock =
+        crate::unix::routes::acquire_state_lock(&crate::unix::routes::state_path()).map_err(
+            |e| {
+                error!("{}", e);
+                e
+            },
+        )?;
+    #[cfg(target_os = "macos")]
+    {
+        crate::unix::routes::restore_from_state_file(&crate::unix::routes::state_path(), |_| {
+            crate::unix::macos::MacOsOps
+        });
+        // Always remove our own floor (pf anchor) by name: a previous run
+        // that crashed in the unlink gap leaves the block installed with no
+        // state file, and without this the user is offline until reboot.
+        crate::unix::routes::remove_leftover_floor(&crate::unix::macos::MacOsOps);
+    }
+    #[cfg(target_os = "linux")]
+    crate::unix::routes::restore_from_state_file(&crate::unix::routes::state_path(), |state| {
+        crate::unix::linux::LinuxOps::new(state.tun_name.clone())
+    });
+    #[cfg(target_os = "linux")]
+    {
+        // Always remove our own floor (nft table) by name: a previous run
+        // that crashed in the unlink gap leaves the block installed with no
+        // state file, and without this the user is offline until reboot.
+        crate::unix::routes::remove_leftover_floor(&crate::unix::linux::LinuxOps::new(
+            String::new(),
+        ));
+    }
     #[cfg(windows)]
     {
         let legacy = config.data_dir.join("route_state.json");
@@ -538,13 +627,38 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     let server_ip = resolve_server_ipv4(&host, port)
         .with_context(|| format!("Failed to resolve VPN server '{}'", host))?;
 
+    // Unix: TUN mode needs root (route/DNS mutations). Refuse early rather
+    // than mid-attempt.
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            anyhow::bail!("TUN mode requires root on macOS/Linux: run with sudo");
+        }
+    }
+
+    // Unix: resolve the relay once per session (A and AAAA); a host route
+    // pins each resolved address for the whole session, mirroring the
+    // Windows pinned-address contract.
+    #[cfg(unix)]
+    let relay_addrs = resolve_server_addrs(&host, port)
+        .with_context(|| format!("Failed to resolve VPN server '{}'", host))?;
+
     // Windows: every attempt of this session dials the pinned address;
     // SNI, the WebSocket Host header and the identity pin keep the
     // hostname, so TLS verification and known_hosts are unaffected.
     #[cfg(windows)]
-    let dial_override = Some(std::net::SocketAddr::new(std::net::IpAddr::V4(server_ip), port));
-    #[cfg(not(windows))]
-    let dial_override: Option<std::net::SocketAddr> = None;
+    let dial_override = Some(std::net::SocketAddr::new(
+        std::net::IpAddr::V4(server_ip),
+        port,
+    ));
+    // Unix: same pinned-address contract — dial the session-resolved
+    // address, because after DNS points into the tunnel a per-attempt
+    // re-resolve could never succeed. Host routes cover every resolved
+    // address; the pinned one is the first (v4 sorts first).
+    #[cfg(unix)]
+    let dial_override: Option<std::net::SocketAddr> =
+        Some(std::net::SocketAddr::new(relay_addrs[0], port));
 
     // Windows: verify wintun.dll once, before the reconnect loop. The hash
     // pin, Authenticode signature and directory-trust checks are
@@ -579,13 +693,69 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     #[cfg(windows)]
     let mut service_blocks_held = false;
 
+    // Unix: the route+DNS guard is session-scoped — it stays installed
+    // across reconnect attempts (fail closed: traffic and DNS must not
+    // leak to the physical interface during the gap between attempts).
+    // It is restored only when run_tun exits: explicit disconnect,
+    // shutdown signal, or giving up for good. A reconnect landing on a
+    // differently-named tun device swaps the routes via
+    // replace_for_reconnect, keeping DNS pointed at the tunnel.
+    #[cfg(target_os = "macos")]
+    let mut unix_route_guard: Option<
+        crate::unix::routes::RouteGuard<crate::unix::macos::MacOsOps>,
+    > = None;
+    #[cfg(target_os = "linux")]
+    let mut unix_route_guard: Option<
+        crate::unix::routes::RouteGuard<crate::unix::linux::LinuxOps>,
+    > = None;
+    #[cfg(unix)]
+    let mut dns_carried: Option<crate::unix::routes::DnsCarried> = None;
+
+    // Unix: the blocking floor goes in BEFORE the relay connection opens.
+    // pf normalizes a bare TCP pass rule to `flags S/SA keep state`, so a
+    // floor loaded after the WebSocket connects has no state for the
+    // established stream and its next packet hits `block return` — every
+    // first connect died ~0.6 s in (device-run finding). With the
+    // pre-floor the relay connection's own SYN creates its pf state. No
+    // tun device exists yet, so the floor omits its pass rules; when
+    // apply runs it sees the carried floor's empty device name and
+    // reloads the rules for the real device.
+    #[cfg(target_os = "macos")]
+    {
+        let token = crate::unix::routes::pre_install_floor(
+            &crate::unix::macos::MacOsOps,
+            &relay_addrs,
+            &crate::unix::routes::state_path(),
+        )?;
+        dns_carried = Some(crate::unix::routes::DnsCarried {
+            backup: Default::default(),
+            dns_we_set: Vec::new(),
+            tun_name: String::new(),
+            floor_token: token,
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let token = crate::unix::routes::pre_install_floor(
+            &crate::unix::linux::LinuxOps::new(String::new()),
+            &relay_addrs,
+            &crate::unix::routes::state_path(),
+        )?;
+        dns_carried = Some(crate::unix::routes::DnsCarried {
+            backup: Default::default(),
+            dns_we_set: Vec::new(),
+            tun_name: String::new(),
+            floor_token: token,
+        });
+    }
+
     // TLS session resumption store for the single TUN-mode server. Held here
     // (outside the reconnect loop) so every reconnect offers the cached TLS
     // 1.3 ticket instead of paying a full handshake.
     let resumption_store = rvpn_tls::ResumptionStore::new();
 
     // Set up signal handling for graceful shutdown
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
     // Spawn signal handler task
     tokio::spawn(async move {
@@ -594,6 +764,10 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
 
     // Optionally start the stats dashboard (exits with the shutdown signal)
     start_dashboard(&config, Some(shutdown_rx.clone())).await;
+
+    // Deferred give-up error: set inside the loop, returned after the
+    // stranded-state cleanup below has run.
+    let mut give_up_err: Option<anyhow::Error> = None;
 
     // Main reconnection loop
     loop {
@@ -608,18 +782,28 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         // attempts and must give up here instead of looping forever — each
         // Windows retry creates a fresh wintun adapter.
         if reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
-            error!("Max connection attempts ({}) reached, giving up", MAX_RECONNECT_ATTEMPTS);
+            error!(
+                "Max connection attempts ({}) reached, giving up",
+                MAX_RECONNECT_ATTEMPTS
+            );
             // Fail closed: the leak-protection blocks stay up; park until
             // Disconnect instead of silently reopening networking.
             #[cfg(windows)]
             park_for_disconnect_if_blocked(service_blocks_held, &shutdown_rx).await;
-            return Err(anyhow::anyhow!("Failed to connect after {} attempts", MAX_RECONNECT_ATTEMPTS));
+            give_up_err = Some(anyhow::anyhow!(
+                "Failed to connect after {} attempts",
+                MAX_RECONNECT_ATTEMPTS
+            ));
+            break;
         }
 
         // Connect VPN tunnel
         info!(
             "Connecting VPN tunnel to {}:{}{} (attempt {})",
-            host, port, path, reconnect_attempts + 1
+            host,
+            port,
+            path,
+            reconnect_attempts + 1
         );
 
         let tunnel = match VpnTunnel::connect(
@@ -646,17 +830,30 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 reconnect_attempts += 1;
                 dashboard::record_reconnect();
                 if reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
-                    error!("Max connection attempts ({}) reached, giving up", MAX_RECONNECT_ATTEMPTS);
+                    error!(
+                        "Max connection attempts ({}) reached, giving up",
+                        MAX_RECONNECT_ATTEMPTS
+                    );
                     // Fail closed: the leak-protection blocks stay up; park
                     // until Disconnect instead of silently reopening
                     // networking.
                     #[cfg(windows)]
                     park_for_disconnect_if_blocked(service_blocks_held, &shutdown_rx).await;
-                    return Err(anyhow::anyhow!("Failed to connect after {} attempts: {:#}", MAX_RECONNECT_ATTEMPTS, e));
+                    give_up_err = Some(anyhow::anyhow!(
+                        "Failed to connect after {} attempts: {:#}",
+                        MAX_RECONNECT_ATTEMPTS,
+                        e
+                    ));
+                    break;
                 }
                 let delay = retry_delay(reconnect_attempts);
-                warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                tokio::time::sleep(delay).await;
+                warn!(
+                    "Retrying in {} ms (attempt {}/{})",
+                    delay.as_millis(),
+                    reconnect_attempts,
+                    MAX_RECONNECT_ATTEMPTS
+                );
+                retry_sleep(delay, &mut shutdown_rx).await;
                 continue;
             }
         };
@@ -664,7 +861,11 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         // Get the server-assigned virtual IP and gateway
         let (virtual_ip, gateway_ip, mtu) = {
             let tunnel_guard = tunnel.read().await;
-            (tunnel_guard.virtual_ip, tunnel_guard.gateway_ip, tunnel_guard.mtu)
+            (
+                tunnel_guard.virtual_ip,
+                tunnel_guard.gateway_ip,
+                tunnel_guard.mtu,
+            )
         };
 
         // Build the IP CIDR string from the server-assigned IP
@@ -676,17 +877,28 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 error!("No IP address assigned by server - TUN mode requires server-assigned IP");
                 reconnect_attempts += 1;
                 let delay = retry_delay(reconnect_attempts);
-                warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                tokio::time::sleep(delay).await;
+                warn!(
+                    "Retrying in {} ms (attempt {}/{})",
+                    delay.as_millis(),
+                    reconnect_attempts,
+                    MAX_RECONNECT_ATTEMPTS
+                );
+                retry_sleep(delay, &mut shutdown_rx).await;
                 continue;
             }
         };
 
         // Log gateway info (gateway is derived if not sent by server)
         if let Some(gw) = gateway_ip {
-            info!("Server assigned IP: {}, Gateway: {}, MTU: {}", ip_cidr, gw, mtu);
+            info!(
+                "Server assigned IP: {}, Gateway: {}, MTU: {}",
+                ip_cidr, gw, mtu
+            );
         } else {
-            info!("Server assigned IP: {}, MTU: {} (gateway will be derived)", ip_cidr, mtu);
+            info!(
+                "Server assigned IP: {}, MTU: {} (gateway will be derived)",
+                ip_cidr, mtu
+            );
         }
 
         // Create TUN device with server-assigned IP
@@ -699,7 +911,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 reconnect_attempts += 1;
                 let delay = retry_delay(reconnect_attempts);
                 warn!("Retrying TUN device creation in {} ms", delay.as_millis());
-                tokio::time::sleep(delay).await;
+                retry_sleep(delay, &mut shutdown_rx).await;
                 continue;
             }
         };
@@ -730,8 +942,13 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                         error!("Failed to query the tunnel adapter index: {:#}", e);
                         reconnect_attempts += 1;
                         let delay = retry_delay(reconnect_attempts);
-                        warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                        tokio::time::sleep(delay).await;
+                        warn!(
+                            "Retrying in {} ms (attempt {}/{})",
+                            delay.as_millis(),
+                            reconnect_attempts,
+                            MAX_RECONNECT_ATTEMPTS
+                        );
+                        retry_sleep(delay, &mut shutdown_rx).await;
                         continue;
                     }
                 };
@@ -743,16 +960,26 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     error!("Tunnel address did not materialize: {:#}", e);
                     reconnect_attempts += 1;
                     let delay = retry_delay(reconnect_attempts);
-                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                    tokio::time::sleep(delay).await;
+                    warn!(
+                        "Retrying in {} ms (attempt {}/{})",
+                        delay.as_millis(),
+                        reconnect_attempts,
+                        MAX_RECONNECT_ATTEMPTS
+                    );
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
                 if let Err(e) = crate::windows::routes::force_dad_preferred(if_index, assigned_ip) {
                     error!("Failed to finalize tunnel address DAD state: {:#}", e);
                     reconnect_attempts += 1;
                     let delay = retry_delay(reconnect_attempts);
-                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                    tokio::time::sleep(delay).await;
+                    warn!(
+                        "Retrying in {} ms (attempt {}/{})",
+                        delay.as_millis(),
+                        reconnect_attempts,
+                        MAX_RECONNECT_ATTEMPTS
+                    );
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             }
@@ -790,11 +1017,19 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             let adapter_name = match tun_device.adapter_name() {
                 Ok(n) => n,
                 Err(e) => {
-                    error!("Failed to query the tunnel adapter name for the service Connect: {:#}", e);
+                    error!(
+                        "Failed to query the tunnel adapter name for the service Connect: {:#}",
+                        e
+                    );
                     reconnect_attempts += 1;
                     let delay = retry_delay(reconnect_attempts);
-                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                    tokio::time::sleep(delay).await;
+                    warn!(
+                        "Retrying in {} ms (attempt {}/{})",
+                        delay.as_millis(),
+                        reconnect_attempts,
+                        MAX_RECONNECT_ATTEMPTS
+                    );
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             };
@@ -830,8 +1065,13 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     error!("rvpn-service leak-protection install failed: {e:#}");
                     reconnect_attempts += 1;
                     let delay = retry_delay(reconnect_attempts);
-                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                    tokio::time::sleep(delay).await;
+                    warn!(
+                        "Retrying in {} ms (attempt {}/{})",
+                        delay.as_millis(),
+                        reconnect_attempts,
+                        MAX_RECONNECT_ATTEMPTS
+                    );
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             }
@@ -863,35 +1103,60 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             let adapter_index = match tun_device.adapter_index() {
                 Ok(i) => i,
                 Err(e) => {
-                    error!("Failed to query the tunnel adapter index for the tunnel permits: {:#}", e);
+                    error!(
+                        "Failed to query the tunnel adapter index for the tunnel permits: {:#}",
+                        e
+                    );
                     reconnect_attempts += 1;
                     let delay = retry_delay(reconnect_attempts);
-                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                    tokio::time::sleep(delay).await;
+                    warn!(
+                        "Retrying in {} ms (attempt {}/{})",
+                        delay.as_millis(),
+                        reconnect_attempts,
+                        MAX_RECONNECT_ATTEMPTS
+                    );
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             };
             let tunnel_luid = match crate::windows::routes::adapter_luid_value(adapter_index) {
                 Ok(luid) => luid,
                 Err(e) => {
-                    error!("Failed to resolve tunnel adapter LUID for the tunnel permits: {:#}", e);
+                    error!(
+                        "Failed to resolve tunnel adapter LUID for the tunnel permits: {:#}",
+                        e
+                    );
                     reconnect_attempts += 1;
                     let delay = retry_delay(reconnect_attempts);
-                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                    tokio::time::sleep(delay).await;
+                    warn!(
+                        "Retrying in {} ms (attempt {}/{})",
+                        delay.as_millis(),
+                        reconnect_attempts,
+                        MAX_RECONNECT_ATTEMPTS
+                    );
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             };
             match crate::windows::service_pipe::tunnel_permit(tunnel_luid) {
                 Ok(()) => {
-                    info!("Tunnel permits active for this attempt's adapter (DNS ALE + transport UDP/TCP 53, IPv4 kill-switch lift, inbound tunnel block; LUID {tunnel_luid:#x})");
+                    info!(
+                        "Tunnel permits active for this attempt's adapter (DNS ALE + transport UDP/TCP 53, IPv4 kill-switch lift, inbound tunnel block; LUID {tunnel_luid:#x})"
+                    );
                 }
                 Err(e) => {
-                    error!("rvpn-service tunnel permit failed ({e:#}); the kill switch would block the tunnel too");
+                    error!(
+                        "rvpn-service tunnel permit failed ({e:#}); the kill switch would block the tunnel too"
+                    );
                     reconnect_attempts += 1;
                     let delay = retry_delay(reconnect_attempts);
-                    warn!("Retrying in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                    tokio::time::sleep(delay).await;
+                    warn!(
+                        "Retrying in {} ms (attempt {}/{})",
+                        delay.as_millis(),
+                        reconnect_attempts,
+                        MAX_RECONNECT_ATTEMPTS
+                    );
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             }
@@ -917,22 +1182,38 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             let adapter_name = match tun_device.adapter_name() {
                 Ok(n) => n,
                 Err(e) => {
-                    error!("Failed to query the tunnel adapter name for route setup: {:#}", e);
+                    error!(
+                        "Failed to query the tunnel adapter name for route setup: {:#}",
+                        e
+                    );
                     reconnect_attempts += 1;
                     let delay = retry_delay(reconnect_attempts);
-                    warn!("Retrying route setup in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                    tokio::time::sleep(delay).await;
+                    warn!(
+                        "Retrying route setup in {} ms (attempt {}/{})",
+                        delay.as_millis(),
+                        reconnect_attempts,
+                        MAX_RECONNECT_ATTEMPTS
+                    );
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             };
             let adapter_index = match tun_device.adapter_index() {
                 Ok(i) => i,
                 Err(e) => {
-                    error!("Failed to query the tunnel adapter index for route setup: {:#}", e);
+                    error!(
+                        "Failed to query the tunnel adapter index for route setup: {:#}",
+                        e
+                    );
                     reconnect_attempts += 1;
                     let delay = retry_delay(reconnect_attempts);
-                    warn!("Retrying route setup in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                    tokio::time::sleep(delay).await;
+                    warn!(
+                        "Retrying route setup in {} ms (attempt {}/{})",
+                        delay.as_millis(),
+                        reconnect_attempts,
+                        MAX_RECONNECT_ATTEMPTS
+                    );
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             };
@@ -948,12 +1229,141 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     error!("Failed to set up tunnel routes: {:#}", e);
                     reconnect_attempts += 1;
                     let delay = retry_delay(reconnect_attempts);
-                    warn!("Retrying route setup in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
-                    tokio::time::sleep(delay).await;
+                    warn!(
+                        "Retrying route setup in {} ms (attempt {}/{})",
+                        delay.as_millis(),
+                        reconnect_attempts,
+                        MAX_RECONNECT_ATTEMPTS
+                    );
+                    retry_sleep(delay, &mut shutdown_rx).await;
                     continue;
                 }
             }
         };
+
+        // Unix: pin a host route for every relay address, cover IPv4 (two
+        // /1s) and IPv6 (blackholed without a v6 lease) via the tun device,
+        // and set system DNS to the tunnel servers — every change recorded
+        // in the root-only state file before it is applied, so a crash can
+        // be restored at startup. The guard is SESSION-scoped: it stays
+        // installed across reconnect attempts (fail closed) and restores
+        // only when run_tun exits. Apply once; on a reconnect with the
+        // same tun name the routes still match; on a new name, swap via
+        // replace_for_reconnect (DNS never leaves the tunnel).
+        #[cfg(unix)]
+        {
+            let tun_name = match tun_device.adapter_name() {
+                Ok(n) => n,
+                Err(e) => {
+                    error!(
+                        "Failed to query the tun device name for route setup: {:#}",
+                        e
+                    );
+                    reconnect_attempts += 1;
+                    let delay = retry_delay(reconnect_attempts);
+                    warn!(
+                        "Retrying route setup in {} ms (attempt {}/{})",
+                        delay.as_millis(),
+                        reconnect_attempts,
+                        MAX_RECONNECT_ATTEMPTS
+                    );
+                    retry_sleep(delay, &mut shutdown_rx).await;
+                    continue;
+                }
+            };
+            // Never trust name equality — utun/tun names are reused and
+            // the kernel drops the old device's routes, so EVERY attempt
+            // reinstalls and re-verifies. The old guard's routes are stale
+            // (its device is closed); DNS never leaves the tunnel and the
+            // DnsBackup carries forward.
+            {
+                if let Some(old) = unix_route_guard.take() {
+                    info!(
+                        "Reinstalling routes on '{}' for this attempt (previous device '{}'; its routes died with it); DNS stays on the tunnel",
+                        tun_name,
+                        old.tun_name()
+                    );
+                    dns_carried = Some(old.replace_for_reconnect());
+                }
+                let dns_servers: Vec<std::net::IpAddr> = tun_config
+                    .dns_servers
+                    .iter()
+                    .filter_map(|s| s.parse().ok())
+                    .collect();
+                let cfg = crate::unix::routes::RouteConfig {
+                    relay_addrs: relay_addrs.clone(),
+                    tun_name: tun_name.clone(),
+                    dns_servers,
+                    // The unix lease is IPv4-only today: v6 covering routes
+                    // go in as a blackhole (fail closed).
+                    has_v6_lease: false,
+                };
+                #[cfg(target_os = "macos")]
+                let ops = crate::unix::macos::MacOsOps;
+                #[cfg(target_os = "linux")]
+                let ops = crate::unix::linux::LinuxOps::new(tun_name);
+                // Pass a clone and consume dns_carried only on SUCCESS: an
+                // early failure (e.g. gateway read on a network change,
+                // exactly the reconnect case) must not drop the backup, or
+                // the next attempt re-captures tunnel DNS as "original".
+                let carried_arg = dns_carried.clone();
+                // The ops run root-owned subprocesses (route, networksetup,
+                // resolvectl, nft); run them on the blocking pool so the
+                // runtime thread is never stalled behind a slow fork/exec.
+                let apply_res = tokio::task::spawn_blocking(move || {
+                    crate::unix::routes::apply_with_ops(
+                        cfg,
+                        &crate::unix::routes::state_path(),
+                        ops,
+                        carried_arg,
+                    )
+                })
+                .await
+                .expect("route setup task join");
+                match apply_res {
+                    Ok(g) => {
+                        dns_carried = None;
+                        unix_route_guard = Some(g);
+                    }
+                    Err(e) => {
+                        error!("Failed to set up tunnel routes: {:#}", e);
+                        // The failed attempt KEPT the blocking floor (and
+                        // any captured DNS) for the retry — pick up its
+                        // record from the state file so the retry neither
+                        // re-installs the floor (install_floor skips
+                        // pfctl -E when pf is already Enabled and would
+                        // report token 0, overwriting the earlier
+                        // attempt's real token) nor re-captures tunnel
+                        // DNS as "original". The state file is
+                        // authoritative: without this pickup a retry on
+                        // the FIRST connect goes in with no floor and no
+                        // DNS backup (the in-memory record was passed by
+                        // value) — fail-open. The loop-exit restore below
+                        // puts everything back on stop, give-up or signal.
+                        let had_carried = dns_carried.is_some();
+                        dns_carried = crate::unix::routes::carried_after_failed_apply(
+                            dns_carried.take(),
+                            &crate::unix::routes::state_path(),
+                        );
+                        if !had_carried && dns_carried.is_some() {
+                            info!(
+                                "the blocking floor and tunnel DNS stay up while route setup is retried — restored on stop or give-up"
+                            );
+                        }
+                        reconnect_attempts += 1;
+                        let delay = retry_delay(reconnect_attempts);
+                        warn!(
+                            "Retrying route setup in {} ms (attempt {}/{})",
+                            delay.as_millis(),
+                            reconnect_attempts,
+                            MAX_RECONNECT_ATTEMPTS
+                        );
+                        retry_sleep(delay, &mut shutdown_rx).await;
+                        continue;
+                    }
+                }
+            }
+        }
 
         // The connection is fully set up (handshake, TUN device, and on
         // Windows the WFP blocks and the routes above): only NOW does the
@@ -978,8 +1388,33 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             _route_guard.watchdog_luid(),
             crate::windows::routes::WIN32_WATCHDOG_OPS,
         );
-        #[cfg(not(windows))]
-        let watchdog = std::future::pending::<anyhow::Result<()>>();
+        // Unix: same contract — re-verify every 2s that DNS is still ours
+        // (macOS network-service changes silently re-point it; the watchdog
+        // reapplies) and that the probe addresses still resolve via the tun
+        // while the relay addresses still escape it (a drift reports loudly
+        // and surfaces as a disconnect; routes are never self-healed).
+        #[cfg(target_os = "macos")]
+        let watchdog = crate::unix::routes::watchdog(
+            unix_route_guard
+                .as_ref()
+                .expect("guard set before run")
+                .watchdog_snapshot(),
+            crate::unix::macos::MacOsOps,
+        );
+        #[cfg(target_os = "linux")]
+        let watchdog = crate::unix::routes::watchdog(
+            unix_route_guard
+                .as_ref()
+                .expect("guard set before run")
+                .watchdog_snapshot(),
+            crate::unix::linux::LinuxOps::new(
+                unix_route_guard
+                    .as_ref()
+                    .expect("guard set before run")
+                    .tun_name()
+                    .to_string(),
+            ),
+        );
         let run_result = tokio::select! {
             result = tun_device.run(tunnel, local_shutdown_rx) => {
                 Some(result)
@@ -1011,26 +1446,89 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 dashboard::record_reconnect();
 
                 if reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
-                    error!("Max reconnection attempts ({}) reached, giving up", MAX_RECONNECT_ATTEMPTS);
+                    error!(
+                        "Max reconnection attempts ({}) reached, giving up",
+                        MAX_RECONNECT_ATTEMPTS
+                    );
                     // Fail closed: the leak-protection blocks stay up; park
                     // until Disconnect instead of silently reopening
                     // networking.
                     #[cfg(windows)]
                     park_for_disconnect_if_blocked(service_blocks_held, &shutdown_rx).await;
-                    return Err(anyhow::anyhow!("Tunnel disconnected after {} reconnection attempts: {:#}", MAX_RECONNECT_ATTEMPTS, e));
+                    give_up_err = Some(anyhow::anyhow!(
+                        "Tunnel disconnected after {} reconnection attempts: {:#}",
+                        MAX_RECONNECT_ATTEMPTS,
+                        e
+                    ));
+                    break;
                 }
 
                 let delay = retry_delay(reconnect_attempts);
-                warn!("Tunnel disconnected, reconnecting in {} ms (attempt {}/{})", delay.as_millis(), reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+                warn!(
+                    "Tunnel disconnected, reconnecting in {} ms (attempt {}/{})",
+                    delay.as_millis(),
+                    reconnect_attempts,
+                    MAX_RECONNECT_ATTEMPTS
+                );
 
                 // Brief pause before reconnect
-                tokio::time::sleep(delay).await;
+                retry_sleep(delay, &mut shutdown_rx).await;
             }
             None => {
                 // Shutdown was triggered
                 break;
             }
         }
+    }
+
+    // Unix: a loop exit WITHOUT a route guard but WITH a carried DNS
+    // record means a connect attempt (first connect or reconnect) failed
+    // and the retry never landed — DNS is still pointed at the tunnel and
+    // the blocking floor is still loaded. Restore from the state file
+    // (rewritten DNS+floor-only by the failed attempt's rollback), so
+    // stopping during the gap never strands the block or the tunnel DNS
+    // across a reboot.
+    #[cfg(unix)]
+    if unix_route_guard.is_none() && dns_carried.is_some() {
+        tracing::warn!(
+            "exiting with DNS and the blocking floor still held from a failed connect attempt — restoring"
+        );
+        #[cfg(target_os = "macos")]
+        let restored_from_file = crate::unix::routes::restore_from_state_file(
+            &crate::unix::routes::state_path(),
+            |_| crate::unix::macos::MacOsOps,
+        );
+        #[cfg(target_os = "linux")]
+        let restored_from_file = crate::unix::routes::restore_from_state_file(
+            &crate::unix::routes::state_path(),
+            |state| crate::unix::linux::LinuxOps::new(state.tun_name.clone()),
+        );
+        // The state file's DNS-only rewrite is best-effort: when it never
+        // landed (write error is logged at write time), restore from the
+        // in-memory carried record instead — a stranded exit must never
+        // keep the block and tunnel DNS over a best-effort write.
+        if !restored_from_file {
+            #[cfg(target_os = "macos")]
+            {
+                let ops = crate::unix::macos::MacOsOps;
+                crate::unix::routes::restore_from_carried(
+                    &ops,
+                    dns_carried.as_ref().expect("checked above"),
+                    &crate::unix::routes::state_path(),
+                );
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let carried = dns_carried.as_ref().expect("checked above");
+                let ops = crate::unix::linux::LinuxOps::new(carried.tun_name.clone());
+                crate::unix::routes::restore_from_carried(
+                    &ops,
+                    carried,
+                    &crate::unix::routes::state_path(),
+                );
+            }
+        }
+        dns_carried = None;
     }
 
     // Windows: the session's WFP filters are service-owned and non-dynamic
@@ -1040,7 +1538,43 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     #[cfg(windows)]
     service_disconnect_if_held(service_blocks_held);
     info!("TUN mode shutdown complete");
+    give_up_result(give_up_err)
+}
+
+/// Give-up: when the retry budget runs out the client EXITS (no
+/// blocked-but-running state; a persistent kill switch is a separate
+/// opt-in decision). The loop-exit restore has already put the floor and
+/// DNS back; the process result is an error so shells and supervisors see
+/// the failure — an exit-0 here once survived every test (Maya's M4a).
+fn give_up_result(give_up_err: Option<anyhow::Error>) -> anyhow::Result<()> {
+    if let Some(e) = give_up_err {
+        error!(
+            "the VPN has stopped after too many failed attempts — traffic is no longer protected"
+        );
+        return Err(e);
+    }
     Ok(())
+}
+
+/// A retry-backoff sleep that wakes on the shutdown signal: SIGTERM
+/// landing during a long backoff must act within about a second, not
+/// after the 30 s cap — the floor blocks everything the whole time.
+async fn retry_sleep(
+    delay: std::time::Duration,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => {}
+        r = shutdown_rx.changed() => {
+            if r.is_err() {
+                // Sender dropped (the signal task panicked): changed()
+                // returns immediately forever, which would collapse every
+                // backoff to zero. Wait the delay out instead — the
+                // attempt counter still bounds the retries.
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
 }
 
 /// Windows: ask rvpn-service to delete this session's WFP filters (the
@@ -1063,7 +1597,10 @@ fn service_disconnect_if_held(blocks_held: bool) {
     }
 }
 
-/// Handle shutdown signals (SIGINT, SIGTERM on Unix; Ctrl+C on Windows)
+/// Handle shutdown signals (SIGINT, SIGTERM, SIGHUP and SIGQUIT on Unix;
+/// Ctrl+C on Windows). SIGHUP is what closing the terminal sends — without
+/// it the process dies with routes, DNS and the blocking floor left in
+/// place.
 async fn handle_signals(shutdown_tx: tokio::sync::watch::Sender<bool>) {
     #[cfg(unix)]
     {
@@ -1071,6 +1608,10 @@ async fn handle_signals(shutdown_tx: tokio::sync::watch::Sender<bool>) {
             .expect("Failed to create SIGINT handler");
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("Failed to create SIGTERM handler");
+        let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            .expect("Failed to create SIGHUP handler");
+        let mut sigquit = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::quit())
+            .expect("Failed to create SIGQUIT handler");
 
         tokio::select! {
             _ = sigint.recv() => {
@@ -1078,6 +1619,12 @@ async fn handle_signals(shutdown_tx: tokio::sync::watch::Sender<bool>) {
             }
             _ = sigterm.recv() => {
                 info!("Received SIGTERM, initiating graceful shutdown...");
+            }
+            _ = sighup.recv() => {
+                info!("Received SIGHUP, initiating graceful shutdown...");
+            }
+            _ = sigquit.recv() => {
+                info!("Received SIGQUIT, initiating graceful shutdown...");
             }
         }
     }
@@ -1117,8 +1664,7 @@ async fn shutdown_rx_changed(shutdown_rx: &tokio::sync::watch::Receiver<bool>) {
 /// (failover or a DNS move) the attempts keep hitting the old one and
 /// park here; a manual Disconnect then Connect re-resolves and recovers.
 #[cfg(windows)]
-const BLOCKED_GIVE_UP_MESSAGE: &str =
-    "NETWORKING BLOCKED (fail closed): leak-protection blocks (IPv6, off-tunnel DNS, \
+const BLOCKED_GIVE_UP_MESSAGE: &str = "NETWORKING BLOCKED (fail closed): leak-protection blocks (IPv6, off-tunnel DNS, \
      LAN name resolution, IPv4 kill switch) are still active. Press Disconnect (Ctrl+C) to \
      restore networking. The rvpn-service owns the kill switch, so a client crash leaves \
      the machine offline: recover with `rvpn --disconnect` or by reconnecting. If the server \
@@ -1189,6 +1735,26 @@ fn resolve_server_ipv4_with_ops(
         .ok_or_else(|| anyhow::anyhow!("DNS returned no IPv4 address for '{}'", host))
 }
 
+/// Unix: resolve every address (A and AAAA) for the server once per
+/// session. Each resolved address gets a pinned host route for the session,
+/// so relay DNS moves mid-session do not strand reconnects (mirrors the
+/// Windows pinned-address contract).
+#[cfg(unix)]
+fn resolve_server_addrs(host: &str, port: u16) -> Result<Vec<std::net::IpAddr>> {
+    use std::net::ToSocketAddrs;
+    let mut addrs: Vec<std::net::IpAddr> = format!("{}:{}", host, port)
+        .to_socket_addrs()?
+        .into_iter()
+        .map(|addr| addr.ip())
+        .collect();
+    addrs.sort();
+    addrs.dedup();
+    if addrs.is_empty() {
+        anyhow::bail!("DNS returned no addresses for '{}'", host);
+    }
+    Ok(addrs)
+}
+
 /// Parse server URL into (host, port, path) components
 fn parse_server_url(url: &str) -> (String, u16, String) {
     // Handle ws:// and wss:// URLs
@@ -1207,7 +1773,9 @@ fn parse_server_url(url: &str) -> (String, u16, String) {
     if host_port.starts_with('[') {
         if let Some(bracket_end) = host_port.find(']') {
             let host = host_port[1..bracket_end].to_string();
-            let port = if bracket_end + 1 < host_port.len() && host_port.as_bytes()[bracket_end + 1] == b':' {
+            let port = if bracket_end + 1 < host_port.len()
+                && host_port.as_bytes()[bracket_end + 1] == b':'
+            {
                 host_port[bracket_end + 2..].parse().unwrap_or(443)
             } else {
                 443
@@ -1227,7 +1795,7 @@ fn parse_server_url(url: &str) -> (String, u16, String) {
 
 /// Generate a new identity key
 fn keygen(output: PathBuf) -> Result<()> {
-    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
     use rvpn_core::crypto::IdentityKey;
 
     let identity = IdentityKey::generate();
@@ -1449,6 +2017,14 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn give_up_exits_non_zero() {
+        // Give-up must not exit 0 — shells and supervisors must see the
+        // VPN stopped (Maya's M4a survived without this pin).
+        assert!(give_up_result(Some(anyhow::anyhow!("route setup failed"))).is_err());
+        assert!(give_up_result(None).is_ok());
+    }
+
     /// Retry delays must grow exponentially up to the cap, with jitter
     /// staying within ±20% and never collapsing to zero, so a deterministic
     /// failure can never hot-loop.
@@ -1491,7 +2067,10 @@ mod tests {
             resolve: |_host, port| {
                 Ok(vec![
                     std::net::SocketAddr::new(std::net::IpAddr::V6("::1".parse().unwrap()), port),
-                    std::net::SocketAddr::new(std::net::IpAddr::V4("203.0.113.7".parse().unwrap()), port),
+                    std::net::SocketAddr::new(
+                        std::net::IpAddr::V4("203.0.113.7".parse().unwrap()),
+                        port,
+                    ),
                 ])
             },
         };
@@ -1537,8 +2116,8 @@ mod tests {
                 )])
             },
         };
-        let server_ip = resolve_server_ipv4_with_ops("vpn.example.com", 443, ops)
-            .expect("resolve once");
+        let server_ip =
+            resolve_server_ipv4_with_ops("vpn.example.com", 443, ops).expect("resolve once");
         assert_eq!(
             RESOLVE_CALLS.load(Ordering::SeqCst),
             1,

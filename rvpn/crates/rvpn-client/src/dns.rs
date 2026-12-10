@@ -77,7 +77,11 @@ pub struct SmartDnsResolver {
 impl SmartDnsResolver {
     pub fn new(use_fakeip: bool) -> Self {
         Self {
-            fakeip_pool: if use_fakeip { Some(Mutex::new(FakeIpPool::new())) } else { None },
+            fakeip_pool: if use_fakeip {
+                Some(Mutex::new(FakeIpPool::new()))
+            } else {
+                None
+            },
             use_fakeip,
         }
     }
@@ -117,9 +121,9 @@ mod tests {
     #[test]
     fn test_fake_ip_pool_query_allocates_ip() {
         let mut pool = FakeIpPool::new();
-        
+
         let ip = pool.query("example.com");
-        
+
         // Should be in the 198.18.0.0/15 range
         assert!(FakeIpPool::is_fake_ip(ip));
         assert_eq!(ip.octets()[0], 198);
@@ -129,10 +133,10 @@ mod tests {
     #[test]
     fn test_fake_ip_pool_query_caches_same_domain() {
         let mut pool = FakeIpPool::new();
-        
+
         let ip1 = pool.query("example.com");
         let ip2 = pool.query("example.com");
-        
+
         // Same domain should return the same IP
         assert_eq!(ip1, ip2);
     }
@@ -140,10 +144,10 @@ mod tests {
     #[test]
     fn test_fake_ip_pool_query_different_domains() {
         let mut pool = FakeIpPool::new();
-        
+
         let ip1 = pool.query("example.com");
         let ip2 = pool.query("google.com");
-        
+
         // Different domains should get different IPs
         assert_ne!(ip1, ip2);
     }
@@ -151,21 +155,21 @@ mod tests {
     #[test]
     fn test_fake_ip_pool_resolve() {
         let mut pool = FakeIpPool::new();
-        
+
         let ip = pool.query("example.com");
         let resolved = pool.resolve(ip);
-        
+
         assert_eq!(resolved, Some("example.com"));
     }
 
     #[test]
     fn test_fake_ip_pool_resolve_unknown() {
         let pool = FakeIpPool::new();
-        
+
         // Try to resolve an IP that was never allocated
         let unknown_ip = Ipv4Addr::new(198, 18, 0, 100);
         let resolved = pool.resolve(unknown_ip);
-        
+
         assert_eq!(resolved, None);
     }
 
@@ -176,7 +180,7 @@ mod tests {
         assert!(FakeIpPool::is_fake_ip(Ipv4Addr::new(198, 18, 255, 255)));
         assert!(FakeIpPool::is_fake_ip(Ipv4Addr::new(198, 19, 0, 0)));
         assert!(FakeIpPool::is_fake_ip(Ipv4Addr::new(198, 19, 255, 255)));
-        
+
         // IPs outside the range
         assert!(!FakeIpPool::is_fake_ip(Ipv4Addr::new(198, 17, 255, 255)));
         assert!(!FakeIpPool::is_fake_ip(Ipv4Addr::new(198, 20, 0, 0)));
@@ -188,14 +192,14 @@ mod tests {
     #[test]
     fn test_fake_ip_pool_wraparound() {
         let mut pool = FakeIpPool::new();
-        
+
         // Set next_ip to just before the end of the range
         pool.next_ip = 0xC613FFFF; // 198.19.255.255
-        
+
         // Query should allocate 198.19.255.255
         let ip1 = pool.query("first.com");
         assert_eq!(ip1, Ipv4Addr::new(198, 19, 255, 255));
-        
+
         // Next query should wrap around to 198.18.0.0
         let ip2 = pool.query("second.com");
         assert_eq!(ip2, Ipv4Addr::new(198, 18, 0, 0));
@@ -204,16 +208,16 @@ mod tests {
     #[test]
     fn test_fake_ip_pool_sequential_allocation() {
         let mut pool = FakeIpPool::new();
-        
+
         let ip1 = pool.query("a.com");
         let ip2 = pool.query("b.com");
         let ip3 = pool.query("c.com");
-        
+
         // IPs should be sequential
         let ip1_u32: u32 = ip1.into();
         let ip2_u32: u32 = ip2.into();
         let ip3_u32: u32 = ip3.into();
-        
+
         assert_eq!(ip2_u32, ip1_u32 + 1);
         assert_eq!(ip3_u32, ip2_u32 + 1);
     }
@@ -235,9 +239,9 @@ mod tests {
     #[tokio::test]
     async fn test_smart_dns_resolver_resolve_fakeip() {
         let resolver = SmartDnsResolver::new(true);
-        
+
         let result = resolver.resolve("example.com").await;
-        
+
         assert!(result.is_ok());
         let ips = result.unwrap();
         assert_eq!(ips.len(), 1);

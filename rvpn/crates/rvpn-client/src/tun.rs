@@ -5,18 +5,18 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use futures::FutureExt;
-use tokio::sync::{mpsc, Mutex, RwLock};
-use tokio::time::{interval, Duration};
+use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::time::{Duration, interval};
 use tracing::{error, info, trace};
 
 use crate::config::TunConfig;
 use crate::tunnel::VpnTunnel;
 use crate::websocket::{Message, WebSocketWriter};
+#[cfg(windows)]
+use rvpn_core::WINTUN_TUNNEL_TYPE;
 use rvpn_core::crypto::DoubleRatchet;
 use rvpn_core::protocol::packet::parse_packet;
 use rvpn_core::protocol::{ControlMessage, MultiplexedFrame};
-#[cfg(windows)]
-use rvpn_core::WINTUN_TUNNEL_TYPE;
 
 /// Flow ID for TUN data frames (flow_id 0 is reserved for control messages)
 const DATA_FLOW_ID: u32 = 1;
@@ -143,6 +143,19 @@ impl TunDevice {
     /// in the Connect verb (it binds TunnelPermit to this name) and used
     /// for DNS setup via netsh.
     #[cfg(windows)]
+    pub fn adapter_name(&self) -> Result<String> {
+        let device = self
+            .device
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("TUN device not initialized"))?;
+        device
+            .name()
+            .map_err(|e| anyhow::anyhow!("Failed to get adapter name: {}", e))
+    }
+
+    /// Unix: the kernel-assigned interface name (utunN / tunN) — needed for
+    /// the covering routes and the Linux per-link DNS setup.
+    #[cfg(unix)]
     pub fn adapter_name(&self) -> Result<String> {
         let device = self
             .device

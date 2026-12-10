@@ -20,7 +20,7 @@ use crate::config::{ServerIdentityConfig, Socks5Mode};
 use crate::router::Router;
 use crate::server_pool::ServerPool;
 use crate::socks5_tunnel::{self, Socks5Tunnel};
-use crate::split_tunnel::{SplitTunnel, RoutingDecision};
+use crate::split_tunnel::{RoutingDecision, SplitTunnel};
 use crate::stream_relay::StreamRelay;
 use crate::tunnel_pool::TunnelPools;
 use rvpn_tls::TlsFingerprint;
@@ -137,10 +137,7 @@ pub async fn route_connection(
                 Some(ips) => {
                     let ip_decision = proxy.split_tunnel.decide(&target_host, &ips).await;
                     if ip_decision == RoutingDecision::Bypass {
-                        info!(
-                            "Host {} resolved to bypass IPs, bypassing VPN",
-                            target_host
-                        );
+                        info!("Host {} resolved to bypass IPs, bypassing VPN", target_host);
                     }
                     ip_decision
                 }
@@ -265,10 +262,16 @@ async fn handle_tunnel_multiplexed(
                 {
                     Ok(t) => t,
                     Err(e) => {
-                        warn!("Tunnel creation attempt {}/{} failed: {}", attempt, MAX_TUNNEL_RETRIES, e);
+                        warn!(
+                            "Tunnel creation attempt {}/{} failed: {}",
+                            attempt, MAX_TUNNEL_RETRIES, e
+                        );
                         last_err = Some(e);
                         if attempt < MAX_TUNNEL_RETRIES {
-                            tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                500 * attempt as u64,
+                            ))
+                            .await;
                         }
                         continue;
                     }
@@ -277,11 +280,14 @@ async fn handle_tunnel_multiplexed(
                 // Give the tunnel a moment to detect early death
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 if !t.is_alive() {
-                    warn!("Tunnel died within 200ms of creation (attempt {}/{}), retrying",
-                          attempt, MAX_TUNNEL_RETRIES);
+                    warn!(
+                        "Tunnel died within 200ms of creation (attempt {}/{}), retrying",
+                        attempt, MAX_TUNNEL_RETRIES
+                    );
                     last_err = Some(anyhow::anyhow!("Tunnel died immediately after creation"));
                     if attempt < MAX_TUNNEL_RETRIES {
-                        tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64))
+                            .await;
                     }
                     continue;
                 }
@@ -295,9 +301,16 @@ async fn handle_tunnel_multiplexed(
                 break;
             }
             if guard.is_none() {
-                return Err(last_err.unwrap_or_else(|| anyhow::anyhow!(
-                    "Failed to create multiplexed tunnel after {} attempts", MAX_TUNNEL_RETRIES
-                ))).context(format!("Failed to create multiplexed tunnel (mux_path='{}')", mux_path));
+                return Err(last_err.unwrap_or_else(|| {
+                    anyhow::anyhow!(
+                        "Failed to create multiplexed tunnel after {} attempts",
+                        MAX_TUNNEL_RETRIES
+                    )
+                }))
+                .context(format!(
+                    "Failed to create multiplexed tunnel (mux_path='{}')",
+                    mux_path
+                ));
             }
         }
         Arc::clone(guard.as_ref().unwrap())

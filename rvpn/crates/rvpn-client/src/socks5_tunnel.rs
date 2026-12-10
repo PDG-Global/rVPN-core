@@ -15,21 +15,21 @@ use std::sync::{Arc, Weak};
 use anyhow::{Context as _, Result};
 use bytes::Bytes;
 use rand::{Rng, SeedableRng};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, error, info, trace, warn};
 
 use rvpn_core::crypto::x3dh::X3DHInitiator;
 use rvpn_core::crypto::{DoubleRatchet, IdentityKey, X3DHPublicBundle};
-use rvpn_core::protocol::multiplex::{CreditWait, FlowSendCredits, FLOW_CREDIT_STALL_TIMEOUT};
+use rvpn_core::protocol::multiplex::{CreditWait, FLOW_CREDIT_STALL_TIMEOUT, FlowSendCredits};
 use rvpn_core::protocol::{ControlMessage, HandshakeMessage, MultiplexedFrame, PayloadType};
 
 use crate::config::ServerIdentityConfig;
 use crate::identity_verification::{
-    mismatch_is_fatal, persist_known_hosts, verify_server_identity, KnownHosts, VerificationResult,
+    KnownHosts, VerificationResult, mismatch_is_fatal, persist_known_hosts, verify_server_identity,
 };
 use crate::websocket::{
-    connect_websocket, split_websocket, Message, WebSocketReader, WebSocketTaskHandle,
-    WebSocketWriter,
+    Message, WebSocketReader, WebSocketTaskHandle, WebSocketWriter, connect_websocket,
+    split_websocket,
 };
 use rvpn_tls::{ResumptionStore, TlsFingerprint};
 

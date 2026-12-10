@@ -42,7 +42,9 @@ pub enum Request {
         server_port: u16,
         adapter_name: String,
     },
-    TunnelPermit { tunnel_luid: u64 },
+    TunnelPermit {
+        tunnel_luid: u64,
+    },
     Disconnect,
 }
 
@@ -157,7 +159,8 @@ fn send_request(request: &Request) -> Result<File> {
     pipe.write_all(&(payload.len() as u32).to_le_bytes())
         .and_then(|_| pipe.write_all(&payload))
         .context("writing the request to rvpn-service")?;
-    pipe.flush().context("flushing the request to rvpn-service")?;
+    pipe.flush()
+        .context("flushing the request to rvpn-service")?;
     Ok(pipe)
 }
 
@@ -210,14 +213,15 @@ pub fn connect(server_ip: Ipv4Addr, server_port: u16, adapter_name: &str) -> Con
     };
     let result = match read_reply(&mut pipe) {
         Ok(Reply::Connected { stale }) => Ok(stale),
-        Ok(Reply::Error { message }) => Err(anyhow::anyhow!("rvpn-service could not connect: {message}")),
-        Ok(other) => Err(anyhow::anyhow!("unexpected reply from rvpn-service: {other:?}")),
+        Ok(Reply::Error { message }) => {
+            Err(anyhow::anyhow!("rvpn-service could not connect: {message}"))
+        }
+        Ok(other) => Err(anyhow::anyhow!(
+            "unexpected reply from rvpn-service: {other:?}"
+        )),
         Err(e) => Err(e.context("the Connect reply was lost; the filters may be armed")),
     };
-    ConnectOutcome {
-        sent: true,
-        result,
-    }
+    ConnectOutcome { sent: true, result }
 }
 
 /// Install this attempt's LUID-scoped tunnel permits via the service's
@@ -227,7 +231,9 @@ pub fn connect(server_ip: Ipv4Addr, server_port: u16, adapter_name: &str) -> Con
 pub fn tunnel_permit(tunnel_luid: u64) -> Result<()> {
     match request(&Request::TunnelPermit { tunnel_luid })? {
         Reply::Ok => Ok(()),
-        Reply::Error { message } => bail!("rvpn-service could not install the tunnel permits: {message}"),
+        Reply::Error { message } => {
+            bail!("rvpn-service could not install the tunnel permits: {message}")
+        }
         other => bail!("unexpected reply from rvpn-service: {other:?}"),
     }
 }
@@ -267,8 +273,8 @@ impl Drop for HandleGuard {
 fn verify_server_is_local_system(pipe: &File) -> Result<()> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{
-        CreateWellKnownSid, EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
-        WinLocalSystemSid,
+        CreateWellKnownSid, EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER,
+        TokenUser, WinLocalSystemSid,
     };
     use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows::Win32::System::Threading::{
@@ -313,8 +319,15 @@ fn verify_server_is_local_system(pipe: &File) -> Result<()> {
     let mut system_sid_buf = [0u8; 16];
     let mut system_sid_size = system_sid_buf.len() as u32;
     let system_sid = PSID(system_sid_buf.as_mut_ptr() as *mut core::ffi::c_void);
-    unsafe { CreateWellKnownSid(WinLocalSystemSid, None, Some(system_sid), &mut system_sid_size) }
-        .context("cannot build the LocalSystem SID (fail closed)")?;
+    unsafe {
+        CreateWellKnownSid(
+            WinLocalSystemSid,
+            None,
+            Some(system_sid),
+            &mut system_sid_size,
+        )
+    }
+    .context("cannot build the LocalSystem SID (fail closed)")?;
     unsafe { EqualSid(user_sid, system_sid) }
         .context("the pipe server is not LocalSystem; refusing to trust it")?;
     verify_pipe_owner_is_local_system(pipe)
@@ -348,7 +361,10 @@ fn verify_pipe_owner_is_local_system(pipe: &File) -> Result<()> {
         )
     };
     if err != ERROR_SUCCESS {
-        bail!("cannot read the pipe's owner (fail closed): WIN32_ERROR({})", err.0);
+        bail!(
+            "cannot read the pipe's owner (fail closed): WIN32_ERROR({})",
+            err.0
+        );
     }
     // The owner SID points into the descriptor; keep it alive until the
     // comparison is done, then free it.
@@ -360,8 +376,15 @@ fn verify_pipe_owner_is_local_system(pipe: &File) -> Result<()> {
     let mut system_sid_buf = [0u8; 16];
     let mut system_sid_size = system_sid_buf.len() as u32;
     let system_sid = PSID(system_sid_buf.as_mut_ptr() as *mut core::ffi::c_void);
-    unsafe { CreateWellKnownSid(WinLocalSystemSid, None, Some(system_sid), &mut system_sid_size) }
-        .context("cannot build the LocalSystem SID (fail closed)")?;
+    unsafe {
+        CreateWellKnownSid(
+            WinLocalSystemSid,
+            None,
+            Some(system_sid),
+            &mut system_sid_size,
+        )
+    }
+    .context("cannot build the LocalSystem SID (fail closed)")?;
     unsafe { EqualSid(owner, system_sid) }
         .context("the pipe is not owned by LocalSystem; refusing to trust it")?;
     Ok(())
@@ -377,10 +400,7 @@ mod tests {
     /// objects.
     #[test]
     fn wire_format_matches_the_service() {
-        assert_eq!(
-            serde_json::to_string(&Request::Ping).unwrap(),
-            "\"Ping\""
-        );
+        assert_eq!(serde_json::to_string(&Request::Ping).unwrap(), "\"Ping\"");
         assert_eq!(
             serde_json::to_string(&Request::Disconnect).unwrap(),
             "\"Disconnect\""

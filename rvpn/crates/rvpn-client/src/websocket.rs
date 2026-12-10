@@ -14,8 +14,8 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio::time::Duration;
 use tokio_tungstenite::WebSocketStream;
-use tungstenite::handshake::client::generate_key;
 use tracing::trace;
+use tungstenite::handshake::client::generate_key;
 
 pub use tungstenite::Message;
 
@@ -186,7 +186,13 @@ pub async fn connect_websocket(
     let (ws_stream, _) = tokio_tungstenite::client_async(request, tls_stream)
         .await
         .map_err(|e| {
-            tracing::error!("WebSocket upgrade failed for {}:{}{}: {:?}", host, port, path, e);
+            tracing::error!(
+                "WebSocket upgrade failed for {}:{}{}: {:?}",
+                host,
+                port,
+                path,
+                e
+            );
             anyhow::anyhow!("WebSocket upgrade failed: {}", e)
         })?;
 

@@ -18,6 +18,7 @@ name = "rvpn"
 path = "src/main.rs"
 
 [dependencies]
+libc.workspace = true
 rvpn-core = { path = "../rvpn-core" }
 rvpn-tls = { path = "../rvpn-tls" }
 rvpn-split-tunnel = { path = "../rvpn-split-tunnel" }

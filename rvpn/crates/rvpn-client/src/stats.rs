@@ -45,8 +45,8 @@ impl StatsEntry {
     /// Format timestamp as human-readable string
     #[allow(dead_code)]
     pub fn formatted_time(&self) -> String {
-        let datetime = chrono::DateTime::from_timestamp(self.timestamp_secs as i64, 0)
-            .unwrap_or_default();
+        let datetime =
+            chrono::DateTime::from_timestamp(self.timestamp_secs as i64, 0).unwrap_or_default();
         datetime.format("%Y-%m-%d %H:%M:%S").to_string()
     }
 }
@@ -122,7 +122,7 @@ impl StatsHistory {
             .unwrap_or_default()
             .as_secs();
         let cutoff = now.saturating_sub(seconds);
-        
+
         self.entries
             .iter()
             .filter(|e| e.timestamp_secs >= cutoff)
@@ -134,13 +134,15 @@ impl StatsHistory {
         if self.entries.len() < 2 {
             return 0.0;
         }
-        
-        let total_msgs: u64 = self.entries.iter()
+
+        let total_msgs: u64 = self
+            .entries
+            .iter()
             .map(|e| e.snapshot.messages_received_total)
             .sum();
-        
+
         let duration_secs = self.entries.len() as u64 * self.collection_interval_secs;
-        
+
         if duration_secs > 0 {
             total_msgs as f64 / duration_secs as f64
         } else {
@@ -153,20 +155,20 @@ impl StatsHistory {
     pub fn detect_reconnections(&self) -> u32 {
         let mut reconnections = 0u32;
         let mut prev_uptime: Option<u64> = None;
-        
+
         for entry in &self.entries {
             let uptime = entry.snapshot.connection_uptime_secs;
-            
+
             // If uptime decreased, there was a reconnection
             if let Some(prev) = prev_uptime {
                 if uptime < prev {
                     reconnections += 1;
                 }
             }
-            
+
             prev_uptime = Some(uptime);
         }
-        
+
         reconnections
     }
 
@@ -251,18 +253,14 @@ impl StatsManager {
     }
 
     /// Create a new stats manager with custom config
-    /// 
+    ///
     /// # Arguments
     /// * `interval_secs` - Collection interval in seconds
     /// * `persist` - Whether to persist stats to disk
     /// * `data_dir` - Optional data directory (defaults to platform data dir)
-    pub async fn with_config(
-        interval_secs: u64, 
-        persist: bool,
-        data_dir: Option<PathBuf>
-    ) -> Self {
+    pub async fn with_config(interval_secs: u64, persist: bool, data_dir: Option<PathBuf>) -> Self {
         let data_dir = data_dir.unwrap_or_else(Self::default_data_dir);
-        
+
         // Try to load existing history
         let history = match StatsHistory::load_from(&data_dir).await {
             Ok(h) => {
@@ -298,22 +296,23 @@ impl StatsManager {
         let data_dir = self.data_dir.clone();
 
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(interval_secs));
+            let mut interval =
+                tokio::time::interval(tokio::time::Duration::from_secs(interval_secs));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
                 interval.tick().await;
-                
+
                 // Collect stats
                 if let Some(metrics) = global_metrics() {
                     let snapshot = metrics.snapshot().await;
                     let entry = StatsEntry::new(snapshot);
-                    
+
                     // Add to history
                     {
                         let mut h = history.write().await;
                         h.push(entry);
-                        
+
                         // Persist if enabled
                         if persist {
                             if let Err(e) = h.save_to(&data_dir).await {
@@ -321,7 +320,7 @@ impl StatsManager {
                             }
                         }
                     }
-                    
+
                     debug!("Stats collected and stored");
                 }
             }
@@ -344,10 +343,10 @@ impl StatsManager {
     #[allow(dead_code)]
     pub async fn get_current_stats(&self) -> anyhow::Result<String> {
         let mut output = String::new();
-        
+
         // Get latest historical entry as fallback
         let latest_entry = self.get_latest().await;
-        
+
         // Try to get current metrics directly for real-time data
         let current = if let Some(metrics) = global_metrics() {
             Some(metrics.snapshot().await)
@@ -367,34 +366,75 @@ impl StatsManager {
             let health = format!("{:?}", snapshot.connection_health);
             let health_display = match snapshot.connection_health {
                 crate::metrics::ConnectionHealth::Connected => format!("\x1b[32m{}\x1b[0m", health), // Green
-                crate::metrics::ConnectionHealth::Connecting => format!("\x1b[33m{}\x1b[0m", health), // Yellow
-                crate::metrics::ConnectionHealth::Reconnecting => format!("\x1b[33m{}\x1b[0m", health), // Yellow
-                crate::metrics::ConnectionHealth::Disconnected => format!("\x1b[31m{}\x1b[0m", health), // Red
+                crate::metrics::ConnectionHealth::Connecting => {
+                    format!("\x1b[33m{}\x1b[0m", health)
+                } // Yellow
+                crate::metrics::ConnectionHealth::Reconnecting => {
+                    format!("\x1b[33m{}\x1b[0m", health)
+                } // Yellow
+                crate::metrics::ConnectionHealth::Disconnected => {
+                    format!("\x1b[31m{}\x1b[0m", health)
+                } // Red
             };
 
             if is_historical {
-                output.push_str(&format!("║  Connection Status: {:<43} ║\n", 
-                    format!("{} (from history)", health_display)));
+                output.push_str(&format!(
+                    "║  Connection Status: {:<43} ║\n",
+                    format!("{} (from history)", health_display)
+                ));
             } else {
                 output.push_str(&format!("║  Connection Status: {:<43} ║\n", health_display));
             }
-            output.push_str(&format!("║  Uptime: {:>50} ║\n", format_duration(snapshot.connection_uptime_secs)));
+            output.push_str(&format!(
+                "║  Uptime: {:>50} ║\n",
+                format_duration(snapshot.connection_uptime_secs)
+            ));
             output.push_str("╠══════════════════════════════════════════════════════════════╣\n");
             output.push_str("║  Traffic Statistics                                          ║\n");
-            output.push_str(&format!("║    Messages Sent:     {:>38} ║\n", format_number(snapshot.messages_sent_total)));
-            output.push_str(&format!("║    Messages Received: {:>38} ║\n", format_number(snapshot.messages_received_total)));
-            output.push_str(&format!("║    Messages/sec:      {:>38.1} ║\n", snapshot.messages_received_per_sec));
-            output.push_str(&format!("║    Data Sent:         {:>38} ║\n", format_bytes(snapshot.bytes_sent_total)));
-            output.push_str(&format!("║    Data Received:     {:>38} ║\n", format_bytes(snapshot.bytes_received_total)));
+            output.push_str(&format!(
+                "║    Messages Sent:     {:>38} ║\n",
+                format_number(snapshot.messages_sent_total)
+            ));
+            output.push_str(&format!(
+                "║    Messages Received: {:>38} ║\n",
+                format_number(snapshot.messages_received_total)
+            ));
+            output.push_str(&format!(
+                "║    Messages/sec:      {:>38.1} ║\n",
+                snapshot.messages_received_per_sec
+            ));
+            output.push_str(&format!(
+                "║    Data Sent:         {:>38} ║\n",
+                format_bytes(snapshot.bytes_sent_total)
+            ));
+            output.push_str(&format!(
+                "║    Data Received:     {:>38} ║\n",
+                format_bytes(snapshot.bytes_received_total)
+            ));
             output.push_str("╠══════════════════════════════════════════════════════════════╣\n");
             output.push_str("║  Performance                                                 ║\n");
-            output.push_str(&format!("║    Decrypt Latency (p50): {:>33} ║\n", format_micros(snapshot.decryption_p50_us)));
-            output.push_str(&format!("║    Decrypt Latency (p99): {:>33} ║\n", format_micros(snapshot.decryption_p99_us)));
-            output.push_str(&format!("║    Decrypt Latency (avg): {:>33} ║\n", format_micros(snapshot.avg_decrypt_time_us as u64)));
-            output.push_str(&format!("║    Reorder Buffer Depth:  {:>33} ║\n", snapshot.reorder_buffer_depth));
+            output.push_str(&format!(
+                "║    Decrypt Latency (p50): {:>33} ║\n",
+                format_micros(snapshot.decryption_p50_us)
+            ));
+            output.push_str(&format!(
+                "║    Decrypt Latency (p99): {:>33} ║\n",
+                format_micros(snapshot.decryption_p99_us)
+            ));
+            output.push_str(&format!(
+                "║    Decrypt Latency (avg): {:>33} ║\n",
+                format_micros(snapshot.avg_decrypt_time_us as u64)
+            ));
+            output.push_str(&format!(
+                "║    Reorder Buffer Depth:  {:>33} ║\n",
+                snapshot.reorder_buffer_depth
+            ));
             output.push_str("╠══════════════════════════════════════════════════════════════╣\n");
             output.push_str("║  Quality Metrics                                             ║\n");
-            output.push_str(&format!("║    Reorder Events:    {:>38} ║\n", snapshot.messages_skipped));
+            output.push_str(&format!(
+                "║    Reorder Events:    {:>38} ║\n",
+                snapshot.messages_skipped
+            ));
             output.push_str(&format!("║    Dropped Messages:  {:>38} ║\n", 0u64));
         } else {
             output.push_str("║  No active connection or metrics history available          ║\n");
@@ -405,22 +445,39 @@ impl StatsManager {
         if !history.is_empty() {
             output.push_str("╠══════════════════════════════════════════════════════════════╣\n");
             output.push_str("║  Historical Summary                                          ║\n");
-            output.push_str(&format!("║    History Entries:   {:>38} ║\n", history.len()));
-            output.push_str(&format!("║    Collection Period: {:>38} ║\n", 
-                format_duration(history.len() as u64 * DEFAULT_COLLECTION_INTERVAL_SECS)));
-            output.push_str(&format!("║    Detected Reconnections: {:>32} ║\n", history.detect_reconnections()));
-            output.push_str(&format!("║    Avg Messages/sec:  {:>38.2} ║\n", history.avg_messages_per_second()));
-            
+            output.push_str(&format!(
+                "║    History Entries:   {:>38} ║\n",
+                history.len()
+            ));
+            output.push_str(&format!(
+                "║    Collection Period: {:>38} ║\n",
+                format_duration(history.len() as u64 * DEFAULT_COLLECTION_INTERVAL_SECS)
+            ));
+            output.push_str(&format!(
+                "║    Detected Reconnections: {:>32} ║\n",
+                history.detect_reconnections()
+            ));
+            output.push_str(&format!(
+                "║    Avg Messages/sec:  {:>38.2} ║\n",
+                history.avg_messages_per_second()
+            ));
+
             if let Some(oldest) = history.oldest() {
-                output.push_str(&format!("║    Oldest Entry:      {:>38} ║\n", oldest.formatted_time()));
+                output.push_str(&format!(
+                    "║    Oldest Entry:      {:>38} ║\n",
+                    oldest.formatted_time()
+                ));
             }
             if let Some(latest) = history.latest() {
-                output.push_str(&format!("║    Latest Entry:      {:>38} ║\n", latest.formatted_time()));
+                output.push_str(&format!(
+                    "║    Latest Entry:      {:>38} ║\n",
+                    latest.formatted_time()
+                ));
             }
         }
 
         output.push_str("╚══════════════════════════════════════════════════════════════╝\n");
-        
+
         Ok(output)
     }
 
@@ -429,12 +486,16 @@ impl StatsManager {
     pub async fn print_history(&self, entries: usize) -> anyhow::Result<String> {
         let history = self.get_history().await;
         let entries_to_show = entries.min(history.len());
-        
+
         let mut output = String::new();
         output.push_str("Recent Stats History (last {} entries):\n\n");
-        output.push_str("Timestamp            | Health     | Uptime | Msgs Recv | Msgs/sec | Latency(p50)\n");
-        output.push_str("---------------------|------------|--------|-----------|----------|-------------\n");
-        
+        output.push_str(
+            "Timestamp            | Health     | Uptime | Msgs Recv | Msgs/sec | Latency(p50)\n",
+        );
+        output.push_str(
+            "---------------------|------------|--------|-----------|----------|-------------\n",
+        );
+
         for entry in history.entries().iter().rev().take(entries_to_show) {
             let s = &entry.snapshot;
             output.push_str(&format!(
@@ -447,7 +508,7 @@ impl StatsManager {
                 format_micros(s.decryption_p50_us),
             ));
         }
-        
+
         Ok(output)
     }
 
@@ -456,11 +517,11 @@ impl StatsManager {
     pub async fn clear_history(&self) {
         let mut h = self.history.write().await;
         *h = StatsHistory::with_capacity(h.max_size);
-        
+
         // Also delete the file
         let path = StatsHistory::stats_file_path_in(&self.data_dir);
         let _ = tokio::fs::remove_file(path).await;
-        
+
         info!("Stats history cleared");
     }
 }
@@ -489,7 +550,7 @@ fn format_duration(secs: u64) -> String {
 fn format_duration_short(secs: u64) -> String {
     let hours = secs / 3600;
     let minutes = (secs % 3600) / 60;
-    
+
     if hours > 0 {
         format!("{}h{:02}m", hours, minutes)
     } else {
@@ -512,14 +573,14 @@ fn format_number(n: u64) -> String {
 /// Format bytes in human-readable format
 fn format_bytes(bytes: u64) -> String {
     const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
-    
+
     if bytes == 0 {
         return "0 B".to_string();
     }
-    
+
     let exp = (bytes as f64).log(1024.0).min(UNITS.len() as f64 - 1.0) as usize;
     let value = bytes as f64 / 1024f64.powi(exp as i32);
-    
+
     if exp == 0 {
         format!("{} {}", bytes, UNITS[0])
     } else {
@@ -552,11 +613,9 @@ pub async fn init_global_stats_manager() -> Arc<StatsManager> {
 
 /// Initialize the global stats manager with custom data directory
 pub async fn init_global_stats_manager_with_dir(data_dir: PathBuf) -> Arc<StatsManager> {
-    let manager = Arc::new(StatsManager::with_config(
-        DEFAULT_COLLECTION_INTERVAL_SECS, 
-        true,
-        Some(data_dir)
-    ).await);
+    let manager = Arc::new(
+        StatsManager::with_config(DEFAULT_COLLECTION_INTERVAL_SECS, true, Some(data_dir)).await,
+    );
     GLOBAL_STATS_MANAGER.set(manager.clone()).ok();
     manager
 }
