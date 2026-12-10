@@ -228,6 +228,15 @@ pub struct VirtualIp {
     pub gateway_ip: Option<std::net::Ipv4Addr>,
     /// DNS servers
     pub dns_servers: Vec<std::net::IpAddr>,
+    /// The subset of `dns_servers` that lives inside operator-opened
+    /// internal ranges, validated server-side (public #66 follow-up): an
+    /// entry here is permitted even though private, because the operator
+    /// opened its range with `allowed_internal_ranges`. Loopback,
+    /// link-local, multicast and unspecified entries are never listed.
+    /// Defaults to empty so an older server's assignment (field absent)
+    /// keeps the status quo.
+    #[serde(default)]
+    pub internal_dns_servers: Vec<std::net::IpAddr>,
     /// MTU for the tunnel
     pub mtu: u16,
 }
@@ -246,6 +255,32 @@ mod tests {
             identity_x25519_signature: Some(vec![5; 64]),
             capabilities: None,
         }
+    }
+
+    #[test]
+    fn legacy_virtual_ip_decodes_without_internal_dns_servers() {
+        // #60: an older server's assignment (field absent) decodes with an
+        // empty internal list — status quo — and a new client's field is
+        // ignored by older clients (unknown JSON keys pass through).
+        let json = serde_json::json!({
+            "ipv4": "10.200.0.2",
+            "ipv6": null,
+            "gateway_ip": "10.200.0.1",
+            "dns_servers": ["8.8.8.8"],
+            "mtu": 1420
+        });
+        let vip: super::VirtualIp = serde_json::from_value(json).unwrap();
+        assert!(vip.internal_dns_servers.is_empty());
+        let with_field: super::VirtualIp = serde_json::from_value(serde_json::json!({
+            "ipv4": "10.200.0.2",
+            "ipv6": null,
+            "gateway_ip": "10.200.0.1",
+            "dns_servers": ["10.0.0.5"],
+            "internal_dns_servers": ["10.0.0.5"],
+            "mtu": 1420
+        }))
+        .unwrap();
+        assert_eq!(with_field.internal_dns_servers.len(), 1);
     }
 
     #[test]

@@ -22,7 +22,7 @@ use tokio_tungstenite::{accept_async, tungstenite::protocol::Message};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::config::{ServerConfig, TunNetworkConfig};
-use crate::egress::is_blocked_egress;
+use crate::egress::{client_destination_permitted, is_blocked_egress, is_blocked_special_address};
 use crate::TunWriter;
 use rvpn_core::crypto::ratchet::RatchetMessage;
 use rvpn_core::crypto::{DoubleRatchet, X3DHPublicBundle, X3DHResponder};
@@ -92,13 +92,21 @@ fn select_udp_target(addrs: Vec<SocketAddr>) -> Option<SocketAddr> {
     addrs.into_iter().find(|addr| !is_blocked_egress(addr.ip()))
 }
 
+/// Filter resolved answers by the CLIENT uplink policy, not the relay's
+/// own egress rules (public #66 follow-up): an answer inside an operator
+/// range opened with `allowed_internal_ranges` is useful — the client can
+/// route to it — so it is kept. The load-bearing order inside
+/// `client_destination_permitted` (host-address denial before every
+/// exemption) still removes the relay's own addresses in every case, and
+/// loopback/link-local/metadata can never enter an allowed range (config
+/// validation refuses them), so they stay removed too.
 fn permitted_dns_addresses(
     addrs: impl IntoIterator<Item = SocketAddr>,
 ) -> (Vec<std::net::Ipv4Addr>, Vec<std::net::Ipv6Addr>) {
     let mut ipv4_addrs = Vec::new();
     let mut ipv6_addrs = Vec::new();
     for addr in addrs {
-        if is_blocked_egress(addr.ip()) {
+        if !client_destination_permitted(addr.ip()) {
             continue;
         }
         match addr.ip() {
@@ -107,6 +115,21 @@ fn permitted_dns_addresses(
         }
     }
     (ipv4_addrs, ipv6_addrs)
+}
+
+/// The subset of pushed resolvers advertised as internal (public #66
+/// follow-up): special-use entries (private/CGNAT) that are reachable only
+/// because the operator opened their range with `allowed_internal_ranges`.
+/// The load-bearing order inside `client_destination_permitted` means a
+/// relay host address is never listed even when a listed range contains
+/// it, and loopback/link-local/metadata can never be in an allowed range
+/// (config validation refuses them).
+fn internal_dns_advertisement(dns_servers: &[IpAddr]) -> Vec<IpAddr> {
+    dns_servers
+        .iter()
+        .filter(|ip| is_blocked_special_address(**ip) && client_destination_permitted(**ip))
+        .copied()
+        .collect()
 }
 
 /// Protocol type for target connection
@@ -1820,6 +1843,9 @@ where
                             .next()
                             .and_then(|ip| ip.parse().ok());
 
+                        let internal_dns_servers =
+                            internal_dns_advertisement(&self.tun_config.dns_servers);
+
                         let virtual_ip = rvpn_core::protocol::VirtualIp {
                             ipv4: if let std::net::IpAddr::V4(v4) = allocated_ip {
                                 Some(v4)
@@ -1829,6 +1855,7 @@ where
                             ipv6: None,
                             gateway_ip,
                             dns_servers: self.tun_config.dns_servers.clone(),
+                            internal_dns_servers,
                             mtu: self.tun_config.mtu,
                         };
 
@@ -5461,6 +5488,72 @@ mod egress_policy_tests {
         ];
         assert_eq!(select_udp_target(mixed), Some(addr("8.8.8.8:53")));
         assert_eq!(select_udp_target(vec![addr("127.0.0.1:53")]), None);
+    }
+
+    #[test]
+    fn internal_dns_advertisement_lists_only_opened_private_entries() {
+        // #60: the advertisement lists a private resolver only when its
+        // range is open, never a relay host address inside a listed range,
+        // never a public entry (it needs no exemption), and is empty when
+        // nothing is open.
+        let _guard = crate::egress::host_policy_test_lock().lock().unwrap();
+        crate::egress::set_host_policy_for_test(&["10.0.0.9".parse().unwrap()]);
+        crate::egress::set_client_policy_for_test(crate::egress::ClientEgressPolicy {
+            allow_client_to_client: false,
+            tun_subnet: Some(("10.200.0.0".parse().unwrap(), 24)),
+            tun_gateway: Some("10.200.0.1".parse().unwrap()),
+            allowed_ranges: vec![("10.0.0.0".parse().unwrap(), 8)],
+        });
+
+        let push: Vec<IpAddr> = vec![
+            "10.0.0.5".parse().unwrap(),   // private in an opened range: listed
+            "10.0.0.9".parse().unwrap(),   // relay host inside the range: never
+            "192.168.1.1".parse().unwrap(), // private outside the range: no
+            "8.8.8.8".parse().unwrap(),     // public: needs no exemption
+        ];
+        assert_eq!(
+            internal_dns_advertisement(&push),
+            vec!["10.0.0.5".parse::<IpAddr>().unwrap()]
+        );
+
+        crate::egress::set_client_policy_for_test(crate::egress::ClientEgressPolicy::default());
+        assert!(internal_dns_advertisement(&push).is_empty(), "nothing open: empty");
+    }
+
+    #[test]
+    fn dns_answers_in_opened_ranges_kept_host_addresses_still_dropped() {
+        // #60: the answer filter follows the CLIENT uplink policy — an
+        // answer inside an operator-opened range is kept; the relay's own
+        // address inside a listed range is still removed (host denial
+        // precedes exemptions); with no ranges open, the same private
+        // answer is removed.
+        let _guard = crate::egress::host_policy_test_lock().lock().unwrap();
+        crate::egress::set_host_policy_for_test(&["10.0.0.9".parse().unwrap()]);
+        crate::egress::set_client_policy_for_test(crate::egress::ClientEgressPolicy {
+            allow_client_to_client: false,
+            tun_subnet: Some(("10.200.0.0".parse().unwrap(), 24)),
+            tun_gateway: Some("10.200.0.1".parse().unwrap()),
+            allowed_ranges: vec![("10.0.0.0".parse().unwrap(), 8)],
+        });
+
+        let (ipv4, _) = permitted_dns_addresses(vec![
+            addr("10.0.0.5:0"),  // private, inside the opened range: kept
+            addr("10.0.0.9:0"),  // relay host address inside the range: removed
+            addr("192.168.1.1:0"), // private, outside the range: removed
+            addr("8.8.8.8:0"),   // public: kept
+        ]);
+        assert_eq!(
+            ipv4,
+            vec![
+                "10.0.0.5".parse::<std::net::Ipv4Addr>().unwrap(),
+                "8.8.8.8".parse::<std::net::Ipv4Addr>().unwrap(),
+            ]
+        );
+
+        // No ranges open: the same private answer is removed.
+        crate::egress::set_client_policy_for_test(crate::egress::ClientEgressPolicy::default());
+        let (ipv4, _) = permitted_dns_addresses(vec![addr("10.0.0.5:0"), addr("8.8.8.8:0")]);
+        assert_eq!(ipv4, vec!["8.8.8.8".parse::<std::net::Ipv4Addr>().unwrap()]);
     }
 
     #[test]

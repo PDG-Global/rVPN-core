@@ -257,7 +257,7 @@ pub fn is_blocked_egress(addr: IpAddr) -> bool {
     }
 }
 
-fn is_blocked_special_address(addr: IpAddr) -> bool {
+pub(crate) fn is_blocked_special_address(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(addr) => is_blocked_ipv4(addr),
         IpAddr::V6(addr) => {
@@ -567,7 +567,7 @@ pub fn permitted_tun_destination(packet: &[u8]) -> Option<IpAddr> {
 /// host address), then the opt-in pool/list exemptions, then the special-use
 /// boundary. The server's own relay paths use [`is_blocked_egress`] instead
 /// and never consult the exemptions.
-fn client_destination_permitted(dest: IpAddr) -> bool {
+pub(crate) fn client_destination_permitted(dest: IpAddr) -> bool {
     let state = match host_address_state().read() {
         Ok(state) => state,
         Err(_) => return false,

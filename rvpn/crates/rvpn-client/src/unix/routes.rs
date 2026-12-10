@@ -1298,6 +1298,40 @@ mod tests {
         }
     }
 
+    /// #60 (Thomas's addition): an internal-range resolver accepted via
+    /// the server advertisement is routed THROUGH the tunnel — it must
+    /// never get a bypass host route via the physical gateway (those are
+    /// for relay addresses only) and must land in the DNS set so the
+    /// leak-check covers it. The covering routes carry its traffic.
+    #[test]
+    fn internal_resolver_gets_no_bypass_host_route() {
+        let ops = MockOps::new();
+        let internal = IpAddr::from([10, 0, 5, 1]);
+        let mut c = cfg();
+        c.dns_servers = vec![internal, IpAddr::from([1, 1, 1, 1])];
+        let dir = std::env::temp_dir().join(format!("rvpn-route-internal-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let _guard = apply_with_ops(c, &path, ops.clone(), None).expect("apply");
+        let entries = ops.entries();
+        let host_route_entries: Vec<&String> = entries
+            .iter()
+            .filter(|e| e.starts_with("hostroute"))
+            .collect();
+        assert!(
+            host_route_entries.iter().all(|e| !e.contains("10.0.5.1")),
+            "internal resolver must never be routed around the tunnel: {host_route_entries:?}"
+        );
+        let dns_set: Vec<&String> = entries
+            .iter()
+            .filter(|e| e.starts_with("set_dns"))
+            .collect();
+        assert!(
+            dns_set.iter().any(|e| e.contains("10.0.5.1")),
+            "internal resolver must be in the tunnel DNS set: {dns_set:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Thomas's edge 1: give-up before any apply (pre-floor only) —
     /// the exit restore removes the floor but touches no DNS (none was
     /// set; the carried record is empty).
