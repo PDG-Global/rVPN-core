@@ -417,16 +417,20 @@ impl AndroidServerSession {
 
         tun_log!("[AndroidTun] Assigned IP: {}", ipv4_str);
 
-        // Store tunnel IP, DNS servers, and MTU
-        {
-            let mut tunnel_ip = self.tunnel_ip.lock().unwrap();
-            *tunnel_ip = Some(ipv4_str.clone());
-        }
+        // Store tunnel IP, DNS servers, and MTU. DNS goes FIRST:
+        // effective_dns_servers treats tunnel_ip.is_some() as
+        // "VirtualIp applied", so a read between the two blocks must
+        // never see Some(ip) with the push still empty (Thomas's review
+        // low).
         {
             let mut dns = self.dns_servers.lock().unwrap();
             *dns = virtual_ip.dns_servers.clone();
             let mut internal_dns = self.internal_dns_servers.lock().unwrap();
             *internal_dns = virtual_ip.internal_dns_servers.clone();
+        }
+        {
+            let mut tunnel_ip = self.tunnel_ip.lock().unwrap();
+            *tunnel_ip = Some(ipv4_str.clone());
         }
         {
             let mut mtu = self.mtu.lock().unwrap();

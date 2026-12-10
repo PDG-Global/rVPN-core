@@ -458,8 +458,9 @@ impl AndroidTunClient {
             self.config.dns_mode.as_deref(),
             &self.config.dns_servers,
         );
-        // VirtualIp applied ⟺ tunnel_ip set (same assignment block as
-        // dns_servers in the session).
+        // VirtualIp applied ⟺ tunnel_ip set — the session assigns the
+        // DNS lists BEFORE tunnel_ip, so Some(ip) implies the push is
+        // in place.
         let pushed: Option<Vec<std::net::IpAddr>> = self
             .default_session
             .get_tunnel_ip()
@@ -793,7 +794,6 @@ pub(crate) fn choose_exit_name(
         Some(chosen.to_string())
     }
 }
-
 
 /// DNS choice per profile (public #66 Android parity, mirrors the
 /// desktop client's resolve_dns_mode): "server" = the resolvers the
@@ -1285,5 +1285,4 @@ mod tests {
         assert_eq!(out[0], v4("8.8.0.0"));
         assert!(out.windows(2).all(|w| w[0] != w[1]));
     }
-
 }
