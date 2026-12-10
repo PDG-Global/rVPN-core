@@ -4794,7 +4794,8 @@ pub fn server_dns_setup(config: &mut ServerConfig) -> (DnsUpstream, String, bool
             "the built-in resolver"
         };
         tracing::warn!(
-            "[server.tun].dns_servers is set but no entry reached the push              (every entry was filtered out as private or unusable); pushing {pushed} instead"
+            "[server.tun].dns_servers is set but no entry reached the push \
+             (every entry was filtered out as private or unusable); pushing {pushed} instead"
         );
     }
     config.tun.dns_servers = advertised;
@@ -5586,7 +5587,6 @@ mod egress_policy_tests {
         );
     }
 
-    #[test]
     /// #76 review L1: the fallback warning fires only when the tun
     /// list is set but no entry reached the final push.
     #[test]
@@ -5603,6 +5603,7 @@ mod egress_policy_tests {
         assert!(!tun_push_came_from_nowhere(&[], &[v4(8, 8, 8, 8)]));
     }
 
+    #[test]
     fn server_dns_setup_populates_internal_advertisement_from_raw_list() {
         // Thomas's review high: the advertised list replaces
         // config.tun.dns_servers and drops every private entry — the
