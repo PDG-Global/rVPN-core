@@ -439,6 +439,47 @@ impl AndroidTunClient {
         self.default_session.get_dns_servers()
     }
 
+    /// Effective DNS for the tunnel (public #66 Android parity): in
+    /// server mode, the filtered server push (built-in fallback when
+    /// the push is empty or unusable); in custom mode, the user's own
+    /// validated list (built-in fallback when nothing usable remains).
+    /// Returns the list plus whether custom mode was requested but fell
+    /// back — the app surfaces that to the user instead of silently
+    /// resolving through a resolver they didn't pick.
+    ///
+    /// BEFORE the default session has applied its VirtualIp this
+    /// returns ([], false): "not connected yet" is distinguishable
+    /// from "the server pushed nothing" — a pre-connect answer of the
+    /// built-in defaults would let the app hand queries to a resolver
+    /// the profile never chose (Thomas's review Medium). Callers read
+    /// the list only after the connected callback.
+    pub fn effective_dns_servers(&self) -> (Vec<std::net::IpAddr>, bool) {
+        let mode = resolve_dns_mode(
+            self.config.dns_mode.as_deref(),
+            &self.config.dns_servers,
+        );
+        // VirtualIp applied ⟺ tunnel_ip set — the session assigns the
+        // DNS lists BEFORE tunnel_ip, so Some(ip) implies the push is
+        // in place.
+        let pushed: Option<Vec<std::net::IpAddr>> = self
+            .default_session
+            .get_tunnel_ip()
+            .map(|_| self.default_session.get_dns_servers());
+        let internal = self.default_session.get_internal_dns_servers();
+        effective_dns_servers(
+            &self.config.dns_servers,
+            pushed.as_deref(),
+            &internal,
+            mode,
+        )
+    }
+
+    /// Whether the profile's custom DNS choice fell back to the
+    /// built-in list (custom mode with no usable entries).
+    pub fn dns_custom_fell_back(&self) -> bool {
+        self.effective_dns_servers().1
+    }
+
     /// Get the MTU from VirtualIp (default session)
     pub fn get_mtu(&self) -> u16 {
         self.default_session.get_mtu()
@@ -754,6 +795,201 @@ pub(crate) fn choose_exit_name(
     }
 }
 
+/// DNS choice per profile (public #66 Android parity, mirrors the
+/// desktop client's resolve_dns_mode): "server" = the resolvers the
+/// server advertises, "custom" = the user's own list. An explicit
+/// unknown value falls back to "server" with a warning; a missing
+/// value plus a non-empty list keeps the legacy custom behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DnsMode {
+    Server,
+    Custom,
+}
+
+fn resolve_dns_mode(dns_mode: Option<&str>, client_list: &[String]) -> DnsMode {
+    match dns_mode.map(str::to_ascii_lowercase) {
+        Some(m) if m == "server" => DnsMode::Server,
+        Some(m) if m == "custom" => DnsMode::Custom,
+        Some(m) => {
+            log::warn!("unknown dnsMode {:?}; using \"server\"", m);
+            DnsMode::Server
+        }
+        None => {
+            if client_list.is_empty() {
+                DnsMode::Server
+            } else {
+                log::info!("dnsServers set without dnsMode; treating as dnsMode = \"custom\"");
+                DnsMode::Custom
+            }
+        }
+    }
+}
+
+/// At most this many resolvers are returned (desktop's cap).
+const MAX_PUSHED_DNS: usize = 4;
+/// Built-in fallback when neither the profile nor the push supplies a
+/// resolver (the pre-#66 behaviour for an empty custom list).
+const BUILTIN_DNS: [std::net::IpAddr; 2] = [
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
+];
+
+/// True when a v4 address is private (RFC1918) or CGNAT (100.64.0.0/10).
+fn is_private_v4(v4: &std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 10
+        || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 100 && o[1] >= 64 && o[1] <= 127)
+}
+
+/// Reserved v4 ranges a resolver can never live in (mirrors the desktop
+/// client): broadcast, 240/4, 0/8, IETF protocol, benchmarking,
+/// documentation.
+fn is_reserved_v4(v4: &std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_broadcast()
+        || o[0] >= 240
+        || o[0] == 0
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (18..=19).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+}
+
+/// Keep only usable pushed resolvers (mirrors the desktop client's
+/// filter_pushed_dns): IP literals that are not loopback, link-local,
+/// multicast, unspecified or reserved; private/CGNAT only when the
+/// server validated the entry against an operator-opened internal range
+/// and advertised it in `internal`. The tunnel is IPv4-only, so v6
+/// entries are dropped. Deduped, capped at MAX_PUSHED_DNS.
+fn filter_pushed_dns(
+    pushed: &[std::net::IpAddr],
+    internal: &[std::net::IpAddr],
+) -> Vec<std::net::IpAddr> {
+    let mut out: Vec<std::net::IpAddr> = Vec::new();
+    for ip in pushed {
+        let usable = match ip {
+            std::net::IpAddr::V4(v4) => {
+                if v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_multicast()
+                    || v4.is_unspecified()
+                    || is_reserved_v4(v4)
+                {
+                    false
+                } else {
+                    !is_private_v4(v4) || internal.contains(ip)
+                }
+            }
+            // v4-only tunnel: a v6 resolver is a dead address.
+            std::net::IpAddr::V6(_) => false,
+        };
+        if usable && !out.contains(ip) {
+            out.push(*ip); // dedupe before the cap (Maya's low, desktop parity)
+        }
+        if out.len() >= MAX_PUSHED_DNS {
+            break;
+        }
+    }
+    out
+}
+
+/// Effective DNS for the tunnel (mirrors the desktop client's
+/// effective_dns_servers). Returns the list plus whether a requested
+/// custom mode fell back to the built-in defaults.
+///
+/// `pushed` is None until the session has applied a VirtualIp: the
+/// answer is then ([], false) so "not connected yet" never masquerades
+/// as "server pushed nothing" and the app keeps waiting for the push
+/// instead of setting built-in resolvers the profile did not choose
+/// (Thomas's review Medium).
+///
+/// Custom mode note: a refused entry next to usable ones is DROPPED
+/// silently here — the desktop client refuses to start instead, but
+/// the app editor already refuses bad entries at save time (#179), so
+/// this arm only re-derives a list the editor passed (Thomas's review
+/// low).
+fn effective_dns_servers(
+    client: &[String],
+    pushed: Option<&[std::net::IpAddr]>,
+    internal: &[std::net::IpAddr],
+    mode: DnsMode,
+) -> (Vec<std::net::IpAddr>, bool) {
+    match mode {
+        DnsMode::Custom => {
+            let client_parsed: Vec<std::net::IpAddr> = client
+                .iter()
+                .filter_map(|s| s.parse().ok())
+                .filter(|ip: &std::net::IpAddr| {
+                    ip.is_ipv4() && custom_dns_entry_refused(ip).is_none()
+                })
+                .fold(Vec::new(), |mut acc, ip| {
+                    if !acc.contains(&ip) && acc.len() < MAX_PUSHED_DNS {
+                        acc.push(ip);
+                    }
+                    acc
+                });
+            if !client_parsed.is_empty() {
+                log::info!("DNS source: custom list ({} servers)", client_parsed.len());
+                return (client_parsed, false);
+            }
+            log::warn!(
+                "dnsMode = \"custom\" but dnsServers has no usable entries; using built-in defaults"
+            );
+            (BUILTIN_DNS.to_vec(), true)
+        }
+        DnsMode::Server => {
+            let Some(pushed) = pushed else {
+                // Not connected yet: wait for the push rather than
+                // pretend the server supplied nothing.
+                return (Vec::new(), false);
+            };
+            let filtered = filter_pushed_dns(pushed, internal);
+            if !filtered.is_empty() {
+                if filtered.len() != pushed.len() {
+                    log::warn!(
+                        "{} pushed DNS servers dropped (not usable literals, off-tunnel LAN, or over cap)",
+                        pushed.len() - filtered.len()
+                    );
+                }
+                log::info!("DNS source: server push ({} servers)", filtered.len());
+                return (filtered, false);
+            }
+            log::info!("DNS source: built-in defaults (server push empty or unusable)");
+            (BUILTIN_DNS.to_vec(), false)
+        }
+    }
+}
+
+/// A custom entry is refused (never used) when it is loopback,
+/// link-local, multicast, unspecified, private/CGNAT or reserved —
+/// such a resolver could only be reached off-tunnel, which the kill
+/// switch forbids (desktop parity). Returns the refusal reason.
+fn custom_dns_entry_refused(ip: &std::net::IpAddr) -> Option<&'static str> {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                Some("a loopback address")
+            } else if v4.is_link_local() {
+                Some("a link-local address")
+            } else if v4.is_multicast() {
+                Some("a multicast address")
+            } else if v4.is_unspecified() {
+                Some("an unspecified address")
+            } else if is_private_v4(v4) {
+                Some("a private/LAN address")
+            } else if is_reserved_v4(v4) {
+                Some("a reserved address")
+            } else {
+                None
+            }
+        }
+        std::net::IpAddr::V6(_) => None, // dropped as unusable by the caller
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,5 +1169,120 @@ mod tests {
             choose_exit_name(Some(&router), Some(&route_map), &v4_packet(other)),
             None
         );
+    }
+
+    #[test]
+    fn resolve_dns_mode_explicit_and_legacy() {
+        use super::{DnsMode, resolve_dns_mode};
+        assert_eq!(resolve_dns_mode(Some("server"), &[]), DnsMode::Server);
+        assert_eq!(resolve_dns_mode(Some("custom"), &[]), DnsMode::Custom);
+        // Case-insensitive, desktop parity.
+        assert_eq!(resolve_dns_mode(Some("Custom"), &[]), DnsMode::Custom);
+        // Unknown explicit value warns and falls back to server.
+        assert_eq!(
+            resolve_dns_mode(Some("bogus"), &["9.9.9.9".to_string()]),
+            DnsMode::Server
+        );
+        // Legacy: no mode + a list implies custom; no mode + no list is server.
+        assert_eq!(
+            resolve_dns_mode(None, &["9.9.9.9".to_string()]),
+            DnsMode::Custom
+        );
+        assert_eq!(resolve_dns_mode(None, &[]), DnsMode::Server);
+    }
+
+    #[test]
+    fn effective_dns_custom_falls_back_only_when_nothing_usable() {
+        use super::{DnsMode, effective_dns_servers, BUILTIN_DNS};
+        let v4 = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        // Usable custom list: returned as-is, no fallback.
+        let (got, fell) = effective_dns_servers(
+            &["9.9.9.9".to_string(), "1.1.1.1".to_string()],
+            None,
+            &[],
+            DnsMode::Custom,
+        );
+        assert_eq!(got, vec![v4("9.9.9.9"), v4("1.1.1.1")]);
+        assert!(!fell);
+        // Custom list with only refused entries (private, loopback):
+        // built-in defaults and the fallback flag set.
+        let (got, fell) = effective_dns_servers(
+            &["192.168.1.1".to_string(), "127.0.0.1".to_string()],
+            None,
+            &[],
+            DnsMode::Custom,
+        );
+        assert_eq!(got, BUILTIN_DNS.to_vec());
+        assert!(fell);
+        // Unparseable and IPv6 entries are dropped as unusable; a refused
+        // private entry must never leak into the result.
+        let (got, fell) = effective_dns_servers(
+            &[
+                "junk".to_string(),
+                "2001:4860:4860::8888".to_string(),
+                "10.0.0.1".to_string(),
+                "8.8.4.4".to_string(),
+            ],
+            None,
+            &[],
+            DnsMode::Custom,
+        );
+        assert_eq!(got, vec![v4("8.8.4.4")]);
+        assert!(!fell);
+    }
+
+    #[test]
+    fn effective_dns_server_mode_waits_for_the_push() {
+        use super::{DnsMode, effective_dns_servers, BUILTIN_DNS};
+        let v4 = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        // No VirtualIp yet (None push): empty answer, no fallback flag —
+        // the app waits instead of building resolvers from the built-in
+        // defaults (Thomas's review Medium).
+        let (got, fell) = effective_dns_servers(&[], None, &[], DnsMode::Server);
+        assert!(got.is_empty());
+        assert!(!fell);
+        // Public pushed entries pass; a private entry passes ONLY when
+        // the server advertised it as internal; loopback never passes.
+        let pushed = vec![v4("1.0.0.1"), v4("10.0.0.5"), v4("127.0.0.1")];
+        let internal = vec![v4("10.0.0.5")];
+        let (got, fell) = effective_dns_servers(
+            &[],
+            Some(&pushed),
+            &internal,
+            DnsMode::Server,
+        );
+        assert_eq!(got, vec![v4("1.0.0.1"), v4("10.0.0.5")]);
+        assert!(!fell);
+        // Empty / all-unusable push: built-in defaults WITHOUT the
+        // custom-fallback flag (server-mode builtin is the norm).
+        let (got, fell) =
+            effective_dns_servers(&[], Some(&[]), &[], DnsMode::Server);
+        assert_eq!(got, BUILTIN_DNS.to_vec());
+        assert!(!fell);
+        let (got, _) = effective_dns_servers(
+            &[],
+            Some(&[v4("192.168.1.1")]),
+            &[],
+            DnsMode::Server,
+        );
+        assert_eq!(got, BUILTIN_DNS.to_vec());
+    }
+
+    #[test]
+    fn filter_pushed_dns_dedupes_before_cap() {
+        use super::{filter_pushed_dns, MAX_PUSHED_DNS};
+        let v4 = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let pushed: Vec<std::net::IpAddr> = (0..MAX_PUSHED_DNS + 2)
+            .map(|i| v4(&format!("8.8.{}.{}", i, i)))
+            .collect();
+        let dup = vec![v4("8.8.0.0")];
+        let mut combined = dup.clone();
+        combined.extend(pushed.iter().cloned());
+        let out = filter_pushed_dns(&combined, &[]);
+        // The duplicate is removed before the cap, so the first
+        // MAX_PUSHED_DNS unique entries survive.
+        assert_eq!(out.len(), MAX_PUSHED_DNS);
+        assert_eq!(out[0], v4("8.8.0.0"));
+        assert!(out.windows(2).all(|w| w[0] != w[1]));
     }
 }

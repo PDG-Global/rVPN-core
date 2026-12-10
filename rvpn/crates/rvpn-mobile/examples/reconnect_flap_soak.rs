@@ -147,6 +147,7 @@ fn main() {
         identity_key_path: identity,
         prekey_bundle_path: bundle,
         dns_servers: vec![],
+        dns_mode: None,
         bypass_networks: vec![],
         mtu: 1420,
         split_tunnel_enabled: true,

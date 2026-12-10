@@ -13,6 +13,10 @@ name: build
 #           via rustls-acme). Runs on Ubuntu, which also gives the
 #           Linux-side code paths a compile pass. Bump the floor and the
 #           workspace rust-version together.
+#   android-ndk — the Android FFI gate: rvpn-mobile's JNI layer only
+#           compiles on Android targets, so the macOS job never type-checks
+#           it (and the rvpn-android side build has broken on that gap).
+#           cargo-ndk checks the crate for aarch64-linux-android.
 #   windows-release — the Windows gate: the cfg(windows) WFP/leak-block
 #           code never compiles on the macOS job, so this builds and tests
 #           rvpn-client (the beta's dynamic WFP filters) and rvpn-service
@@ -103,3 +107,23 @@ jobs:
               exit 1
             }
           }
+
+  android-ndk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rvpn
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The ubuntu-latest image ships an Android NDK under
+      # ANDROID_NDK_HOME; cargo-ndk finds it from that variable.
+      - name: install cargo-ndk
+        run: cargo install cargo-ndk --locked --version 4.1.2
+      - name: cargo-ndk check (aarch64, android-direct-tun + dns)
+        run: cargo ndk -t arm64-v8a build -p rvpn-mobile --features android-direct-tun,dns --quiet
+

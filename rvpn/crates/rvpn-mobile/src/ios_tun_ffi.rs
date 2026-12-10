@@ -416,6 +416,9 @@ pub unsafe extern "C" fn rvpn_start(config_json: *const c_char) -> c_int {
         identity_key_path: mobile_config.identity_key_path,
         prekey_bundle_path: mobile_config.prekey_bundle_path,
         dns_servers: mobile_config.dns_servers,
+        // The iOS/macOS apps resolve the server/custom choice on the
+        // Swift side (#178); the core getter can take it later.
+        dns_mode: None,
         bypass_networks: vec![],
         mtu: 1420,
         split_tunnel_enabled: mobile_config.split_tunnel_enabled.unwrap_or(false),

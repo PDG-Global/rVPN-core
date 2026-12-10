@@ -18,6 +18,13 @@ pub struct TunConfig {
     /// DNS servers (optional)
     #[serde(default)]
     pub dns_servers: Vec<String>,
+    /// Explicit DNS choice per profile (public #66, Android parity with
+    /// Mac/iPhone #178): "server" = the resolvers the server advertises
+    /// in the push, "custom" = the user's own `dns_servers` list. When
+    /// absent, a non-empty `dns_servers` list implies "custom" so
+    /// existing setups keep working; otherwise "server".
+    #[serde(default)]
+    pub dns_mode: Option<String>,
     /// Networks to bypass VPN (CIDR notation, optional)
     #[serde(default)]
     pub bypass_networks: Vec<String>,

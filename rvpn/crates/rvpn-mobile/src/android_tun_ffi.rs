@@ -263,6 +263,11 @@ struct MobileConfig {
     trust_on_first_use: Option<bool>,
     #[serde(default)]
     dns_servers: Vec<String>,
+    /// Explicit DNS choice per profile (public #66 Android parity):
+    /// "server" | "custom"; absent keeps the legacy behaviour (a
+    /// non-empty dns_servers list implies custom).
+    #[serde(default)]
+    dns_mode: Option<String>,
     #[serde(default)]
     socks5_listen: Option<String>,
     #[serde(default)]
@@ -419,6 +424,7 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnStart(
         identity_key_path: mobile_config.identity_key_path,
         prekey_bundle_path: mobile_config.prekey_bundle_path,
         dns_servers: mobile_config.dns_servers,
+        dns_mode: mobile_config.dns_mode,
         bypass_networks: vec![],
         mtu: 1420,
         split_tunnel_enabled: mobile_config.split_tunnel_enabled.unwrap_or(false),
@@ -883,6 +889,51 @@ pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunGetDnsProxyPort(
     _class: jclass,
 ) -> c_int {
     DNS_PROXY_PORT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Get the effective DNS resolvers for the tunnel as a JSON array of
+/// address strings (public #66 Android parity): the server push in
+/// server mode, the profile's validated list in custom mode, built-in
+/// defaults when the chosen source has nothing usable. Empty JSON
+/// array until the client exists or the push has not arrived yet —
+/// "not connected yet" is distinguishable from "server pushed nothing",
+/// so the app never builds its resolver list from the built-in defaults
+/// before the push.
+///
+/// # Safety
+/// JNI entry point; `env_ptr` must be a valid JNIEnv pointer.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunGetEffectiveDnsServers(
+    env_ptr: *mut jni_sys::JNIEnv,
+    _class: jclass,
+) -> jobject {
+    let env = make_env(env_ptr);
+    let client = match TUN_CLIENT.lock().clone() {
+        Some(c) => c.clone(),
+        None => return env.new_string("[]").unwrap_or_default().as_raw(),
+    };
+    let (servers, _fell_back) = client.effective_dns_servers();
+    let names: Vec<String> = servers.iter().map(|ip| ip.to_string()).collect();
+    let json = serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string());
+    env.new_string(&json).unwrap_or_default().as_raw()
+}
+
+/// Returns 1 when the profile's custom DNS choice fell back to the
+/// built-in list (custom mode with no usable entries), else 0.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunDnsCustomFellBack() -> c_int {
+    match TUN_CLIENT.lock().clone() {
+        Some(client) => {
+            if client.dns_custom_fell_back() {
+                1
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
 }
 
 /// Get the tunnel IP address, writing it into a pre-allocated buffer.

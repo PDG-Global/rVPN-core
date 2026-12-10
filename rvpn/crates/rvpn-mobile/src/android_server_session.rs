@@ -124,6 +124,11 @@ pub(crate) struct AndroidServerSession {
     tunnel_ip: Arc<std::sync::Mutex<Option<String>>>,
     /// DNS servers from VirtualIp
     dns_servers: Arc<std::sync::Mutex<Vec<std::net::IpAddr>>>,
+    /// The server-validated subset of the push that lives inside
+    /// operator-opened internal ranges (public #66 follow-up). A
+    /// private/CGNAT resolver is usable only when the server advertised
+    /// it here.
+    internal_dns_servers: Arc<std::sync::Mutex<Vec<std::net::IpAddr>>>,
     /// MTU from VirtualIp
     mtu: Arc<std::sync::Mutex<u16>>,
     /// Shutdown signal
@@ -203,6 +208,7 @@ impl AndroidServerSession {
             state: Arc::new(AtomicI32::new(TunClientState::Init as i32)),
             tunnel_ip: Arc::new(std::sync::Mutex::new(None)),
             dns_servers: Arc::new(std::sync::Mutex::new(Vec::new())),
+            internal_dns_servers: Arc::new(std::sync::Mutex::new(Vec::new())),
             mtu: Arc::new(std::sync::Mutex::new(1420)),
             shutdown_tx,
             server_bundle,
@@ -411,14 +417,20 @@ impl AndroidServerSession {
 
         tun_log!("[AndroidTun] Assigned IP: {}", ipv4_str);
 
-        // Store tunnel IP, DNS servers, and MTU
-        {
-            let mut tunnel_ip = self.tunnel_ip.lock().unwrap();
-            *tunnel_ip = Some(ipv4_str.clone());
-        }
+        // Store tunnel IP, DNS servers, and MTU. DNS goes FIRST:
+        // effective_dns_servers treats tunnel_ip.is_some() as
+        // "VirtualIp applied", so a read between the two blocks must
+        // never see Some(ip) with the push still empty (Thomas's review
+        // low).
         {
             let mut dns = self.dns_servers.lock().unwrap();
             *dns = virtual_ip.dns_servers.clone();
+            let mut internal_dns = self.internal_dns_servers.lock().unwrap();
+            *internal_dns = virtual_ip.internal_dns_servers.clone();
+        }
+        {
+            let mut tunnel_ip = self.tunnel_ip.lock().unwrap();
+            *tunnel_ip = Some(ipv4_str.clone());
         }
         {
             let mut mtu = self.mtu.lock().unwrap();
@@ -1116,6 +1128,13 @@ impl AndroidServerSession {
         self.dns_servers.lock().unwrap().clone()
     }
 
+    /// Get the server-validated internal DNS subset from VirtualIp
+    /// (public #66 follow-up; empty on servers older than the field).
+    #[allow(dead_code)] // Retained for API parity with the default session's FFI getters.
+    pub(crate) fn get_internal_dns_servers(&self) -> Vec<std::net::IpAddr> {
+        self.internal_dns_servers.lock().unwrap().clone()
+    }
+
     /// Get the MTU from VirtualIp
     pub(crate) fn get_mtu(&self) -> u16 {
         *self.mtu.lock().unwrap()
@@ -1504,6 +1523,7 @@ mod tests {
             identity_key_version: 1,
             rotation_signature: None,
             identity_x25519_signature: None,
+            capabilities: 0,
         };
         let session = Arc::new(AndroidServerSession::new(
             shared,
@@ -1531,6 +1551,7 @@ mod tests {
             identity_key: bundle.identity_key.to_vec(),
             identity_x25519_key: None,
             identity_x25519_signature: None,
+            capabilities: Some(0),
         };
         assert!(session.security.validate(unsigned, &bundle).is_err());
     }
