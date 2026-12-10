@@ -22,17 +22,17 @@
 //! see `server_session.rs` and the "Multi-server Direct TUN routing" section
 //! of AGENTS.md for the design contract.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};
 use futures_util::stream::SplitSink;
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Mutex};
 use tokio::time::timeout;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tungstenite::handshake::client::generate_key;
 
 use rvpn_core::crypto::ratchet::RatchetMessage;
@@ -45,7 +45,7 @@ use rvpn_core::protocol::{
     ControlMessage, HandshakeMessage, MultiplexedFrame, PayloadType, VirtualIp,
 };
 
-use crate::android_tun::{TunClientState, android_log};
+use crate::android_tun::{android_log, TunClientState};
 use crate::server_hello::ServerSecurity;
 
 // tun_log!/tun_log_error! come from android_tun.rs via #[macro_use] in lib.rs.
@@ -1518,8 +1518,8 @@ mod tests {
             one_time_prekey: None,
             identity_key_version: 1,
             rotation_signature: None,
-            capabilities: 0,
             identity_x25519_signature: None,
+            capabilities: 0,
         };
         let session = Arc::new(AndroidServerSession::new(
             shared,

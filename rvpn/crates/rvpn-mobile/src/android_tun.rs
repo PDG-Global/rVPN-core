@@ -30,10 +30,10 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{mpsc, Mutex};
 
 use rvpn_core::crypto::{IdentityKey, X3DHPublicBundle};
-use rvpn_split_tunnel::{DEFAULT_SERVER_NAME, Router};
+use rvpn_split_tunnel::{Router, DEFAULT_SERVER_NAME};
 use rvpn_tls::TlsFingerprint;
 
 use crate::android_server_session::{AndroidServerSession, AndroidSharedContext};
@@ -446,11 +446,31 @@ impl AndroidTunClient {
     /// Returns the list plus whether custom mode was requested but fell
     /// back — the app surfaces that to the user instead of silently
     /// resolving through a resolver they didn't pick.
+    ///
+    /// BEFORE the default session has applied its VirtualIp this
+    /// returns ([], false): "not connected yet" is distinguishable
+    /// from "the server pushed nothing" — a pre-connect answer of the
+    /// built-in defaults would let the app hand queries to a resolver
+    /// the profile never chose (Thomas's review Medium). Callers read
+    /// the list only after the connected callback.
     pub fn effective_dns_servers(&self) -> (Vec<std::net::IpAddr>, bool) {
-        let mode = resolve_dns_mode(self.config.dns_mode.as_deref(), &self.config.dns_servers);
-        let pushed = self.default_session.get_dns_servers();
+        let mode = resolve_dns_mode(
+            self.config.dns_mode.as_deref(),
+            &self.config.dns_servers,
+        );
+        // VirtualIp applied ⟺ tunnel_ip set (same assignment block as
+        // dns_servers in the session).
+        let pushed: Option<Vec<std::net::IpAddr>> = self
+            .default_session
+            .get_tunnel_ip()
+            .map(|_| self.default_session.get_dns_servers());
         let internal = self.default_session.get_internal_dns_servers();
-        effective_dns_servers(&self.config.dns_servers, &pushed, &internal, mode)
+        effective_dns_servers(
+            &self.config.dns_servers,
+            pushed.as_deref(),
+            &internal,
+            mode,
+        )
     }
 
     /// Whether the profile's custom DNS choice fell back to the
@@ -774,6 +794,7 @@ pub(crate) fn choose_exit_name(
     }
 }
 
+
 /// DNS choice per profile (public #66 Android parity, mirrors the
 /// desktop client's resolve_dns_mode): "server" = the resolvers the
 /// server advertises, "custom" = the user's own list. An explicit
@@ -878,9 +899,21 @@ fn filter_pushed_dns(
 /// Effective DNS for the tunnel (mirrors the desktop client's
 /// effective_dns_servers). Returns the list plus whether a requested
 /// custom mode fell back to the built-in defaults.
+///
+/// `pushed` is None until the session has applied a VirtualIp: the
+/// answer is then ([], false) so "not connected yet" never masquerades
+/// as "server pushed nothing" and the app keeps waiting for the push
+/// instead of setting built-in resolvers the profile did not choose
+/// (Thomas's review Medium).
+///
+/// Custom mode note: a refused entry next to usable ones is DROPPED
+/// silently here — the desktop client refuses to start instead, but
+/// the app editor already refuses bad entries at save time (#179), so
+/// this arm only re-derives a list the editor passed (Thomas's review
+/// low).
 fn effective_dns_servers(
     client: &[String],
-    pushed: &[std::net::IpAddr],
+    pushed: Option<&[std::net::IpAddr]>,
     internal: &[std::net::IpAddr],
     mode: DnsMode,
 ) -> (Vec<std::net::IpAddr>, bool) {
@@ -908,6 +941,11 @@ fn effective_dns_servers(
             (BUILTIN_DNS.to_vec(), true)
         }
         DnsMode::Server => {
+            let Some(pushed) = pushed else {
+                // Not connected yet: wait for the push rather than
+                // pretend the server supplied nothing.
+                return (Vec::new(), false);
+            };
             let filtered = filter_pushed_dns(pushed, internal);
             if !filtered.is_empty() {
                 if filtered.len() != pushed.len() {
@@ -999,10 +1037,11 @@ mod tests {
     #[test]
     fn test_validate_extra_server_names() {
         // Valid: distinct, non-reserved names.
-        assert!(
-            AndroidTunClient::validate_extra_server_names(&[extra_entry("sg"), extra_entry("us")])
-                .is_ok()
-        );
+        assert!(AndroidTunClient::validate_extra_server_names(&[
+            extra_entry("sg"),
+            extra_entry("us")
+        ])
+        .is_ok());
 
         // Reserved name rejected.
         let err = AndroidTunClient::validate_extra_server_names(&[extra_entry("default")])
@@ -1134,7 +1173,7 @@ mod tests {
 
     #[test]
     fn resolve_dns_mode_explicit_and_legacy() {
-        use super::{resolve_dns_mode, DnsMode};
+        use super::{DnsMode, resolve_dns_mode};
         assert_eq!(resolve_dns_mode(Some("server"), &[]), DnsMode::Server);
         assert_eq!(resolve_dns_mode(Some("custom"), &[]), DnsMode::Custom);
         // Case-insensitive, desktop parity.
@@ -1154,12 +1193,12 @@ mod tests {
 
     #[test]
     fn effective_dns_custom_falls_back_only_when_nothing_usable() {
-        use super::{effective_dns_servers, DnsMode, BUILTIN_DNS};
+        use super::{DnsMode, effective_dns_servers, BUILTIN_DNS};
         let v4 = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
         // Usable custom list: returned as-is, no fallback.
         let (got, fell) = effective_dns_servers(
             &["9.9.9.9".to_string(), "1.1.1.1".to_string()],
-            &[],
+            None,
             &[],
             DnsMode::Custom,
         );
@@ -1169,7 +1208,7 @@ mod tests {
         // built-in defaults and the fallback flag set.
         let (got, fell) = effective_dns_servers(
             &["192.168.1.1".to_string(), "127.0.0.1".to_string()],
-            &[],
+            None,
             &[],
             DnsMode::Custom,
         );
@@ -1184,7 +1223,7 @@ mod tests {
                 "10.0.0.1".to_string(),
                 "8.8.4.4".to_string(),
             ],
-            &[],
+            None,
             &[],
             DnsMode::Custom,
         );
@@ -1193,22 +1232,39 @@ mod tests {
     }
 
     #[test]
-    fn effective_dns_server_mode_filters_push_and_accepts_internal() {
-        use super::{effective_dns_servers, DnsMode, BUILTIN_DNS};
+    fn effective_dns_server_mode_waits_for_the_push() {
+        use super::{DnsMode, effective_dns_servers, BUILTIN_DNS};
         let v4 = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        // No VirtualIp yet (None push): empty answer, no fallback flag —
+        // the app waits instead of building resolvers from the built-in
+        // defaults (Thomas's review Medium).
+        let (got, fell) = effective_dns_servers(&[], None, &[], DnsMode::Server);
+        assert!(got.is_empty());
+        assert!(!fell);
         // Public pushed entries pass; a private entry passes ONLY when
         // the server advertised it as internal; loopback never passes.
         let pushed = vec![v4("1.0.0.1"), v4("10.0.0.5"), v4("127.0.0.1")];
         let internal = vec![v4("10.0.0.5")];
-        let (got, fell) = effective_dns_servers(&[], &pushed, &internal, DnsMode::Server);
+        let (got, fell) = effective_dns_servers(
+            &[],
+            Some(&pushed),
+            &internal,
+            DnsMode::Server,
+        );
         assert_eq!(got, vec![v4("1.0.0.1"), v4("10.0.0.5")]);
         assert!(!fell);
         // Empty / all-unusable push: built-in defaults WITHOUT the
         // custom-fallback flag (server-mode builtin is the norm).
-        let (got, fell) = effective_dns_servers(&[], &[], &[], DnsMode::Server);
+        let (got, fell) =
+            effective_dns_servers(&[], Some(&[]), &[], DnsMode::Server);
         assert_eq!(got, BUILTIN_DNS.to_vec());
         assert!(!fell);
-        let (got, _) = effective_dns_servers(&[], &[v4("192.168.1.1")], &[], DnsMode::Server);
+        let (got, _) = effective_dns_servers(
+            &[],
+            Some(&[v4("192.168.1.1")]),
+            &[],
+            DnsMode::Server,
+        );
         assert_eq!(got, BUILTIN_DNS.to_vec());
     }
 
@@ -1229,4 +1285,5 @@ mod tests {
         assert_eq!(out[0], v4("8.8.0.0"));
         assert!(out.windows(2).all(|w| w[0] != w[1]));
     }
+
 }

@@ -5,16 +5,16 @@
 //
 // Uses jni 0.21 crate for JNI string handling
 
-use std::ffi::{CString, c_char, c_int};
+use std::ffi::{c_char, c_int, CString};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
 // JNI types are only available on Android
 #[cfg(target_os = "android")]
-use jni::JNIEnv;
-#[cfg(target_os = "android")]
 use jni::sys::{jclass, jobject, jstring};
+#[cfg(target_os = "android")]
+use jni::JNIEnv;
 #[cfg(target_os = "android")]
 use jni_sys::JNIEnv as RawJNIEnv;
 
@@ -895,7 +895,10 @@ pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunGetDnsProxyPort(
 /// address strings (public #66 Android parity): the server push in
 /// server mode, the profile's validated list in custom mode, built-in
 /// defaults when the chosen source has nothing usable. Empty JSON
-/// array until the client exists.
+/// array until the client exists or the push has not arrived yet —
+/// "not connected yet" is distinguishable from "server pushed nothing",
+/// so the app never builds its resolver list from the built-in defaults
+/// before the push.
 ///
 /// # Safety
 /// JNI entry point; `env_ptr` must be a valid JNIEnv pointer.
