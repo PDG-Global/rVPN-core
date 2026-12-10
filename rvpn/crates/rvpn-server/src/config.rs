@@ -437,7 +437,11 @@ pub fn advertised_dns_servers(
         // used: the operator DID set [server.tun].dns_servers, and an
         // all-private list is legitimate now that those entries are
         // advertised via internal_dns_servers — the deprecation warning
-        // would mislead (#74 review low). The caller logs via the flag.
+        // would mislead (#74 review low). The fallback itself IS
+        // visible (#76 review L1).
+        tracing::warn!(
+            "[server.tun].dns_servers is set but every entry was filtered out as unsafe;              pushing the [server.network].dns_servers fallback instead"
+        );
         let (out, _) = advertised_dns_servers(&[], legacy_dns);
         return (out, false);
     }
@@ -629,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn advertised_dns_dedupes_before_cap_and_warns_through_fallback() {
+    fn advertised_dns_dedupes_before_cap_and_falls_back_without_legacy_flag() {
         // Dedupe: six copies of 9.9.9.9 occupy one slot.
         let tun = vec![
             v4(9, 9, 9, 9),
