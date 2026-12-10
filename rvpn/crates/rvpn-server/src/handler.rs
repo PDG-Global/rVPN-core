@@ -4737,8 +4737,9 @@ pub fn server_dns_setup(config: &mut ServerConfig) -> (DnsUpstream, String, bool
     // once at startup: the host-address set refreshes every 60 s, but a
     // stale advertisement only fails closed — the uplink filter re-checks
     // the live policy per packet and still denies a fresh host address.
-    let raw_source_for_push: Vec<std::net::IpAddr> = if !config.tun.dns_servers.is_empty() {
-        config.tun.dns_servers.clone()
+    let tun_raw: Vec<std::net::IpAddr> = config.tun.dns_servers.clone();
+    let raw_source_for_push: Vec<std::net::IpAddr> = if !tun_raw.is_empty() {
+        tun_raw.clone()
     } else {
         config
             .network
@@ -4781,8 +4782,29 @@ pub fn server_dns_setup(config: &mut ServerConfig) -> (DnsUpstream, String, bool
             advertised
         );
     }
+    // #76 review L1 (Maya's placement): the tun list was set, but no
+    // entry reached the final push (all filtered as private with no
+    // opened range, or unusable) — name what is pushed instead. Fires
+    // once at startup, and NOT for the setup #74 exists for (a private
+    // entry inside an opened range reaches the push via the merge).
+    if tun_push_came_from_nowhere(&tun_raw, &advertised) {
+        let pushed = if !config.network.dns_servers.is_empty() {
+            "the [server.network].dns_servers list"
+        } else {
+            "the built-in resolver"
+        };
+        tracing::warn!(
+            "[server.tun].dns_servers is set but no entry reached the push              (every entry was filtered out as private or unusable); pushing {pushed} instead"
+        );
+    }
     config.tun.dns_servers = advertised;
     (upstream, source, legacy_used)
+}
+
+/// The L1 warning condition as a pure predicate (tests): the tun list
+/// is set but no entry survived into the final push.
+fn tun_push_came_from_nowhere(tun_raw: &[std::net::IpAddr], advertised: &[std::net::IpAddr]) -> bool {
+    !tun_raw.is_empty() && !advertised.iter().any(|ip| tun_raw.contains(ip))
 }
 
 pub struct DnsHandler {
@@ -5565,6 +5587,22 @@ mod egress_policy_tests {
     }
 
     #[test]
+    /// #76 review L1: the fallback warning fires only when the tun
+    /// list is set but no entry reached the final push.
+    #[test]
+    fn tun_push_fallback_warning_condition() {
+        let v4 = |a: u8, b: u8, c: u8, d: u8| IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d));
+        // Loopback-only tun list, legacy supplies the push: warns.
+        assert!(tun_push_came_from_nowhere(&[v4(127, 0, 0, 1)], &[v4(8, 8, 8, 8)]));
+        // Private tun entry inside an opened range reaches the push via
+        // the merge: no warning (the setup #74 exists for).
+        assert!(!tun_push_came_from_nowhere(&[v4(10, 0, 0, 53)], &[v4(10, 0, 0, 53)]));
+        // Usable tun entry pushed directly: no warning.
+        assert!(!tun_push_came_from_nowhere(&[v4(9, 9, 9, 9)], &[v4(9, 9, 9, 9)]));
+        // No tun list: never warns.
+        assert!(!tun_push_came_from_nowhere(&[], &[v4(8, 8, 8, 8)]));
+    }
+
     fn server_dns_setup_populates_internal_advertisement_from_raw_list() {
         // Thomas's review high: the advertised list replaces
         // config.tun.dns_servers and drops every private entry — the

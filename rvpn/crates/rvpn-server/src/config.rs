@@ -438,10 +438,8 @@ pub fn advertised_dns_servers(
         // all-private list is legitimate now that those entries are
         // advertised via internal_dns_servers — the deprecation warning
         // would mislead (#74 review low). The fallback itself IS
-        // visible (#76 review L1).
-        tracing::warn!(
-            "[server.tun].dns_servers is set but every entry was filtered out as unsafe;              pushing the [server.network].dns_servers fallback instead"
-        );
+        // visible (#76 review L1): server_dns_setup warns after the
+        // merge when no tun entry reached the final push.
         let (out, _) = advertised_dns_servers(&[], legacy_dns);
         return (out, false);
     }
