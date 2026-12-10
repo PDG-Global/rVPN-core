@@ -4788,10 +4788,12 @@ pub fn server_dns_setup(config: &mut ServerConfig) -> (DnsUpstream, String, bool
     // once at startup, and NOT for the setup #74 exists for (a private
     // entry inside an opened range reaches the push via the merge).
     if tun_push_came_from_nowhere(&tun_raw, &advertised) {
-        let pushed = if !config.network.dns_servers.is_empty() {
-            "the [server.network].dns_servers list"
-        } else {
+        // Name what was actually pushed (Maya's round-3 note): the
+        // legacy list can itself filter down to the builtin.
+        let pushed = if advertised == [crate::config::BUILTIN_DNS] {
             "the built-in resolver"
+        } else {
+            "the [server.network].dns_servers list"
         };
         tracing::warn!(
             "[server.tun].dns_servers is set but no entry reached the push \
