@@ -16,7 +16,10 @@ All notable changes to rVPN are documented in this file.
   multicast and unspecified addresses stay refused in every case, and the
   relay's own addresses are never reachable, even if a listed range
   contains them. Custom-mode LAN resolvers remain refused at startup.
-  Nothing changes unless the operator opens a range.
+  A resolver that sits inside a local network's own prefix (whose
+  connected route beats the tunnel's) is refused at connect time with a
+  message saying so, on every platform. Nothing changes unless the
+  operator opens a range.
 
 ### Fixed
 

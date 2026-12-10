@@ -210,6 +210,7 @@ fn filter_pushed_dns(
                     || v4.is_link_local()
                     || v4.is_multicast()
                     || v4.is_unspecified()
+                    || is_reserved_v4(v4)
                 {
                     false
                 } else {
@@ -223,6 +224,9 @@ fn filter_pushed_dns(
                 }
             }
             std::net::IpAddr::V6(v6) => {
+                // NOTE (review low): if a v6 lease ever ships, a v4-mapped
+                // address like ::ffff:127.0.0.1 would pass these checks —
+                // refuse v4-mapped/v4-compatible forms when adding the lease.
                 if !has_v6 {
                     false // v4-only tunnel: no v6 resolver
                 } else {
@@ -297,6 +301,21 @@ fn resolve_dns_mode(dns_mode: Option<&str>, client_list: &[String]) -> DnsMode {
 /// unspecified and (while the tunnel is v4-only) IPv6 entries are
 /// refused — a non-public resolver would have to leave via the physical
 /// interface, which the kill switch forbids.
+/// Reserved/special-use v4 ranges refused for ANY resolver role — fatal
+/// in custom mode, dropped from a server push (Thomas's review low: the
+/// push filter used to accept these). Shared so the two paths can't drift.
+fn is_reserved_v4(v4: &std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_broadcast()
+        || o[0] >= 240 // 240/4 reserved (incl. broadcast)
+        || o[0] == 0 // "this network"
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0/24 IETF protocol
+        || (o[0] == 198 && (18..=19).contains(&o[1])) // 198.18/15 benchmarking
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // documentation
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+}
+
 fn custom_dns_entry_error(ip: &std::net::IpAddr) -> Option<&'static str> {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -305,14 +324,7 @@ fn custom_dns_entry_error(ip: &std::net::IpAddr) -> Option<&'static str> {
                 || (o[0] == 172 && (16..=31).contains(&o[1]))
                 || (o[0] == 192 && o[1] == 168)
                 || (o[0] == 100 && (64..=127).contains(&o[1]));
-            let reserved = v4.is_broadcast()
-                || o[0] >= 240 // 240/4 reserved (incl. broadcast)
-                || o[0] == 0 // "this network"
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0/24 IETF protocol
-                || (o[0] == 198 && (18..=19).contains(&o[1])) // 198.18/15 benchmarking
-                || (o[0] == 192 && o[1] == 0 && o[2] == 2) // documentation
-                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-                || (o[0] == 203 && o[1] == 0 && o[2] == 113);
+            let reserved = is_reserved_v4(v4);
             if v4.is_loopback() {
                 Some("a loopback address")
             } else if v4.is_link_local() {
@@ -2346,7 +2358,8 @@ mod tests {
 
     #[test]
     fn pushed_dns_filter_caps_at_four() {
-        let pushed: Vec<_> = (1u8..=8).map(|n| v4(203, 0, 113, n)).collect();
+        // Real public octets: documentation ranges are refused resolvers.
+        let pushed: Vec<_> = (1u8..=8).map(|n| v4(8, 8, 8, n)).collect();
         let out = filter_pushed_dns(&pushed, false, &[]);
         assert_eq!(out.len(), MAX_PUSHED_DNS, "capped at the push cap");
         assert_eq!(
@@ -2552,6 +2565,28 @@ mod tests {
         ];
         let out = filter_pushed_dns(&pushed, false, &[]);
         assert_eq!(out, vec![v4(9, 9, 9, 9)], "all private resolvers rejected");
+    }
+
+    #[test]
+    fn pushed_reserved_v4_dropped_like_custom_mode() {
+        // Thomas's review low: the push filter accepted reserved classes
+        // that custom mode refuses — same predicate now.
+        let pushed = vec![
+            v4(255, 255, 255, 255), // broadcast
+            v4(240, 0, 0, 1),       // 240/4 reserved
+            v4(192, 0, 0, 1),       // IETF protocol assignments
+            v4(198, 18, 0, 1),      // benchmarking
+            v4(192, 0, 2, 1),       // TEST-NET-1
+            v4(198, 51, 100, 1),    // TEST-NET-2
+            v4(203, 0, 113, 1),     // TEST-NET-3
+            v4(9, 9, 9, 9),         // usable
+        ];
+        let out = filter_pushed_dns(&pushed, false, &pushed);
+        assert_eq!(
+            out,
+            vec![v4(9, 9, 9, 9)],
+            "reserved classes refused even when advertised"
+        );
     }
 
     #[test]

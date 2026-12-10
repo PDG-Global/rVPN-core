@@ -355,6 +355,13 @@ pub struct TunNetworkConfig {
     #[serde(default)]
     pub dns_servers: Vec<std::net::IpAddr>,
 
+    /// Pushed resolvers validated at startup as reachable via
+    /// operator-opened internal ranges (public #66 follow-up). Computed by
+    /// `server_dns_setup` from the RAW configured list before the
+    /// advertised filter replaces `dns_servers`; never user-configured.
+    #[serde(skip)]
+    pub internal_dns_servers: Vec<std::net::IpAddr>,
+
     /// Optional CAKE shaper bandwidth in kbit/s applied to the TUN interface
     /// (Linux only). Set this just below a known downstream bottleneck (e.g.
     /// a rate-limited transit link) so the queue forms in *our* fq/cake
@@ -442,6 +449,7 @@ impl Default for TunNetworkConfig {
             tun_ip: "10.200.0.1/24".to_string(),
             mtu: 1420,
             interface_name: "tun0".to_string(),
+            internal_dns_servers: Vec::new(),
             // Empty means "unset": startup resolution picks the legacy
             // [server.network].dns_servers or the built-in fallback (public #66).
             dns_servers: Vec::new(),

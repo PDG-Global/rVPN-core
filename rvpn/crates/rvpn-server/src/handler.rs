@@ -22,7 +22,7 @@ use tokio_tungstenite::{accept_async, tungstenite::protocol::Message};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::config::{ServerConfig, TunNetworkConfig};
-use crate::egress::{client_destination_permitted, is_blocked_egress, is_blocked_special_address};
+use crate::egress::{client_destination_permitted, in_tun_pool, is_blocked_egress, is_blocked_special_address};
 use crate::TunWriter;
 use rvpn_core::crypto::ratchet::RatchetMessage;
 use rvpn_core::crypto::{DoubleRatchet, X3DHPublicBundle, X3DHResponder};
@@ -127,7 +127,11 @@ fn permitted_dns_addresses(
 fn internal_dns_advertisement(dns_servers: &[IpAddr]) -> Vec<IpAddr> {
     dns_servers
         .iter()
-        .filter(|ip| is_blocked_special_address(**ip) && client_destination_permitted(**ip))
+        .filter(|ip| {
+            is_blocked_special_address(**ip)
+                && client_destination_permitted(**ip)
+                && !in_tun_pool(**ip)
+        })
         .copied()
         .collect()
 }
@@ -1844,7 +1848,7 @@ where
                             .and_then(|ip| ip.parse().ok());
 
                         let internal_dns_servers =
-                            internal_dns_advertisement(&self.tun_config.dns_servers);
+                            self.tun_config.internal_dns_servers.clone();
 
                         let virtual_ip = rvpn_core::protocol::VirtualIp {
                             ipv4: if let std::net::IpAddr::V4(v4) = allocated_ip {
@@ -4722,6 +4726,30 @@ pub fn server_dns_setup(config: &mut ServerConfig) -> (DnsUpstream, String, bool
         DnsUpstream::from_config(&config.tun.dns_servers, &config.network.dns_servers);
     let (advertised, legacy_used) =
         crate::config::advertised_dns_servers(&config.tun.dns_servers, &config.network.dns_servers);
+    // Public #66 follow-up: the internal-resolver advertisement must be
+    // computed from the RAW advertised source — `advertised_dns_servers`
+    // drops every private entry, so computing it after the replacement
+    // below would always yield an empty list (Thomas's review high). Runs
+    // after the egress policy and host addresses are initialized (main()
+    // order), so `client_destination_permitted` sees the real policy.
+    {
+        // Same source selection as the advertisement: the tun list when
+        // configured, otherwise the legacy [server.network] list. In the
+        // exotic fall-through (every tun entry filtered out and the legacy
+        // list advertised instead) a tun-only internal entry is inert —
+        // the client only exempts entries that also appear in the push.
+        let raw_source: Vec<std::net::IpAddr> = if !config.tun.dns_servers.is_empty() {
+            config.tun.dns_servers.clone()
+        } else {
+            config
+                .network
+                .dns_servers
+                .iter()
+                .filter_map(|s| s.parse().ok())
+                .collect()
+        };
+        config.tun.internal_dns_servers = internal_dns_advertisement(&raw_source);
+    }
     // Maya's low: a loopback/LAN/v6-only advertised list is dropped and
     // the builtin pair is advertised instead — that must not be silent.
     if builtin_advertised_for_configured(operator_configured, &advertised) {
@@ -5488,6 +5516,45 @@ mod egress_policy_tests {
         ];
         assert_eq!(select_udp_target(mixed), Some(addr("8.8.8.8:53")));
         assert_eq!(select_udp_target(vec![addr("127.0.0.1:53")]), None);
+    }
+
+    #[test]
+    fn server_dns_setup_populates_internal_advertisement_from_raw_list() {
+        // Thomas's review high: the advertised list replaces
+        // config.tun.dns_servers and drops every private entry — the
+        // internal advertisement must come from the RAW list inside
+        // server_dns_setup, or it is always empty in production.
+        let _guard = crate::egress::host_policy_test_lock().lock().unwrap();
+        crate::egress::set_host_policy_for_test(&[]);
+        crate::egress::set_client_policy_for_test(crate::egress::ClientEgressPolicy {
+            allow_client_to_client: false,
+            tun_subnet: Some(("10.200.0.0".parse().unwrap(), 24)),
+            tun_gateway: Some("10.200.0.1".parse().unwrap()),
+            allowed_ranges: vec![("10.0.0.0".parse().unwrap(), 8)],
+        });
+
+        let mut c = ServerConfig::default();
+        c.tun.dns_servers = vec!["10.0.0.5".parse().unwrap(), "8.8.8.8".parse().unwrap()];
+        c.network.dns_servers = Vec::new();
+        let _ = server_dns_setup(&mut c);
+        assert_eq!(
+            c.tun.internal_dns_servers,
+            vec!["10.0.0.5".parse::<IpAddr>().unwrap()],
+            "raw private entry in an opened range is advertised as internal"
+        );
+        assert!(
+            !c.tun.dns_servers.contains(&"10.0.0.5".parse().unwrap()),
+            "the public advertisement still drops the private entry"
+        );
+
+        // With nothing open, the internal list is empty even though the
+        // raw list has a private entry.
+        crate::egress::set_client_policy_for_test(crate::egress::ClientEgressPolicy::default());
+        let mut c2 = ServerConfig::default();
+        c2.tun.dns_servers = vec!["10.0.0.5".parse().unwrap()];
+        c2.network.dns_servers = Vec::new();
+        let _ = server_dns_setup(&mut c2);
+        assert!(c2.tun.internal_dns_servers.is_empty());
     }
 
     #[test]
