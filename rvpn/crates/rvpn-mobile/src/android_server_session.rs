@@ -22,17 +22,17 @@
 //! see `server_session.rs` and the "Multi-server Direct TUN routing" section
 //! of AGENTS.md for the design contract.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result};
 use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};
 use futures_util::stream::SplitSink;
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::time::timeout;
-use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tungstenite::handshake::client::generate_key;
 
 use rvpn_core::crypto::ratchet::RatchetMessage;
@@ -45,7 +45,7 @@ use rvpn_core::protocol::{
     ControlMessage, HandshakeMessage, MultiplexedFrame, PayloadType, VirtualIp,
 };
 
-use crate::android_tun::{android_log, TunClientState};
+use crate::android_tun::{TunClientState, android_log};
 use crate::server_hello::ServerSecurity;
 
 // tun_log!/tun_log_error! come from android_tun.rs via #[macro_use] in lib.rs.
@@ -124,6 +124,11 @@ pub(crate) struct AndroidServerSession {
     tunnel_ip: Arc<std::sync::Mutex<Option<String>>>,
     /// DNS servers from VirtualIp
     dns_servers: Arc<std::sync::Mutex<Vec<std::net::IpAddr>>>,
+    /// The server-validated subset of the push that lives inside
+    /// operator-opened internal ranges (public #66 follow-up). A
+    /// private/CGNAT resolver is usable only when the server advertised
+    /// it here.
+    internal_dns_servers: Arc<std::sync::Mutex<Vec<std::net::IpAddr>>>,
     /// MTU from VirtualIp
     mtu: Arc<std::sync::Mutex<u16>>,
     /// Shutdown signal
@@ -203,6 +208,7 @@ impl AndroidServerSession {
             state: Arc::new(AtomicI32::new(TunClientState::Init as i32)),
             tunnel_ip: Arc::new(std::sync::Mutex::new(None)),
             dns_servers: Arc::new(std::sync::Mutex::new(Vec::new())),
+            internal_dns_servers: Arc::new(std::sync::Mutex::new(Vec::new())),
             mtu: Arc::new(std::sync::Mutex::new(1420)),
             shutdown_tx,
             server_bundle,
@@ -419,6 +425,8 @@ impl AndroidServerSession {
         {
             let mut dns = self.dns_servers.lock().unwrap();
             *dns = virtual_ip.dns_servers.clone();
+            let mut internal_dns = self.internal_dns_servers.lock().unwrap();
+            *internal_dns = virtual_ip.internal_dns_servers.clone();
         }
         {
             let mut mtu = self.mtu.lock().unwrap();
@@ -1116,6 +1124,13 @@ impl AndroidServerSession {
         self.dns_servers.lock().unwrap().clone()
     }
 
+    /// Get the server-validated internal DNS subset from VirtualIp
+    /// (public #66 follow-up; empty on servers older than the field).
+    #[allow(dead_code)] // Retained for API parity with the default session's FFI getters.
+    pub(crate) fn get_internal_dns_servers(&self) -> Vec<std::net::IpAddr> {
+        self.internal_dns_servers.lock().unwrap().clone()
+    }
+
     /// Get the MTU from VirtualIp
     pub(crate) fn get_mtu(&self) -> u16 {
         *self.mtu.lock().unwrap()
@@ -1503,6 +1518,7 @@ mod tests {
             one_time_prekey: None,
             identity_key_version: 1,
             rotation_signature: None,
+            capabilities: 0,
             identity_x25519_signature: None,
         };
         let session = Arc::new(AndroidServerSession::new(
@@ -1531,6 +1547,7 @@ mod tests {
             identity_key: bundle.identity_key.to_vec(),
             identity_x25519_key: None,
             identity_x25519_signature: None,
+            capabilities: Some(0),
         };
         assert!(session.security.validate(unsigned, &bundle).is_err());
     }
