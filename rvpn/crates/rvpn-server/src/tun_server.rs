@@ -604,6 +604,7 @@ mod tests {
             mtu: 1420,
             interface_name: "tun-test".to_string(),
             dns_servers: vec![],
+            internal_dns_servers: vec![],
             shaper_bandwidth_kbit: None,
         }
     }

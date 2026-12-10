@@ -575,7 +575,7 @@ impl RouteGuard {
         //    when the address row is forced Preferred early), and every
         //    client-level retry creates a FRESH adapter that restarts that
         //    window — so the wait must happen here, on the current adapter.
-        verify_routes_resolve_via_adapter(luid)?;
+        verify_routes_resolve_via_adapter(luid, &self.cfg.dns_servers)?;
 
         info!(
             "tunnel routes active: {} covering routes via adapter '{}' (if {}), server {} {}",
@@ -1315,17 +1315,22 @@ fn route_verify_timeout() -> Duration {
 /// that window. The wait must happen here, on the current adapter. On
 /// timeout the check runs once more with diagnostics; that result is
 /// returned.
-fn verify_routes_resolve_via_adapter(luid: NET_LUID_LH) -> Result<()> {
-    verify_retry_with_ops(luid, route_verify_timeout(), &WIN32_ROUTE_VERIFY_OPS)
+fn verify_routes_resolve_via_adapter(luid: NET_LUID_LH, dns_servers: &[IpAddr]) -> Result<()> {
+    verify_retry_with_ops(luid, route_verify_timeout(), &WIN32_ROUTE_VERIFY_OPS, dns_servers)
 }
 
 /// Poll the quiet leak check every ROUTE_VERIFY_POLL until it passes or
 /// `timeout` elapses; on timeout run the check once more with diagnostics
 /// (its dumps and error are the final failure report).
-fn verify_retry_with_ops(luid: NET_LUID_LH, timeout: Duration, ops: &RouteVerifyOps) -> Result<()> {
+fn verify_retry_with_ops(
+    luid: NET_LUID_LH,
+    timeout: Duration,
+    ops: &RouteVerifyOps,
+    dns_servers: &[IpAddr],
+) -> Result<()> {
     let start = Instant::now();
     loop {
-        if verify_quiet_with_ops(luid, ops).is_ok() {
+        if verify_quiet_with_ops(luid, ops, dns_servers).is_ok() {
             info!(
                 "route lookups resolve via the tunnel adapter after {:?}",
                 start.elapsed()
@@ -1333,7 +1338,7 @@ fn verify_retry_with_ops(luid: NET_LUID_LH, timeout: Duration, ops: &RouteVerify
             return Ok(());
         }
         if start.elapsed() >= timeout {
-            return verify_with_ops(luid, ops);
+            return verify_with_ops(luid, ops, dns_servers);
         }
         (ops.sleep)(ROUTE_VERIFY_POLL);
     }
@@ -1342,18 +1347,34 @@ fn verify_retry_with_ops(luid: NET_LUID_LH, timeout: Duration, ops: &RouteVerify
 /// One leak-check attempt with diagnostics: both families' lookups must
 /// resolve via the adapter; on failure the dump explains why before the
 /// error is returned. Used for the final attempt after a retry timeout.
-fn verify_with_ops(luid: NET_LUID_LH, ops: &RouteVerifyOps) -> Result<()> {
-    verify_attempt(luid, ops, true)
+fn verify_with_ops(luid: NET_LUID_LH, ops: &RouteVerifyOps, dns_servers: &[IpAddr]) -> Result<()> {
+    verify_attempt(luid, ops, true, dns_servers)
 }
 
 /// One leak-check attempt without diagnostics; used for the polling rounds,
 /// which are expected to fail while the adapter's lookups mature.
-fn verify_quiet_with_ops(luid: NET_LUID_LH, ops: &RouteVerifyOps) -> Result<()> {
-    verify_attempt(luid, ops, false)
+fn verify_quiet_with_ops(
+    luid: NET_LUID_LH,
+    ops: &RouteVerifyOps,
+    dns_servers: &[IpAddr],
+) -> Result<()> {
+    verify_attempt(luid, ops, false, dns_servers)
 }
 
-fn verify_attempt(luid: NET_LUID_LH, ops: &RouteVerifyOps, dump_on_failure: bool) -> Result<()> {
-    for dest in [IpAddr::V4(VERIFY_V4), IpAddr::V6(VERIFY_V6)] {
+fn verify_attempt(
+    luid: NET_LUID_LH,
+    ops: &RouteVerifyOps,
+    dump_on_failure: bool,
+    dns_servers: &[IpAddr],
+) -> Result<()> {
+    // Every DNS server IP is probed as well as the fixed addresses: a
+    // resolver inside a local network's prefix resolves via the physical
+    // adapter (the connected route beats the tunnel's), and queries would
+    // go to the LAN resolver (public #66 follow-up, Thomas's review).
+    let probes = [IpAddr::V4(VERIFY_V4), IpAddr::V6(VERIFY_V6)]
+        .into_iter()
+        .chain(dns_servers.iter().copied());
+    for dest in probes {
         let best = match (ops.best_route)(dest) {
             Ok(best) => best,
             Err(err) => {
@@ -1369,6 +1390,14 @@ fn verify_attempt(luid: NET_LUID_LH, ops: &RouteVerifyOps, dump_on_failure: bool
         if !luid_matches(best, luid) {
             if dump_on_failure {
                 (ops.dump)(dest, luid);
+            }
+            if dns_servers.contains(&dest) {
+                bail!(
+                    "DNS server {dest} does not resolve via the tunnel adapter — \
+                     it likely sits inside a local network's prefix, whose connected \
+                     route beats the tunnel's; refusing to connect. Move the resolver \
+                     out of the local subnet or remove it from the DNS list"
+                );
             }
             bail!(
                 "route lookup for {dest} does not resolve via the tunnel adapter; \
@@ -3088,6 +3117,7 @@ mod tests {
             luid_from_value(TEST_ADAPTER_LUID),
             Duration::from_secs(5),
             &ops,
+            &[],
         )
         .unwrap();
         assert_eq!(VERIFY_A_CALLS.load(Ordering::SeqCst), 2);
@@ -3135,6 +3165,7 @@ mod tests {
             luid_from_value(TEST_ADAPTER_LUID),
             Duration::from_secs(5),
             &ops,
+            &[],
         )
         .unwrap();
         assert_eq!(VERIFY_B_CALLS.load(Ordering::SeqCst), 6);
@@ -3170,6 +3201,7 @@ mod tests {
             luid_from_value(TEST_ADAPTER_LUID),
             Duration::from_millis(20),
             &ops,
+            &[],
         )
         .unwrap_err();
         assert!(format!("{e:#}").contains("route lookup"));
@@ -3221,6 +3253,7 @@ mod tests {
             luid_from_value(TEST_ADAPTER_LUID),
             Duration::from_secs(5),
             &ops,
+            &[],
         )
         .unwrap();
         // Two failed polls (one call each: v4 mismatches and bails) plus the
@@ -3228,6 +3261,51 @@ mod tests {
         assert_eq!(VERIFY_D_CALLS.load(Ordering::SeqCst), 4);
         assert_eq!(VERIFY_D_SLEEPS.load(Ordering::SeqCst), 2);
         assert_eq!(VERIFY_D_DUMPS.load(Ordering::SeqCst), 0);
+    }
+
+    // ---- DNS-IP probes (public #66 follow-up) --------------------------------
+
+    static VERIFY_E_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Fixed probes resolve via the tunnel; the DNS IP resolves via a
+    /// different adapter (it sits inside a local network's prefix).
+    fn stub_verify_e_dns_off_tunnel(dest: IpAddr) -> Result<NET_LUID_LH> {
+        VERIFY_E_CALLS.fetch_add(1, Ordering::SeqCst);
+        if dest == IpAddr::V4(Ipv4Addr::new(10, 0, 5, 1)) {
+            Ok(luid_from_value(TEST_ADAPTER_LUID + 1))
+        } else {
+            Ok(luid_from_value(TEST_ADAPTER_LUID))
+        }
+    }
+
+    fn stub_dump_noop(_dest: IpAddr, _luid: NET_LUID_LH) {}
+    fn stub_sleep_noop(_d: Duration) {}
+
+    #[test]
+    fn verify_probes_dns_ips_and_names_the_resolver() {
+        VERIFY_E_CALLS.store(0, Ordering::SeqCst);
+        let ops = RouteVerifyOps {
+            best_route: stub_verify_e_dns_off_tunnel,
+            dump: stub_dump_noop,
+            sleep: stub_sleep_noop,
+        };
+        let dns = [IpAddr::V4(Ipv4Addr::new(10, 0, 5, 1))];
+        let e = verify_retry_with_ops(
+            luid_from_value(TEST_ADAPTER_LUID),
+            Duration::from_millis(1),
+            &ops,
+            &dns,
+        )
+        .unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(
+            msg.contains("DNS server 10.0.5.1 does not resolve via the tunnel adapter"),
+            "the error names the resolver and the cause: {msg}"
+        );
+        assert!(
+            msg.contains("local network's prefix"),
+            "the error says what to fix: {msg}"
+        );
     }
 
     // ---- elevated manual diagnostic probe -----------------------------------

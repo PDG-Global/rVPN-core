@@ -257,7 +257,7 @@ pub fn is_blocked_egress(addr: IpAddr) -> bool {
     }
 }
 
-fn is_blocked_special_address(addr: IpAddr) -> bool {
+pub(crate) fn is_blocked_special_address(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(addr) => is_blocked_ipv4(addr),
         IpAddr::V6(addr) => {
@@ -567,7 +567,20 @@ pub fn permitted_tun_destination(packet: &[u8]) -> Option<IpAddr> {
 /// host address), then the opt-in pool/list exemptions, then the special-use
 /// boundary. The server's own relay paths use [`is_blocked_egress`] instead
 /// and never consult the exemptions.
-fn client_destination_permitted(dest: IpAddr) -> bool {
+/// True when `ip` falls inside the server's own TUN pool (regardless of
+/// the client-to-client flag). An in-pool resolver can never work — there
+/// is no DNS listener on the pool — so it is never advertised as an
+/// internal resolver (public #66 follow-up, review low).
+pub(crate) fn in_tun_pool(ip: IpAddr) -> bool {
+    if let Ok(policy) = client_egress_policy().read() {
+        if let (IpAddr::V4(addr), Some((network, prefix))) = (canonical_ip(ip), policy.tun_subnet) {
+            return ipv4_prefix_contains(u32::from(addr), u32::from(network), prefix);
+        }
+    }
+    false
+}
+
+pub(crate) fn client_destination_permitted(dest: IpAddr) -> bool {
     let state = match host_address_state().read() {
         Ok(state) => state,
         Err(_) => return false,

@@ -54,6 +54,11 @@ pub struct VpnTunnel {
     pub mtu: u16,
     /// DNS servers advertised by the server via VirtualIp (raw, unfiltered)
     pub pushed_dns_servers: Option<Vec<std::net::IpAddr>>,
+    /// Pushed resolvers the server validated as reachable through
+    /// operator-opened internal ranges (public #66 follow-up): accepted
+    /// even though private. Empty when the server is older or opens
+    /// nothing.
+    pub internal_dns_servers: Vec<std::net::IpAddr>,
     /// Holds the reader/writer/ping helper tasks' shutdown signal. When this
     /// tunnel is dropped, the handle's Drop signals the tasks to stop so the
     /// ping task cannot keep the dead tunnel's WebSocket alive forever.
@@ -213,21 +218,34 @@ impl VpnTunnel {
         let virtual_ip_assignment =
             tokio::time::timeout(std::time::Duration::from_secs(5), virtual_ip_rx.recv()).await;
 
-        let (virtual_ip, gateway_ip, pushed_dns, mtu) = match virtual_ip_assignment {
+        let (virtual_ip, gateway_ip, pushed_dns, internal_dns, mtu) = match virtual_ip_assignment {
             Ok(Some(vip)) => {
                 info!(
                     "Received VirtualIp assignment: ipv4={:?}, gateway={:?}, dns={:?}, mtu={}",
                     vip.ipv4, vip.gateway_ip, vip.dns_servers, vip.mtu
                 );
-                (vip.ipv4, vip.gateway_ip, Some(vip.dns_servers), vip.mtu)
+                if !vip.internal_dns_servers.is_empty() {
+                    info!(
+                        "Server validated {} internal-range resolver(s): {:?}",
+                        vip.internal_dns_servers.len(),
+                        vip.internal_dns_servers
+                    );
+                }
+                (
+                    vip.ipv4,
+                    vip.gateway_ip,
+                    Some(vip.dns_servers),
+                    vip.internal_dns_servers,
+                    vip.mtu,
+                )
             }
             Ok(None) => {
                 warn_no_virtual_ip(path, "channel closed without an assignment");
-                (None, None, None, 1420) // Default MTU
+                (None, None, None, Vec::new(), 1420) // Default MTU
             }
             Err(_) => {
                 warn_no_virtual_ip(path, "timed out after 5s");
-                (None, None, None, 1420) // Default MTU
+                (None, None, None, Vec::new(), 1420) // Default MTU
             }
         };
 
@@ -240,6 +258,7 @@ impl VpnTunnel {
             gateway_ip,
             mtu,
             pushed_dns_servers: pushed_dns,
+            internal_dns_servers: internal_dns,
             _ws_tasks: ws_tasks,
         };
 

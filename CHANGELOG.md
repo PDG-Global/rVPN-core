@@ -4,6 +4,23 @@ All notable changes to rVPN are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Operator-opened LAN ranges now work for DNS too.** When the server
+  operator lists a range in `[network] allowed_internal_ranges`, the
+  server's DNS proxy keeps answers inside that range (they are reachable
+  through the tunnel) instead of dropping every private answer, and the
+  server advertises which of its pushed resolvers live inside opened
+  ranges so the client accepts them. A pushed LAN resolver is accepted
+  only when the server validated and advertised it; loopback, link-local,
+  multicast and unspecified addresses stay refused in every case, and the
+  relay's own addresses are never reachable, even if a listed range
+  contains them. Custom-mode LAN resolvers remain refused at startup.
+  A resolver that sits inside a local network's own prefix (whose
+  connected route beats the tunnel's) is refused at connect time with a
+  message saying so, on every platform. Nothing changes unless the
+  operator opens a range.
+
 ### Fixed
 
 - **macOS: first connect no longer drops ~0.5 s after coming up.** The

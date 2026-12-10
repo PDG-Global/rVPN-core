@@ -940,6 +940,17 @@ pub fn apply_with_ops<O: NetOps>(
             Ok(via) if via == expect_tun => {}
             Ok(via) => {
                 rollback(&ops, &state, state_path);
+                // A DNS server expected via the tunnel that resolves via
+                // the physical interface almost always sits inside a local
+                // network's prefix — its connected route beats the covering
+                // routes. Name the cause so the log says what to fix
+                // (public #66 follow-up, Thomas's review).
+                if expect_tun && cfg.dns_servers.contains(&addr) {
+                    bail!(
+                        "DNS server {} does not resolve via the tunnel — it likely sits inside a local network's prefix, whose connected route beats the tunnel's; refusing to connect. Move the resolver out of the local subnet or remove it from the DNS list",
+                        addr,
+                    );
+                }
                 bail!(
                     "leak verify failed: {} resolves via {}, expected {} — refusing to connect",
                     addr,
@@ -1136,6 +1147,9 @@ mod tests {
         /// survive into the state file and come back out on restore —
         /// with a mock that only returns 0 that mutant survives).
         floor_token: Arc<Mutex<u64>>,
+        /// Addresses that resolve OFF the tunnel regardless of the other
+        /// rules (drives the DNS-off-tunnel message test).
+        probe_off_tun: Arc<Mutex<Vec<IpAddr>>>,
     }
 
     impl MockOps {
@@ -1152,6 +1166,7 @@ mod tests {
                 },
                 already_present_v6: Arc::new(Mutex::new(false)),
                 floor_token: Arc::new(Mutex::new(0)),
+                probe_off_tun: Arc::new(Mutex::new(Vec::new())),
             }
         }
         fn record(&self, entry: &str) -> Result<()> {
@@ -1220,6 +1235,9 @@ mod tests {
 
         fn resolves_via_tun(&self, addr: IpAddr, _tun_name: &str) -> Result<bool> {
             self.log.lock().unwrap().push(format!("probe {}", addr));
+            if self.probe_off_tun.lock().unwrap().contains(&addr) {
+                return Ok(false);
+            }
             if let Some(v) = *self.probe_via.lock().unwrap() {
                 return Ok(v);
             }
@@ -1296,6 +1314,70 @@ mod tests {
             dns_servers: vec![IpAddr::from([10, 200, 0, 1])],
             has_v6_lease: false,
         }
+    }
+
+    /// MED-2 (Thomas's review): a tunnel DNS server that resolves via the
+    /// physical interface gets a message naming the cause — it sits inside
+    /// a local network's prefix — instead of the generic leak-verify text.
+    #[test]
+    fn dns_server_off_tunnel_names_the_local_prefix_cause() {
+        let ops = MockOps::new();
+        let dns = IpAddr::from([10, 0, 5, 1]);
+        let mut c = cfg();
+        c.dns_servers = vec![dns, IpAddr::from([1, 1, 1, 1])];
+        ops.probe_off_tun.lock().unwrap().push(dns);
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let err = match apply_with_ops(c, &state, ops.clone(), None) {
+            Ok(_) => panic!("apply must refuse"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("DNS server 10.0.5.1 does not resolve via the tunnel"),
+            "{msg}"
+        );
+        assert!(msg.contains("local network's prefix"), "{msg}");
+    }
+
+    /// #60 (Thomas's addition): an internal-range resolver accepted via
+    /// the server advertisement is routed THROUGH the tunnel — it must
+    /// never get a bypass host route via the physical gateway (those are
+    /// for relay addresses only) and must land in the DNS set so the
+    /// leak-check covers it. The covering routes carry its traffic.
+    #[test]
+    fn internal_resolver_gets_no_bypass_host_route() {
+        let ops = MockOps::new();
+        let internal = IpAddr::from([10, 0, 5, 1]);
+        let mut c = cfg();
+        c.dns_servers = vec![internal, IpAddr::from([1, 1, 1, 1])];
+        let dir = std::env::temp_dir().join(format!("rvpn-route-internal-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let _guard = apply_with_ops(c, &path, ops.clone(), None).expect("apply");
+        let entries = ops.entries();
+        let host_route_entries: Vec<&String> = entries
+            .iter()
+            .filter(|e| e.starts_with("add_host"))
+            .collect();
+        // Positive control: the relay DID get a bypass host route, so the
+        // filter below is looking at a non-empty list.
+        assert!(
+            host_route_entries.iter().any(|e| e.contains("203.0.113.7")),
+            "relay must have a bypass host route: {host_route_entries:?}"
+        );
+        assert!(
+            host_route_entries.iter().all(|e| !e.contains("10.0.5.1")),
+            "internal resolver must never be routed around the tunnel: {host_route_entries:?}"
+        );
+        let dns_set: Vec<&String> = entries
+            .iter()
+            .filter(|e| e.starts_with("set_dns"))
+            .collect();
+        assert!(
+            dns_set.iter().any(|e| e.contains("10.0.5.1")),
+            "internal resolver must be in the tunnel DNS set: {dns_set:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Thomas's edge 1: give-up before any apply (pre-floor only) —
