@@ -489,6 +489,15 @@ impl AndroidServerSession {
         self.notify_state(TunClientState::Connected, Some(&ipv4_str), "Connected")
             .await;
 
+        // The notify awaits above leave a window for a stop → start
+        // cycle to land; re-check before the relay spawns so an old
+        // relay never competes with the new session.
+        if self.loop_epoch.load(Ordering::SeqCst) != epoch {
+            return Err(anyhow::anyhow!(
+                "Connection superseded by a stop → start cycle"
+            ));
+        }
+
         // Start packet relay loop
         let (ws_write, ws_read) = (write, read);
         self.run_packet_relay(ws_write, ws_read, ratchet).await;
@@ -1438,7 +1447,7 @@ impl AndroidServerSession {
                     while tokio::time::Instant::now().duration_since(start) < dur {
                         if !client.reconnect_enabled.load(Ordering::Relaxed) {
                             tun_log!("[AndroidTun] Reconnection disabled during backoff, stopping");
-                            return;
+                            break;
                         }
                         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                     }
@@ -1735,6 +1744,7 @@ mod tests {
         // a later start() succeeds.
         let (session, rt) = test_session_with_signed_state(false);
         session.set_reconnect_max_attempts(2);
+        session.set_reconnect_enabled(true);
         rt.block_on(async {
             session.start();
             assert!(session.is_started(), "first start must take");

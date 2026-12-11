@@ -974,6 +974,15 @@ impl ServerSession {
         self.notify_state(TunClientState::Connected, Some(&ipv4_str), "Connected")
             .await;
 
+        // The notify awaits above leave a window for a stop → start
+        // cycle to land; re-check before the relay spawns so an old
+        // relay never competes with the new session.
+        if self.loop_epoch.load(Ordering::SeqCst) != epoch {
+            return Err(anyhow::anyhow!(
+                "Connection superseded by a stop → start cycle"
+            ));
+        }
+
         // Start packet relay loop
         info!("[IosTun] connect() entering run_packet_relay()");
         self.run_packet_relay(ws_write, ws_read, ratchet).await;
@@ -2432,7 +2441,7 @@ impl ServerSession {
                     while tokio::time::Instant::now().duration_since(sleep_start) < sleep_duration {
                         if !client.reconnect_enabled.load(Ordering::Relaxed) {
                             info!("[IosTun] Reconnection disabled during backoff, stopping");
-                            return;
+                            break;
                         }
                         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                     }
@@ -2491,8 +2500,12 @@ impl ServerSession {
                         // (Swift's .error handler only logs + reasserts).
                         // Skipped when reconnection was disabled mid-attempt
                         // (stopTunnel cancellation) to avoid a spurious error
-                        // during teardown.
-                        if client.reconnect_enabled.load(Ordering::Relaxed) {
+                        // during teardown — and when this loop was superseded
+                        // by a stop → start cycle: the new loop re-enabled
+                        // reconnection and owns the state now.
+                        if client.loop_epoch.load(Ordering::SeqCst) == epoch
+                            && client.reconnect_enabled.load(Ordering::Relaxed)
+                        {
                             client
                                 .notify_state(
                                     TunClientState::Error,
@@ -2604,6 +2617,7 @@ mod tests {
         // is_started so a later start() succeeds.
         let (session, rt) = test_session();
         session.set_reconnect_max_attempts(2);
+        session.set_reconnect_enabled(true);
         rt.block_on(async {
             session.start();
             assert!(session.is_started(), "first start must take");
