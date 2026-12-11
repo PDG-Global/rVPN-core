@@ -103,7 +103,10 @@ pub struct DnsServer {
 
 impl DnsServer {
     /// Default public nameservers for bypass domain resolution.
-    /// Using multiple providers for redundancy.
+    /// Using multiple providers for redundancy. In custom dnsMode the
+    /// user's own resolvers REPLACE this list (see set_custom_dns) —
+    /// #79: bypass lookups then go to the user's resolvers over the
+    /// physical network, never to these public defaults.
     const DEFAULT_NAMESERVERS: &[&str] = &["8.8.8.8:53", "1.1.1.1:53", "223.5.5.5:53"];
 
     /// Create a new DNS server with SplitTunnel for routing decisions
@@ -263,6 +266,17 @@ impl DnsServer {
     /// Enable custom DNS mode: Tunnel-decision queries go to the user's
     /// own resolvers through the tunnel (public #66).
     pub fn set_custom_dns(&mut self, client: Arc<crate::tunnel_dns::TunnelDnsClient>) {
+        // #79 (M3): in custom dnsMode, Bypass-decision lookups (server
+        // hostnames, bypass countries/networks) resolve via the USER's
+        // own resolvers over the same direct-UDP physical path, not the
+        // built-in public defaults. The client's list is F2-validated
+        // (public IPv4) and non-empty — a fell-back plan installs no
+        // client, so the defaults stay.
+        self.nameservers = client
+            .resolvers()
+            .iter()
+            .map(|ip| SocketAddr::new(IpAddr::V4(*ip), 53))
+            .collect();
         self.custom_dns = Some(client);
     }
 
@@ -2771,5 +2785,60 @@ mod tests {
             "server mode still takes DoH; a dead DoH client is ServFail"
         );
         assert!(response.answers.is_empty());
+    }
+    use std::net::Ipv4Addr;
+    use std::sync::Mutex as StdMutex;
+
+    /// A minimal custom-mode DNS client carrying the given resolvers;
+    /// the uplink never fires in these tests.
+    fn test_client_with_resolvers(resolvers: Vec<Ipv4Addr>) -> crate::tunnel_dns::TunnelDnsClient {
+        let uplink: crate::tunnel_dns::Uplink =
+            std::sync::Arc::new(|_packet: Vec<u8>| Box::pin(async { Ok(()) }));
+        crate::tunnel_dns::TunnelDnsClient::new(
+            resolvers,
+            std::sync::Arc::new(StdMutex::new(Some(Ipv4Addr::new(10, 200, 0, 5)))),
+            std::sync::Arc::new(crate::tunnel_dns::DnsDemux::default()),
+            uplink,
+        )
+        .unwrap()
+    }
+
+    fn default_nameservers() -> Vec<SocketAddr> {
+        DnsServer::DEFAULT_NAMESERVERS
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect()
+    }
+
+    /// #79 (M3): in custom dnsMode the bypass-decision lookups use the
+    /// USER's own resolvers — `set_custom_dns` replaces the built-in
+    /// public defaults with the client's F2-validated list.
+    #[tokio::test]
+    async fn custom_dns_adopts_client_resolvers_as_bypass_nameservers() {
+        let resolvers = vec![Ipv4Addr::new(9, 9, 9, 9), Ipv4Addr::new(208, 67, 222, 222)];
+        let client = test_client_with_resolvers(resolvers.clone());
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        assert_eq!(server.nameservers, default_nameservers());
+        server.set_custom_dns(std::sync::Arc::new(client));
+        let expected: Vec<SocketAddr> = resolvers
+            .iter()
+            .map(|ip| SocketAddr::new(std::net::IpAddr::V4(*ip), 53))
+            .collect();
+        assert_eq!(
+            server.nameservers, expected,
+            "bypass raw forwarding (resolve_via_udp_forward) must hit the user's resolvers"
+        );
+        assert!(server.custom_dns.is_some());
+        assert_ne!(server.nameservers, default_nameservers());
+    }
+
+    /// #79 (M3): server dnsMode (and any fell-back plan that installs
+    /// no client) keeps the built-in defaults — no client means no
+    /// adoption.
+    #[tokio::test]
+    async fn server_dns_mode_keeps_default_nameservers() {
+        let server = DnsServer::new(test_split_tunnel().await);
+        assert_eq!(server.nameservers, default_nameservers());
+        assert!(server.custom_dns.is_none());
     }
 }

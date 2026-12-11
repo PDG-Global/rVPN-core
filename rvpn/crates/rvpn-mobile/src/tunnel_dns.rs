@@ -382,6 +382,11 @@ impl TunnelDnsClient {
         })
     }
 
+    /// The user's resolver list, in order (port 53 implied).
+    pub fn resolvers(&self) -> &[Ipv4Addr] {
+        &self.resolvers
+    }
+
     /// Resolve `name` for `qtype`; Ok(vec![]) is a definitive
     /// NXDOMAIN/NODATA. Err means every resolver failed.
     pub async fn lookup(&self, name: &str, qtype: RecordType) -> Result<Vec<(IpAddr, u32)>> {
