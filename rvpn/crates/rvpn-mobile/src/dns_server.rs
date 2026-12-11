@@ -4509,7 +4509,7 @@ mod tests {
             .forward_raw_dns(&query.to_vec().unwrap(), 1, None)
             .await;
         assert!(
-            t0.elapsed() < std::time::Duration::from_millis(2800),
+            t0.elapsed() < std::time::Duration::from_millis(2600),
             "4 dead resolvers must fit the 2.5s total budget, took {:?}",
             t0.elapsed()
         );

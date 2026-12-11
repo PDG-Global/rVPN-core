@@ -771,7 +771,7 @@ pub unsafe extern "C" fn rvpn_tun_create(config_json: *const c_char) -> c_int {
             // must not keep the old network's report. A
             // created-but-never-started client keeps any report
             // delivered between create and start.
-            if client.was_started_then_stopped() {
+            if client.take_started_then_stopped() {
                 crate::dns_server::reset_physical_dns_runtime();
                 info!("[IOS_TUN_FFI] TUN client was started and stopped; reusing with a fresh runtime state");
             }
@@ -2151,6 +2151,71 @@ mod create_reset_tests {
             crate::dns_server::physical_dns_latest_for_tests().is_none(),
             "the create reset the seeded report"
         );
+        crate::dns_server::reset_physical_dns_runtime();
+    }
+}
+
+#[cfg(test)]
+mod create_second_cycle_tests {
+    /// The started-then-stopped reset fires ONCE per cycle: stop →
+    /// create resets and consumes the flag; a report delivered after
+    /// that survives the next create (the rvpnStart re-entry).
+    #[test]
+    fn second_cycle_create_keeps_the_report() {
+        let _hold = crate::dns_server::runtime_statics_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::dns_server::reset_physical_dns_runtime();
+        super::rvpn_tun_destroy();
+
+        let dir = tempfile::tempdir().unwrap();
+        let ik_path = dir.path().join("identity.key");
+        rvpn_core::crypto::IdentityKey::generate()
+            .save(&ik_path)
+            .unwrap();
+        let bundle_path = dir.path().join("bundle.json");
+        let bundle = rvpn_core::crypto::X3DHResponder::new().get_public_bundle();
+        std::fs::write(&bundle_path, serde_json::to_string(&bundle).unwrap()).unwrap();
+        let json = serde_json::json!({
+            "serverAddress": "vpn.example.com",
+            "identityKeyPath": ik_path.to_string_lossy(),
+            "prekeyBundlePath": bundle_path.to_string_lossy(),
+        })
+        .to_string();
+        let c = std::ffi::CString::new(json).unwrap();
+
+        // First create: installs the client.
+        let rc = unsafe { super::rvpn_tun_create(c.as_ptr()) };
+        assert_eq!(rc, super::SUCCESS, "first create installs the client");
+        // The client ran a session and stopped.
+        {
+            let guard = super::TUN_CLIENT.lock().unwrap();
+            guard.as_ref().unwrap().test_mark_started_then_stopped();
+        }
+        // Stop → create: resets the seeded report and consumes the
+        // started-then-stopped state.
+        crate::dns_server::set_physical_dns_latest_for_tests(vec!["192.0.2.53:53"
+            .parse()
+            .unwrap()]);
+        let rc = unsafe { super::rvpn_tun_create(c.as_ptr()) };
+        assert_eq!(rc, super::SUCCESS);
+        assert!(
+            crate::dns_server::physical_dns_latest_for_tests().is_none(),
+            "the stop→start cycle reset the old report"
+        );
+        // The platform reports the new network's DNS, then the app's
+        // rvpnStart re-enters create: the report must SURVIVE.
+        crate::dns_server::set_physical_dns_latest_for_tests(vec!["192.0.2.54:53"
+            .parse()
+            .unwrap()]);
+        let rc = unsafe { super::rvpn_tun_create(c.as_ptr()) };
+        assert_eq!(rc, super::SUCCESS);
+        assert!(
+            crate::dns_server::physical_dns_latest_for_tests().is_some(),
+            "the second create of the cycle keeps the fresh report"
+        );
+
+        super::rvpn_tun_destroy();
         crate::dns_server::reset_physical_dns_runtime();
     }
 }

@@ -908,7 +908,7 @@ fn create_tun_client_impl(json_str: &str) -> c_int {
             // start must not keep the old network's report. A
             // created-but-never-started client keeps any report
             // delivered between create and start.
-            if client.was_started_then_stopped() {
+            if client.take_started_then_stopped() {
                 crate::dns_server::reset_physical_dns_runtime();
                 logcat_info!(
                     "[WARN]  TUN client was started and stopped; reusing with a fresh runtime state"
@@ -950,7 +950,7 @@ fn create_tun_client_impl(json_str: &str) -> c_int {
             }
             // Started-then-stopped: reuse with a fresh runtime state
             // (see the first check above).
-            if client.was_started_then_stopped() {
+            if client.take_started_then_stopped() {
                 crate::dns_server::reset_physical_dns_runtime();
             }
             return SUCCESS;

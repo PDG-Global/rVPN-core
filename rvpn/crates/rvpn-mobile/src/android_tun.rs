@@ -821,6 +821,16 @@ impl AndroidTunClient {
         self.ever_started.load(std::sync::atomic::Ordering::SeqCst) && !self.any_session_running()
     }
 
+    /// Consume the started-then-stopped state: true once per
+    /// stop→start cycle, so the create path resets the runtime state
+    /// exactly once and a report delivered after that reset survives
+    /// the second create rvpnStart issues.
+    pub(crate) fn take_started_then_stopped(&self) -> bool {
+        self.ever_started
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+            && !self.any_session_running()
+    }
+
     /// Start the client (runs connect and relay in background).
     ///
     /// Starts the default session's reconnect loop; secondary sessions start

@@ -282,6 +282,10 @@ pub(crate) struct ServerSession {
     rx_count: Arc<AtomicU64>,
     /// Start/reconnect loop running flag (prevents duplicate loops)
     is_started: AtomicBool,
+    /// Bumped on every start() and stop(): a loop spawned under an
+    /// older epoch exits instead of living on next to its
+    /// replacement.
+    loop_epoch: AtomicU64,
     /// Reconnection enabled flag
     reconnect_enabled: AtomicBool,
     /// Maximum reconnection attempts (0 = unlimited)
@@ -535,6 +539,7 @@ impl ServerSession {
             )),
             rx_count: Arc::new(AtomicU64::new(0)),
             is_started: AtomicBool::new(false),
+            loop_epoch: AtomicU64::new(0),
             reconnect_enabled: AtomicBool::new(false), // Disabled by default, enable via setter
             reconnect_max_attempts: AtomicU32::new(0),
             reconnect_initial_delay_ms: AtomicU64::new(1000),
@@ -2294,6 +2299,7 @@ impl ServerSession {
             return;
         }
 
+        let epoch = self.loop_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let client = Arc::clone(self);
         self.shared.handle.spawn(async move {
             let mut attempts: u32 = 0;
@@ -2302,6 +2308,13 @@ impl ServerSession {
                 // Check if reconnection is enabled
                 if !client.reconnect_enabled.load(Ordering::Relaxed) {
                     info!("[IosTun] Reconnection disabled, exiting reconnect loop");
+                    break;
+                }
+                // A stop()/start() cycle bumps the epoch: this loop is
+                // superseded and must exit, never living on next to
+                // its replacement.
+                if client.loop_epoch.load(Ordering::SeqCst) != epoch {
+                    info!("[IosTun] Reconnect loop superseded, exiting");
                     break;
                 }
 
@@ -2414,6 +2427,10 @@ impl ServerSession {
 
                 match client.connect().await {
                     Ok(()) => {
+                        if client.loop_epoch.load(Ordering::SeqCst) != epoch {
+                            info!("[IosTun] Reconnect loop superseded after connect, exiting");
+                            break;
+                        }
                         // Connection completed normally (had a successful session)
                         let rss_after_kb = rss_bytes_now() / 1024;
                         let headroom_after_kb = headroom_bytes_now() / 1024;
@@ -2516,6 +2533,10 @@ impl ServerSession {
 
     /// Stop the session
     pub(crate) fn stop(&self) {
+        // Supersede the running loop before clearing is_started: the
+        // old loop exits on its next epoch check and never lives on
+        // next to a loop a following start() spawns.
+        self.loop_epoch.fetch_add(1, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(());
         self.drop_pending("session stopped");
         // Reset is_started so the session can be restarted after a full stop

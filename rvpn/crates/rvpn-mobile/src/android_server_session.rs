@@ -148,6 +148,10 @@ pub(crate) struct AndroidServerSession {
     security: ServerSecurity,
     /// Start/reconnect loop running flag (prevents duplicate loops)
     is_started: AtomicBool,
+    /// Bumped on every start() and stop(): a loop spawned under an
+    /// older epoch exits instead of living on next to its
+    /// replacement.
+    loop_epoch: AtomicU64,
     /// Whether the reconnect loop should keep retrying
     reconnect_enabled: AtomicBool,
     /// Maximum reconnection attempts (0 = unlimited)
@@ -220,6 +224,7 @@ impl AndroidServerSession {
             server_bundle,
             security,
             is_started: AtomicBool::new(false),
+            loop_epoch: AtomicU64::new(0),
             reconnect_enabled: AtomicBool::new(false), // Disabled by default; FFI start enables
             reconnect_max_attempts: AtomicU32::new(0), // 0 = unlimited
             reconnect_initial_delay_ms: AtomicU64::new(1000),
@@ -1357,6 +1362,7 @@ impl AndroidServerSession {
             return;
         }
 
+        let epoch = self.loop_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let client = Arc::clone(self);
         self.shared.handle.spawn(async move {
             let mut attempts: u32 = 0;
@@ -1364,6 +1370,13 @@ impl AndroidServerSession {
             loop {
                 if !client.reconnect_enabled.load(Ordering::Relaxed) {
                     tun_log!("[AndroidTun] Reconnection disabled, exiting reconnect loop");
+                    break;
+                }
+                // A stop()/start() cycle bumps the epoch: this loop is
+                // superseded and must exit, never living on next to
+                // its replacement (the clear-then-respawn race).
+                if client.loop_epoch.load(Ordering::SeqCst) != epoch {
+                    tun_log!("[AndroidTun] Reconnect loop superseded, exiting");
                     break;
                 }
 
@@ -1420,6 +1433,12 @@ impl AndroidServerSession {
 
                 match client.connect().await {
                     Ok(()) => {
+                        if client.loop_epoch.load(Ordering::SeqCst) != epoch {
+                            tun_log!(
+                                "[AndroidTun] Reconnect loop superseded after connect, exiting"
+                            );
+                            break;
+                        }
                         tun_log!("[AndroidTun] Connection ended, reconnecting immediately...");
                         attempts = 0;
                         had_successful_session = true;
@@ -1451,14 +1470,19 @@ impl AndroidServerSession {
                 }
             }
 
-            // Loop exited — clear is_started so a future start() can proceed.
-            client.is_started.store(false, Ordering::SeqCst);
+            // Loop exited. is_started is NOT cleared here: stop() owns
+            // the clear, and an exit clear would race a newer loop
+            // spawned after it (clearing is_started under it).
         });
     }
 
     /// Stop the session (disables reconnection and tears down the current relay).
     pub(crate) fn stop(&self) {
         self.reconnect_enabled.store(false, Ordering::Relaxed);
+        // Supersede the running loop before clearing is_started: the
+        // old loop exits on its next epoch check and never lives on
+        // next to a loop a following start() spawns.
+        self.loop_epoch.fetch_add(1, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(());
         self.drop_pending("session stopped");
         // Clear is_started synchronously (as iOS does): a stop followed

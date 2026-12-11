@@ -820,11 +820,7 @@ pub fn parse_dns_a_response(data: &[u8], expected_txid: u16) -> anyhow::Result<(
 
     let txid = u16::from_be_bytes([data[0], data[1]]);
     if txid != expected_txid {
-        anyhow::bail!(
-            "DNS TXID mismatch: expected {}, got {}",
-            expected_txid,
-            txid
-        );
+        anyhow::bail!("DNS TXID mismatch: expected {}, got {}", expected_txid, txid);
     }
 
     let flags = u16::from_be_bytes([data[2], data[3]]);
@@ -1022,7 +1018,7 @@ mod tests {
         let result = resolver.resolve("deadcap.example.com", 443).await;
         assert!(result.is_err());
         assert!(
-            t0.elapsed() < std::time::Duration::from_millis(2800),
+            t0.elapsed() < std::time::Duration::from_millis(2600),
             "4 dead resolvers must fit the 2.5s total budget, took {:?}",
             t0.elapsed()
         );
@@ -1163,7 +1159,6 @@ mod tests {
         );
     }
 
-
     /// A resolved name is cached: the second resolve is served from
     /// the cache and the nameserver sees exactly one query.
     #[tokio::test]
@@ -1206,5 +1201,4 @@ mod tests {
         let cache = resolver.cache.read().await;
         assert!(cache.get("cached.example.com").is_some());
     }
-
 }

@@ -1170,6 +1170,24 @@ impl IosTunClient {
         self.ever_started.load(std::sync::atomic::Ordering::SeqCst) && !self.any_session_running()
     }
 
+    /// Test-only: mark the client as having run a session that then
+    /// stopped (drives the create-path reset without a live loop).
+    #[cfg(test)]
+    pub(crate) fn test_mark_started_then_stopped(&self) {
+        self.ever_started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Consume the started-then-stopped state: true once per
+    /// stop→start cycle, so the create path resets the runtime state
+    /// exactly once and a report delivered after that reset survives
+    /// the second create rvpnStart issues.
+    pub(crate) fn take_started_then_stopped(&self) -> bool {
+        self.ever_started
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+            && !self.any_session_running()
+    }
+
     /// Start the named session's connect/reconnect loop if it isn't running
     /// yet (lazy start for secondary exits). Idempotent — `start()` guards
     /// with a compare-exchange; the early `is_started` check just avoids log
