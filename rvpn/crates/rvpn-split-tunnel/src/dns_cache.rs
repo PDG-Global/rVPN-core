@@ -308,7 +308,7 @@ impl DnsResolver {
             let restricted_deadline = self
                 .no_system_fallback()
                 .then(|| std::time::Instant::now() + Duration::from_millis(2500));
-            for ns in &nameservers {
+            for (idx, ns) in nameservers.iter().enumerate() {
                 let timeout = match restricted_deadline {
                     Some(d) => {
                         let remaining = d.saturating_duration_since(std::time::Instant::now());
@@ -316,16 +316,23 @@ impl DnsResolver {
                             debug!("restricted DNS budget exhausted for {} (2.5s total)", host);
                             break;
                         }
-                        // The last attempt gets only the remaining
-                        // budget: 4 dead resolvers never exceed 2.5s
-                        // in total — floored at 300ms so a healthy
-                        // resolver behind dead ones still gets a real
-                        // chance (a 150ms LAN resolver must not starve).
-                        remaining.min(timeout).max(Duration::from_millis(300))
+                        // Reserve 300ms per LATER attempt, then floor
+                        // this attempt at 300ms: a healthy resolver
+                        // behind dead ones still gets a real chance (a
+                        // 150ms LAN resolver must not starve) while
+                        // 4 dead resolvers never exceed 2.5s in total.
+                        let reserve = Duration::from_millis(
+                            300 * (nameservers.len() - idx - 1) as u64,
+                        );
+                        remaining
+                            .saturating_sub(reserve)
+                            .min(timeout)
+                            .max(Duration::from_millis(300))
                     }
                     None => timeout,
                 };
-                match query_nameserver_udp(*ns, host, retries, timeout).await {
+                let ns = *ns;
+                match query_nameserver_udp(ns, host, retries, timeout).await {
                     Ok((mut ips, ttl_secs)) => {
                         if !self.ipv6_enabled {
                             let before = ips.len();
@@ -1071,6 +1078,59 @@ mod tests {
         assert!(
             cache.get("late.example.com").is_none(),
             "a store that waited across a list change is dropped"
+        );
+    }
+
+
+
+    /// A healthy 150ms resolver behind two dead ones still answers,
+    /// and the whole pass stays inside the 2.5s total budget.
+    #[tokio::test]
+    async fn test_healthy_resolver_behind_dead_ones_is_not_starved() {
+        use std::net::Ipv4Addr;
+        // Two dead endpoints (bound, then forgotten: black holes).
+        let mut nameservers = Vec::new();
+        for _ in 0..2 {
+            let sock = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            nameservers.push(sock.local_addr().unwrap());
+            std::mem::forget(sock);
+        }
+        // The third answers after 150ms.
+        let live = std::sync::Arc::new(
+            tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
+        let live_addr = live.local_addr().unwrap();
+        nameservers.push(live_addr);
+        let responder = live.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = responder.recv_from(&mut buf).await {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                let mut resp = buf[..len].to_vec();
+                resp[2] = 0x81;
+                resp[3] = 0x80;
+                resp[6] = 0;
+                resp[7] = 1;
+                resp.extend_from_slice(&[
+                    0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 9,
+                ]);
+                let _ = responder.send_to(&resp, from).await;
+            }
+        });
+        let resolver = DnsResolver::new(true, 300, 1000, true, true, vec![]);
+        resolver.restrict_to_dns_servers(nameservers);
+        let t0 = std::time::Instant::now();
+        let addrs = resolver.resolve("healthy.example.com", 443).await;
+        assert!(
+            addrs.is_ok(),
+            "the healthy resolver answers within its floored budget"
+        );
+        assert!(
+            t0.elapsed() <= std::time::Duration::from_millis(2600),
+            "the total stays inside the 2.5s budget, took {:?}",
+            t0.elapsed()
         );
     }
 

@@ -926,23 +926,30 @@ impl DnsServer {
         // 4 dead resolvers then never exceed 2.5s in total.
         let custom_deadline =
             custom.then(|| std::time::Instant::now() + std::time::Duration::from_millis(2500));
-        for ns in &nameservers {
+        for (idx, ns) in nameservers.iter().enumerate() {
             let timeout = match custom_deadline {
                 Some(d) => {
                     let remaining = d.saturating_duration_since(std::time::Instant::now());
                     if remaining.is_zero() {
                         break;
                     }
-                    // Floored at 300ms so a healthy resolver behind
-                    // dead ones still gets a real chance.
+                    // Reserve 300ms per LATER attempt, then floor this
+                    // one at 300ms: a healthy resolver behind dead ones
+                    // still gets a real chance while 4 dead resolvers
+                    // never exceed 2.5s in total.
+                    let reserve = std::time::Duration::from_millis(
+                        300 * (nameservers.len() - idx - 1) as u64,
+                    );
                     remaining
+                        .saturating_sub(reserve)
                         .min(timeout)
                         .max(std::time::Duration::from_millis(300))
                 }
                 None => timeout,
             };
+            let ns = *ns;
             match Self::query_nameserver_udp_raw(
-                *ns,
+                ns,
                 query_bytes,
                 expected_id,
                 expected_query,
@@ -1731,7 +1738,7 @@ impl DnsServer {
         // waiting): one capped attempt per resolver inside a 2.5s total.
         let custom_deadline =
             custom.then(|| std::time::Instant::now() + std::time::Duration::from_millis(2500));
-        for ns in &nameservers {
+        for (idx, ns) in nameservers.iter().enumerate() {
             let timeout = match custom_deadline {
                 Some(d) => {
                     let remaining = d.saturating_duration_since(std::time::Instant::now());
@@ -1739,17 +1746,23 @@ impl DnsServer {
                         break;
                     }
                     // The last attempt gets only the remaining budget:
-                    // 4 dead resolvers never exceed 2.5s in total —
-                    // floored at 300ms so a healthy resolver behind
-                    // dead ones still gets a real chance.
+                    // 4 dead resolvers never exceed 2.5s in total.
+                    // Reserve 300ms per LATER attempt, then floor this
+                    // one at 300ms, so a healthy resolver behind dead
+                    // ones still gets a real chance.
+                    let reserve = std::time::Duration::from_millis(
+                        300 * (nameservers.len() - idx - 1) as u64,
+                    );
                     remaining
+                        .saturating_sub(reserve)
                         .min(timeout)
                         .max(std::time::Duration::from_millis(300))
                 }
                 None => timeout,
             };
+            let ns = *ns;
             match Self::query_nameserver_udp_raw(
-                *ns,
+                ns,
                 &query_bytes,
                 expected_id,
                 expected_query,
