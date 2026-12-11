@@ -147,6 +147,9 @@ pub struct AndroidTunClient {
     /// are created eagerly (cheap — no sockets) but started lazily via
     /// `ensure_session_started`.
     sessions: HashMap<String, Arc<AndroidServerSession>>,
+    /// Set on the first start; with `any_session_running` it tells a
+    /// create whether the reused client ran a session before.
+    ever_started: std::sync::atomic::AtomicBool,
     /// Compiled static routing rules (domain + CIDR). `None` when
     /// `extra_servers` is empty — the single-server fast path, where the
     /// uplink demux short-circuits before parsing anything.
@@ -363,6 +366,7 @@ impl AndroidTunClient {
             shared,
             default_session,
             sessions,
+            ever_started: std::sync::atomic::AtomicBool::new(false),
             router,
             route_map,
             tls_fingerprint,
@@ -796,10 +800,6 @@ impl AndroidTunClient {
         rx.try_recv().ok()
     }
 
-    /// Start the client (runs connect and relay in background).
-    ///
-    /// Starts the default session's reconnect loop; secondary sessions start
-    /// lazily via `ensure_session_started` on the first routed packet.
     /// Any session still running: a stopped-but-not-destroyed client
     /// reports false, so a create reusing it gets a fresh runtime
     /// state.
@@ -810,8 +810,25 @@ impl AndroidTunClient {
         self.sessions.values().any(|s| s.is_started())
     }
 
+    /// The client was started at least once and every session has
+    /// since stopped: only then does a create that reuses it get a
+    /// fresh runtime state. A created-but-never-started client keeps
+    /// any physical-DNS report delivered between create and start.
+    // Only referenced from android_tun_ffi (Android target), like its
+    // sibling above.
+    #[allow(dead_code)]
+    pub(crate) fn was_started_then_stopped(&self) -> bool {
+        self.ever_started.load(std::sync::atomic::Ordering::SeqCst) && !self.any_session_running()
+    }
+
+    /// Start the client (runs connect and relay in background).
+    ///
+    /// Starts the default session's reconnect loop; secondary sessions start
+    /// lazily via `ensure_session_started` on the first routed packet.
     /// Idempotent — repeated calls are no-ops while the loop is running.
     pub fn start(self: &Arc<Self>) {
+        self.ever_started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.default_session.start();
     }
 

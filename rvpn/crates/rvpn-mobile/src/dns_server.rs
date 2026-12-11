@@ -134,6 +134,9 @@ static RUNNING_DNS_SERVER: std::sync::RwLock<Option<std::sync::Weak<DnsServer>>>
 /// for a wildcard bind, any LOCAL interface address on the bind port
 /// (a query to it loops straight back into this proxy). Same host on
 /// another port stays valid (a local dnsmasq is legitimate).
+/// Limit: the local-interface set is read when this runs, so a
+/// wildcard bind with a silent DHCP renewal (no network-change event)
+/// keeps the old local-IP set until the next list or context change.
 fn filter_physical_list(
     servers: &[SocketAddr],
     bind_addr: &str,
@@ -319,6 +322,39 @@ pub fn update_physical_dns_runtime(servers: Vec<SocketAddr>) {
     // Applied under the write lock: a publish or another update cannot
     // interleave and overwrite this value with an older one.
     apply_physical_dns_to_running(servers);
+}
+
+/// The serialization point for every test that touches the process-
+/// wide runtime statics.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn runtime_statics_mutex() -> &'static std::sync::Mutex<()> {
+    static RUNTIME_STATICS_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    &RUNTIME_STATICS_MUTEX
+}
+
+/// Test-only seed of the runtime physical-DNS report.
+// Used from the ios_tun_ffi tests, which are cfg'd off on some feature
+// combos.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_physical_dns_latest_for_tests(servers: Vec<SocketAddr>) {
+    *PHYSICAL_DNS_LATEST
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = PhysicalDnsState::Fresh(servers);
+}
+
+/// Test-only read of the runtime physical-DNS report.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn physical_dns_latest_for_tests() -> Option<Vec<SocketAddr>> {
+    match &*PHYSICAL_DNS_LATEST
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    {
+        PhysicalDnsState::Fresh(list) | PhysicalDnsState::Stale(list) => Some(list.clone()),
+        PhysicalDnsState::None => None,
+    }
 }
 
 /// Forget any recorded physical-DNS report and the tunnel context.
@@ -564,22 +600,24 @@ impl DnsServer {
         if self.custom_dns.is_none() {
             return;
         }
-        // While stale the decision path rides the tunnel fallback;
-        // do not repopulate the restricted list.
+        // The WRITE guard is held across the stale check, read,
+        // filter, restrict and the effective-list write: a concurrent
+        // set_physical_dns (same lock) can never slip between them and
+        // leave the resolver on an older network's filtered list.
+        let physical = self
+            .physical_dns
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // While stale the decision path rides the tunnel fallback; do
+        // not repopulate the restricted list. Checked under the guard:
+        // a mark landing mid-refresh must not leave stale=true with
+        // the old list reinstalled.
         if self
             .physical_stale
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return;
         }
-        // The WRITE guard is held across read, filter, restrict and
-        // the effective-list write: a concurrent set_physical_dns
-        // (same lock) can never slip between them and leave the
-        // resolver on an older network's filtered list.
-        let physical = self
-            .physical_dns
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(raw) = physical.as_ref() {
             let effective = filter_physical_list(raw, self.bind_addr(), self.bound_addr());
             self.dns_resolver.restrict_to_dns_servers(effective.clone());
@@ -599,6 +637,14 @@ impl DnsServer {
         if self.custom_dns.is_none() {
             return;
         }
+        // The flag store and the restrict run under the same write
+        // guard refresh_physical_filter holds, so the mark and a
+        // mid-flight refresh serialize instead of interleaving into
+        // stale=true with the old list reinstalled.
+        let _physical = self
+            .physical_dns
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.physical_stale
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.dns_resolver.clear_failures();
@@ -741,7 +787,7 @@ impl DnsServer {
     /// The TTL handed to the app AND learned into the route map for a
     /// routed answer: one clamped value (30s..=3600s), so the route-map
     /// entry never dies while the app still holds the answer
-    /// (gate MED1 — an app TTL of hours with a 1 h route entry dropped
+    /// (An app TTL of hours with a 1 h route entry dropped
     /// routed traffic back to the default exit).
     fn clamped_route_ttl(ttl_secs: u32) -> u32 {
         ttl_secs.clamp(30, 3600)
@@ -1013,7 +1059,7 @@ impl DnsServer {
                 // to the app, as the DoH paths already do: a raw minimum
                 // for the route with per-record clamps for the app let
                 // the route die while the app still held the answer
-                // (MED1 in a rarer shape).
+                // (the same clamp in a rarer shape).
                 let ttl =
                     Self::clamped_route_ttl(addrs.iter().map(|(_, t)| *t).min().unwrap_or(60));
                 if let Some(exit_name) = exit {
@@ -3315,12 +3361,12 @@ mod tests {
                 && ttl > std::time::Duration::from_secs(3590),
             "huge TTLs clamp to the 3600 cap: {ttl:?}"
         );
-        // The APP is handed the same clamped value (MED1): response
+        // The APP is handed the same clamped value: response
         // record TTL 3600, not the answer's raw 86400.
         let resp_ttl = response.answers[0].ttl;
         assert_eq!(resp_ttl, 3600, "app-facing TTL matches the learned cap");
 
-        // Case 3 (n2): a tiny TTL (5s) is floored to 30s — the floor
+        // Case 3: a tiny TTL (5s) is floored to 30s — the floor
         // keeps a flap-prone resolver from churning the route map.
         let client3 = TunnelDnsClient::new(
             vec![resolver],
@@ -3518,7 +3564,7 @@ mod tests {
     /// #79 option B: set_custom_dns installs the tunnel client ONLY —
     /// the bypass nameservers stay the built-in defaults until the
     /// platform reports the physical network's DNS, and the user's
-    /// custom resolvers never carry a bypass name (F2).
+    /// custom resolvers never carry a bypass name.
     #[tokio::test]
     async fn custom_dns_installs_client_without_touching_bypass_paths() {
         let resolvers = vec![Ipv4Addr::new(9, 9, 9, 9), Ipv4Addr::new(208, 67, 222, 222)];
@@ -3530,13 +3576,13 @@ mod tests {
         assert_eq!(
             server.nameservers,
             default_nameservers(),
-            "bypass raw forwarding must not adopt the user's resolvers (F2)"
+            "bypass raw forwarding must not adopt the user's resolvers"
         );
         let restricted = server.dns_resolver.nameservers();
         for ip in [Ipv4Addr::new(9, 9, 9, 9), Ipv4Addr::new(208, 67, 222, 222)] {
             assert!(
                 !restricted.contains(&SocketAddr::new(std::net::IpAddr::V4(ip), 53)),
-                "the user's resolvers never carry a bypass lookup (F2)"
+                "the user's resolvers never carry a bypass lookup"
             );
         }
     }
@@ -4156,9 +4202,6 @@ mod tests {
         );
     }
 
-    /// Serializes tests that touch the process-wide runtime statics.
-    static RUNTIME_STATICS_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// Custom mode with NO physical list reported fails closed — the
     /// built-in defaults must not answer (a mutant re-enabling them
     /// turns this red: the lookup would hang for seconds, not fail in
@@ -4187,7 +4230,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
     #[tokio::test]
     async fn publish_applies_recorded_latest_and_reset_forgets() {
-        let _hold = RUNTIME_STATICS_MUTEX
+        let _hold = runtime_statics_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         reset_physical_dns_runtime();
@@ -4220,7 +4263,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
     #[tokio::test]
     async fn runtime_clear_reaches_the_running_server() {
-        let _hold = RUNTIME_STATICS_MUTEX
+        let _hold = runtime_statics_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         reset_physical_dns_runtime();
@@ -4340,7 +4383,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
     #[tokio::test]
     async fn physical_dns_update_flushes_negative_cache() {
-        let _hold = RUNTIME_STATICS_MUTEX
+        let _hold = runtime_statics_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         reset_physical_dns_runtime();
@@ -4388,7 +4431,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
     #[tokio::test]
     async fn tunnel_context_publish_filters_session_start_list() {
-        let _hold = RUNTIME_STATICS_MUTEX
+        let _hold = runtime_statics_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         reset_physical_dns_runtime();
@@ -4424,6 +4467,13 @@ mod tests {
             vec![good_ns],
             "the tunnel IP is absent from the restricted resolver too"
         );
+        // And BEFORE any further re-filter the list already excludes
+        // it: the publish itself restricted the resolver.
+        assert_eq!(
+            server.dns_resolver.nameservers(),
+            server.bypass_nameservers(),
+            "resolver and bypass list agree right after the publish"
+        );
         reset_physical_dns_runtime();
     }
 
@@ -4432,7 +4482,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
     #[tokio::test]
     async fn forward_raw_dns_total_cap_holds_with_dead_resolvers() {
-        let _hold = RUNTIME_STATICS_MUTEX
+        let _hold = runtime_statics_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         reset_physical_dns_runtime();
@@ -4472,7 +4522,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
     #[tokio::test]
     async fn publish_after_stale_mark_keeps_staleness() {
-        let _hold = RUNTIME_STATICS_MUTEX
+        let _hold = runtime_statics_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         reset_physical_dns_runtime();
@@ -4500,7 +4550,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
     #[tokio::test]
     async fn create_reset_forgets_previous_report() {
-        let _hold = RUNTIME_STATICS_MUTEX
+        let _hold = runtime_statics_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         reset_physical_dns_runtime();
@@ -4528,7 +4578,7 @@ mod tests {
     /// configured one.
     #[test]
     fn wildcard_guard_uses_actual_bound_port() {
-        let _hold = RUNTIME_STATICS_MUTEX
+        let _hold = runtime_statics_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         reset_physical_dns_runtime();
@@ -4571,7 +4621,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
     #[tokio::test]
     async fn refresh_while_stale_repopulates_nothing() {
-        let _hold = RUNTIME_STATICS_MUTEX
+        let _hold = runtime_statics_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         reset_physical_dns_runtime();
@@ -4581,8 +4631,11 @@ mod tests {
         server.set_custom_dns(std::sync::Arc::new(client));
         server.set_physical_dns(vec![ns]);
         server.mark_physical_dns_stale();
-        // A context publish arrives while stale: no re-filter, no
+        // Publish the server into the process statics, then a context
+        // publish arrives while stale: no re-filter, no
         // restricted-list repopulation.
+        let server = Arc::new(server);
+        publish_dns_server(&server);
         set_tun_dns_context(
             Some(std::net::IpAddr::V4(Ipv4Addr::new(10, 200, 0, 6))),
             vec![],
@@ -4590,6 +4643,10 @@ mod tests {
         assert!(
             server.bypass_nameservers().is_empty(),
             "stale keeps the restricted list out of use"
+        );
+        assert!(
+            server.dns_resolver.nameservers().is_empty(),
+            "the resolver itself carries no stale list while stale"
         );
         reset_physical_dns_runtime();
     }
@@ -4599,7 +4656,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_with_ready_fallback_port_filters_local_addresses() {
-        let _hold = RUNTIME_STATICS_MUTEX
+        let _hold = runtime_statics_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         reset_physical_dns_runtime();

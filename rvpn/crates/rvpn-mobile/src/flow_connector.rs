@@ -272,7 +272,7 @@ async fn perform_handshake(
                 .agree(&validated.bundle)
                 .context("X3DH key agreement failed")?;
 
-            // Third flight (S1): ClientAuth admission proof, then
+            // Third flight: ClientAuth admission proof, then
             // ServerAccept (or the pending_approval refusal).
             let wire_identity_ed25519 = validated.bundle.identity_key;
             let wire_identity_x25519 = validated.bundle.identity_x25519_key;

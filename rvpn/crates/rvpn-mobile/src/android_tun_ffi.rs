@@ -573,7 +573,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
 
     // Custom mode (public #66): Tunnel-decision queries go to the
     // user's own resolvers through the tunnel — the DoH /dns legs are
-    // NOT started at allthe server must not see a live
+    // NOT started at all: the server must not see a live
     // /dns session that carries no queries). Mirrors the custom branch
     // of the Apple core's ios_tun_ffi.rs::start_dns_proxy_for_direct_tun.
     let custom_dns_client = match &plan {
@@ -904,13 +904,16 @@ fn create_tun_client_impl(json_str: &str) -> c_int {
                 logcat_info!("[WARN]  TUN client already created");
                 return SUCCESS;
             }
-            // A stopped-but-not-destroyed client is reused, but the
-            // new start must not keep the old network's report: reset
-            // here, before the early returns below can skip it.
-            crate::dns_server::reset_physical_dns_runtime();
-            logcat_info!(
-                "[WARN]  TUN client exists but is stopped; reusing with a fresh runtime state"
-            );
+            // A started-then-stopped client is reused, but the new
+            // start must not keep the old network's report. A
+            // created-but-never-started client keeps any report
+            // delivered between create and start.
+            if client.was_started_then_stopped() {
+                crate::dns_server::reset_physical_dns_runtime();
+                logcat_info!(
+                    "[WARN]  TUN client was started and stopped; reusing with a fresh runtime state"
+                );
+            }
             return SUCCESS;
         }
     }
@@ -945,9 +948,11 @@ fn create_tun_client_impl(json_str: &str) -> c_int {
                 logcat_info!("[WARN]  TUN client already created");
                 return SUCCESS;
             }
-            // Stopped-but-not-destroyed: reuse with a fresh runtime
-            // state (see the first check above).
-            crate::dns_server::reset_physical_dns_runtime();
+            // Started-then-stopped: reuse with a fresh runtime state
+            // (see the first check above).
+            if client.was_started_then_stopped() {
+                crate::dns_server::reset_physical_dns_runtime();
+            }
             return SUCCESS;
         }
     }

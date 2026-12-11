@@ -525,7 +525,7 @@ impl TunnelDnsClient {
         if !registered {
             // Every draw collided: refuse the query rather than
             // overwrite a live registration.
-            // Local condition (R4): refusing without marking — the
+            // Local condition: refusing without marking — the
             // resolver may be perfectly healthy.
             return Err(QueryFailure::NoFreePort.into());
         }
@@ -856,7 +856,7 @@ mod tests {
         // instead of filling the reply channel
         assert!(!d.try_divert(&reply_packet(RESOLVER, TUN, EPH)));
         // Wrong destination IP: passes through. These use VALID reply
-        // payloads (R1): with junk payloads the identity check would do
+        // payloads: with junk payloads the identity check would do
         // the rejecting, so matching on port only, or dropping the :53
         // gate, would survive the suite.
         assert!(!d.try_divert(&valid_reply(RESOLVER, Ipv4Addr::new(10, 200, 0, 6), EPH)));

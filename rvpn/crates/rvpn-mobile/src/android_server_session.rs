@@ -426,8 +426,7 @@ impl AndroidServerSession {
         // Store tunnel IP, DNS servers, and MTU. DNS goes FIRST:
         // effective_dns_servers treats tunnel_ip.is_some() as
         // "VirtualIp applied", so a read between the two blocks must
-        // never see Some(ip) with the push still empty
-        //
+        // never see Some(ip) with the push still empty.
         {
             let mut dns = self.dns_servers.lock().unwrap();
             *dns = virtual_ip.dns_servers.clone();
@@ -540,7 +539,7 @@ impl AndroidServerSession {
                     .agree(&validated.bundle)
                     .context("X3DH key agreement failed")?;
 
-                // Third flightClientAuth admission proof, then
+                // Third flight: ClientAuth admission proof, then
                 // ServerAccept (or the pending_approval refusal).
                 let wire_identity_ed25519 = validated.bundle.identity_key;
                 let wire_identity_x25519 = validated.bundle.identity_x25519_key;
@@ -1462,7 +1461,10 @@ impl AndroidServerSession {
         self.reconnect_enabled.store(false, Ordering::Relaxed);
         let _ = self.shutdown_tx.send(());
         self.drop_pending("session stopped");
-        // Note: is_started is cleared by the reconnect loop itself when it exits.
+        // Clear is_started synchronously (as iOS does): a stop followed
+        // straight away by create must see the client as stopped, not
+        // wait for the reconnect loop to exit.
+        self.is_started.store(false, Ordering::SeqCst);
     }
 
     /// Enable / disable the reconnect loop. FFI `rvpnTunStart` calls this with

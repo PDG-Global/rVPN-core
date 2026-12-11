@@ -122,13 +122,15 @@ pub fn store_last_server_ip(identity_key_path: &std::path::Path, host: &str, ip:
         .unwrap_or_default();
     lines.push(format!("{host} {ip}"));
     let tmp = path.with_extension("last-server-ip.tmp");
-    // 0600 at open time, not after the write (no world-readable window).
+    // 0600 at open time, not after the write (no world-readable
+    // window), and no symlink following: the tmp path is inside the
+    // sandbox, but O_NOFOLLOW closes the swap-race shape outright.
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let written = opts
         .open(&tmp)
