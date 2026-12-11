@@ -7,58 +7,103 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 /// Configuration for TUN mode
-/// Last-good server IP persistence (review MED): a restart re-seeds
-/// the dial target from disk, so reconnect works even when DNS is dead
-/// at boot. The file lives next to the identity key (the app-group
-/// container on Apple, the app's files dir on Android).
+/// Last-good server IP persistence: a restart re-seeds the dial
+/// target from disk, so reconnect works even when DNS is dead at boot.
+/// The file lives next to the identity key (the app-group container on
+/// Apple, the app's files dir on Android) and holds one "host ip" line
+/// per server hostname, so an extra exit's resolution never overwrites
+/// the default server's entry.
 pub fn last_server_ip_path(identity_key_path: &std::path::Path) -> std::path::PathBuf {
     identity_key_path.with_extension("last-server-ip")
 }
 
-pub fn load_last_server_ip(identity_key_path: &std::path::Path) -> Option<std::net::IpAddr> {
-    let path = last_server_ip_path(identity_key_path);
-    let text = std::fs::read_to_string(&path).ok()?;
-    let ip = text.trim().parse::<std::net::IpAddr>().ok();
-    if ip.is_none() {
-        warn!("[Tun] ignoring unparsable last-server-ip file {}", path.display());
+/// Public Internet addresses only — a persisted private/loopback IP
+/// would dial into the local network after a restart.
+fn is_public_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xC0) == 64) // CGNAT 100.64/10
+                || o[0] >= 224)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s0 = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s0 & 0xfe00) == 0xfc00 // unique-local fc00::/7
+                || (s0 & 0xffc0) == 0xfe80) // link-local fe80::/10
+        }
     }
-    ip
 }
 
-pub fn store_last_server_ip(identity_key_path: &std::path::Path, ip: std::net::IpAddr) {
-    let path = last_server_ip_path(identity_key_path);
-    if let Err(e) = std::fs::write(&path, ip.to_string()) {
-        warn!("[Tun] failed to persist the server IP to {}: {}", path.display(), e);
-    }
-}
-
-
-
-/// Drop the tunnel's own addresses from the physical-DNS list
-/// (review MED): the tunnel IP and the TUN's internal DNS servers can
-/// never be the physical network's resolvers — a list containing them
-/// would loop bypass lookups into the tunnel.
-pub fn filter_physical_dns(
-    servers: Vec<std::net::SocketAddr>,
-    tunnel_ip: Option<&str>,
-    internal_dns: &[std::net::IpAddr],
-) -> Vec<std::net::SocketAddr> {
-    let tunnel_ip = tunnel_ip.and_then(|s| s.parse::<std::net::IpAddr>().ok());
-    servers
-        .into_iter()
-        .filter(|addr| {
-            let ip = addr.ip().to_canonical();
-            if Some(ip) == tunnel_ip || internal_dns.iter().any(|d| d.to_canonical() == ip) {
-                warn!("physical DNS entry {addr} is a tunnel address; ignoring it (self-loop guard)");
-                false
-            } else {
-                true
+/// Read the persisted last-good IP for `host`; a missing/corrupt file
+/// or an absent/mismatched host yields None (never a panic).
+pub fn load_last_server_ip(
+    identity_key_path: &std::path::Path,
+    host: &str,
+) -> Option<std::net::IpAddr> {
+    let body = std::fs::read_to_string(last_server_ip_path(identity_key_path)).ok()?;
+    for line in body.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(h), Some(ip)) = (parts.next(), parts.next()) {
+            if h == host {
+                return ip
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .filter(is_public_ip);
             }
-        })
-        .collect()
+        }
+    }
+    None
 }
 
-
+/// Persist the last-good IP for `host` (atomic tmp + rename, mode
+/// 0600). Non-public addresses are never written.
+pub fn store_last_server_ip(identity_key_path: &std::path::Path, host: &str, ip: std::net::IpAddr) {
+    if !is_public_ip(&ip) {
+        return;
+    }
+    let path = last_server_ip_path(identity_key_path);
+    let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        .ok()
+        .map(|body| {
+            body.lines()
+                .filter(|line| line.split_whitespace().next() != Some(host))
+                .map(|line| line.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    lines.push(format!("{host} {ip}"));
+    let tmp = path.with_extension("last-server-ip.tmp");
+    if let Err(e) = std::fs::write(&tmp, lines.join("\n") + "\n") {
+        warn!(
+            "[Tun] failed to persist the server IP to {}: {}",
+            tmp.display(),
+            e
+        );
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        warn!(
+            "[Tun] failed to install the server IP file {}: {}",
+            path.display(),
+            e
+        );
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -237,23 +282,47 @@ mod tests {
         assert!(config.trust_on_first_use);
     }
 
-
-    /// Last-good server IP persistence (review MED): a restart re-seeds
-    /// the dial target from disk; a corrupt file is ignored, never a
-    /// panic.
+    /// Last-good server IP persistence: a restart re-seeds the dial
+    /// target from disk, keyed by hostname; a corrupt file, a host
+    /// mismatch or a non-public IP is ignored, never a panic.
     #[test]
     fn last_server_ip_persists_across_restart() {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("identity.key");
-        assert_eq!(super::load_last_server_ip(&key), None, "no file -> None");
-        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
-        super::store_last_server_ip(&key, ip);
+        let host = "vpn.example.com";
         assert_eq!(
-            super::load_last_server_ip(&key),
+            super::load_last_server_ip(&key, host),
+            None,
+            "no file -> None"
+        );
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
+        super::store_last_server_ip(&key, host, ip);
+        assert_eq!(
+            super::load_last_server_ip(&key, host),
             Some(ip),
             "a restart reads the persisted IP"
         );
+        // A different host (an extra exit) neither reads nor overwrites it.
+        assert_eq!(super::load_last_server_ip(&key, "exit.example.com"), None);
+        let exit_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 8));
+        super::store_last_server_ip(&key, "exit.example.com", exit_ip);
+        assert_eq!(super::load_last_server_ip(&key, host), Some(ip));
+        assert_eq!(
+            super::load_last_server_ip(&key, "exit.example.com"),
+            Some(exit_ip)
+        );
+        // Non-public addresses are never written.
+        super::store_last_server_ip(
+            &key,
+            "lan",
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 1)),
+        );
+        assert_eq!(super::load_last_server_ip(&key, "lan"), None);
         std::fs::write(super::last_server_ip_path(&key), "junk").unwrap();
-        assert_eq!(super::load_last_server_ip(&key), None, "corrupt file -> None");
+        assert_eq!(
+            super::load_last_server_ip(&key, host),
+            None,
+            "corrupt file -> None"
+        );
     }
 }

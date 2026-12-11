@@ -27,6 +27,18 @@ struct DnsEntry {
 }
 
 /// DNS resolver with caching
+/// Tunnel-backed decision lookup used while the physical list is
+/// stale: resolves a name through the tunnel client.
+type TunnelFallback = Arc<
+    dyn Fn(
+            &str,
+        )
+            -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Vec<IpAddr>, String>> + Send>,
+            > + Send
+        + Sync,
+>;
+
 pub struct DnsResolver {
     cache: Arc<RwLock<HashMap<String, DnsEntry>>>,
     cache_enabled: bool,
@@ -41,23 +53,8 @@ pub struct DnsResolver {
     /// resolvers only, never silently substitute built-in ones.
     no_system_fallback: AtomicBool,
     /// Tunnel-backed decision lookup for the stale-physical-list state
-    /// (option B ruling (c)); None normally.
-    tunnel_fallback: std::sync::RwLock<
-        Option<
-            Arc<
-                dyn Fn(
-                        &str,
-                    )
-                        -> std::pin::Pin<
-                            Box<
-                                dyn std::future::Future<Output = Result<Vec<IpAddr>, String>>
-                                    + Send,
-                            >,
-                        > + Send
-                    + Sync,
-            >,
-        >,
-    >,
+    /// (stale physical list); None normally.
+    tunnel_fallback: std::sync::RwLock<Option<TunnelFallback>>,
     /// Ensures only one cleanup task is spawned even if start_cleanup_task is called multiple times
     cleanup_started: AtomicBool,
 }
@@ -67,7 +64,10 @@ impl std::fmt::Debug for DnsResolver {
         f.debug_struct("DnsResolver")
             .field("nameservers", &self.nameservers())
             .field("no_system_fallback", &self.no_system_fallback)
-            .field("tunnel_fallback", &self.tunnel_fallback.read().map(|g| g.is_some()))
+            .field(
+                "tunnel_fallback",
+                &self.tunnel_fallback.read().map(|g| g.is_some()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -110,7 +110,10 @@ impl DnsResolver {
         nameservers: Vec<SocketAddr>,
     ) -> Self {
         if !nameservers.is_empty() {
-            info!("DnsResolver using custom nameservers: {:?}", nameservers);
+            info!(
+                "DnsResolver using custom nameservers: {:?}",
+                nameservers
+            );
         }
         Self {
             cache: Arc::new(RwLock::new(HashMap::new())),
@@ -126,27 +129,22 @@ impl DnsResolver {
         }
     }
 
+    /// Drop cached negative answers: after the resolver list changes
+    /// (a physical-DNS update, stale-marking or clear), a 30s-old
+    /// failure must not outlive the new list.
+    pub fn clear_failures(&self) {
+        // Best-effort: if the cache is contended right now, the stale
+        // negatives age out within the 30s failure TTL anyway.
+        if let Ok(mut cache) = self.cache.try_write() {
+            cache.retain(|_, entry| !entry.failed);
+        }
+    }
+
     /// A tunnel-backed lookup used in custom mode when the physical
-    /// list is stale (option B ruling (c): iOS path change with no
+    /// list is stale (option B stale-list mode: iOS path change with no
     /// re-discovery API). Set: decision lookups go through the tunnel
     /// instead of the stale physical list.
-    pub fn set_tunnel_fallback(
-        &self,
-        fallback: Option<
-            Arc<
-                dyn Fn(
-                        &str,
-                    )
-                        -> std::pin::Pin<
-                            Box<
-                                dyn std::future::Future<Output = Result<Vec<IpAddr>, String>>
-                                    + Send,
-                            >,
-                        > + Send
-                    + Sync,
-            >,
-        >,
-    ) {
+    pub fn set_tunnel_fallback(&self, fallback: Option<TunnelFallback>) {
         let mut slot = self
             .tunnel_fallback
             .write()
@@ -209,7 +207,11 @@ impl DnsResolver {
                         .map(|ip| SocketAddr::new(*ip, port))
                         .collect();
                     if !addrs.is_empty() {
-                        debug!("DNS cache hit for {} ({} addresses)", host, addrs.len());
+                        debug!(
+                            "DNS cache hit for {} ({} addresses)",
+                            host,
+                            addrs.len()
+                        );
                         return Ok(self.order_addresses(addrs));
                     }
                 }
@@ -229,7 +231,7 @@ impl DnsResolver {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
             if let Some(fallback) = fallback {
-                // Stale physical list (ruling (c)): the tunnel client
+                // Stale physical list (stale-list mode): the tunnel client
                 // answers decision lookups.
                 return match fallback(host).await {
                     Ok(ips) if !ips.is_empty() => {
@@ -266,13 +268,22 @@ impl DnsResolver {
         }
         if !nameservers.is_empty() {
             // Restricted (custom dnsMode) mode: one tightly-capped
-            // attempt per resolver.
+            // attempt per resolver, inside a 2.5s TOTAL budget — a
+            // decision lookup gates the connect path's 5s deadline, so
+            // 4 resolvers x 1.2s would not fit.
             let (retries, timeout) = if self.no_system_fallback() {
                 (0, Duration::from_millis(1200))
             } else {
                 (2, Duration::from_secs(3))
             };
+            let restricted_deadline = self
+                .no_system_fallback()
+                .then(|| std::time::Instant::now() + Duration::from_millis(2500));
             for ns in &nameservers {
+                if restricted_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    debug!("restricted DNS budget exhausted for {} (2.5s total)", host);
+                    break;
+                }
                 match query_nameserver_udp(*ns, host, retries, timeout).await {
                     Ok((mut ips, ttl_secs)) => {
                         if !self.ipv6_enabled {
@@ -420,7 +431,11 @@ impl DnsResolver {
                     return None;
                 }
                 if !entry.ips.is_empty() {
-                    debug!("DNS cache hit for {} ({} addresses)", host, entry.ips.len());
+                    debug!(
+                        "DNS cache hit for {} ({} addresses)",
+                        host,
+                        entry.ips.len()
+                    );
                     return Some(entry.ips.clone());
                 }
             }

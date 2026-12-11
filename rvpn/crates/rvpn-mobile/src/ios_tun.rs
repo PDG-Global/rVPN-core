@@ -33,10 +33,10 @@ use tracing::{info, warn};
 use rvpn_core::crypto::{IdentityKey, X3DHPublicBundle};
 use rvpn_split_tunnel::{Router, DEFAULT_SERVER_NAME};
 
+use crate::ffi::{last_server_ip_path, load_last_server_ip, store_last_server_ip};
 use crate::ffi::{MobileServerEntry, TunConfig};
 use crate::route_map::RouteMap;
 use crate::server_hello::ServerSecurity;
-use crate::ffi::{last_server_ip_path, load_last_server_ip, store_last_server_ip};
 use crate::server_session::{ServerSession, SharedContext};
 
 /// Simple object pool for `Vec<u8>` to reduce per-packet heap allocation churn.
@@ -639,15 +639,15 @@ impl IosTunClient {
                 .and_then(|mut addrs| addrs.next().map(|a| a.ip()))
         };
         // Persist the last good resolution; a restart with dead DNS
-        // re-seeds the dial target from it (review MED).
+        // re-seeds the dial target from it.
         let server_ip = match server_ip {
             Some(ip) => {
                 info!("[IosTun] Server {} resolved to {}", host, ip);
-                store_last_server_ip(&identity_key_path, ip);
+                store_last_server_ip(&identity_key_path, &host, ip);
                 Some(ip)
             }
             None => {
-                let persisted = load_last_server_ip(&identity_key_path);
+                let persisted = load_last_server_ip(&identity_key_path, &host);
                 match persisted {
                     Some(ip) => info!(
                         "[IosTun] Failed to pre-resolve {}; using the last good IP {}",

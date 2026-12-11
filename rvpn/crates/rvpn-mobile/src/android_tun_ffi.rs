@@ -438,6 +438,9 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnStart(
     _class: jclass,
     config_json: jstring,
 ) -> c_int {
+    // A new session must not inherit the last session's runtime
+    // physical-DNS report (the process static survives stop/start).
+    crate::dns_server::reset_physical_dns_runtime();
     logcat_info!("[Android_TUN_FFI] rvpnStart() called");
 
     let json_str = match jstring_to_rust(env_ptr, config_json) {
@@ -608,7 +611,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
         security: client.default_security(),
     };
 
-    // #79 review: build the DoH client only when server DoH legs are
+    // #79: build the DoH client only when server DoH legs are
     // actually used. DohClient::new does a blocking system lookup of
     // the server hostname — a resolver path custom mode must not use.
     let doh_client = custom_dns_client
@@ -705,12 +708,8 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
     // app from the underlying network's link properties (never the VPN
     // network's). In custom mode, bypass lookups go to exactly these
     // over the physical interface.
-    dns_server.set_physical_dns(crate::ffi::filter_physical_dns(
-        crate::dns_server::DnsServer::parse_physical_dns_servers(
-            client.config_physical_dns_servers(),
-        ),
-        client.get_tunnel_ip().as_deref(),
-        &client.get_internal_dns_servers(),
+    dns_server.set_physical_dns(crate::dns_server::DnsServer::parse_physical_dns_servers(
+        client.config_physical_dns_servers(),
     ));
 
     // Custom mode wiring (the plan was computed above, M2/M4): the

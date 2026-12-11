@@ -465,6 +465,12 @@ impl ServerSession {
         if self.is_default {
             if let Ok(v4) = ipv4_str.parse::<std::net::Ipv4Addr>() {
                 *self.shared.primary_tunnel_ip.lock().unwrap() = Some(v4);
+                // Publish the live tunnel addressing for the
+                // physical-DNS self-loop filter.
+                crate::dns_server::set_tun_dns_context(
+                    Some(std::net::IpAddr::V4(v4)),
+                    self.get_internal_dns_servers(),
+                );
             }
             // A new VirtualIp = a new session (first connect or
             // reconnect): custom-mode DNS marks are session-scoped, so
@@ -763,7 +769,7 @@ impl ServerSession {
                     );
                     *self.server_ip.lock().unwrap() = Some(ip);
                     if let Some(path) = &self.shared.last_server_ip_path {
-                        crate::ffi::store_last_server_ip(path, ip);
+                        crate::ffi::store_last_server_ip(path, &self.server_host, ip);
                     }
                 }
                 None => warn!(
@@ -2936,7 +2942,7 @@ mod tests {
     /// registered query claims exactly its reply and the batch keeps the
     /// rest. This pins the BEHAVIOUR (and kills an inverted-idle
     /// mutant); the M5 early return itself is a pure optimisation with
-    /// no observable here (review).
+    /// no observable here.
     #[cfg(feature = "dns")]
     #[test]
     fn divert_dns_replies_idle_is_free_and_busy_claims() {

@@ -191,15 +191,19 @@ impl AndroidTunClient {
                 .and_then(|mut addrs| addrs.next().map(|a| a.ip()))
             {
                 Some(ip) => {
-                    // Persist the last good resolution (review MED): a
+                    // Persist the last good resolution: a
                     // restart with dead DNS re-seeds from it instead of
                     // failing startup outright.
-                    crate::ffi::store_last_server_ip(&identity_key_path, ip);
+                    crate::ffi::store_last_server_ip(&identity_key_path, &host, ip);
                     ip
                 }
-                None => match crate::ffi::load_last_server_ip(&identity_key_path) {
+                None => match crate::ffi::load_last_server_ip(&identity_key_path, &host) {
                     Some(ip) => {
-                        tun_log!("[AndroidTun] Failed to resolve {}; using the last good IP {}", host, ip);
+                        tun_log!(
+                            "[AndroidTun] Failed to resolve {}; using the last good IP {}",
+                            host,
+                            ip
+                        );
                         ip
                     }
                     None => {
@@ -548,7 +552,7 @@ impl AndroidTunClient {
     }
 
     /// The proxy plan, derived from the SAME source of truth as the FFI
-    /// getter — `effective_dns_servers()` (review M2: the proxy must
+    /// getter — `effective_dns_servers()` ( the proxy must
     /// not re-parse raw config with its own rules). Legacy profiles (no
     /// dnsMode, non-empty list), mixed case and whitespace-padded
     /// entries therefore behave identically in the proxy, the FFI
@@ -935,7 +939,7 @@ pub(crate) fn doh_legs_for_plan<T>(plan: &DnsProxyPlan, extra: Vec<T>) -> Vec<T>
 }
 
 /// The hostnames that must always resolve on the DIRECT path, in every
-/// mode (review): the default server plus every secondary exit. A
+/// mode: the default server plus every secondary exit. A
 /// reconnecting exit resolves its own hostname while its tunnel is
 /// down; routing that through the tunnel deadlocks the reconnect.
 // Used by android_tun_ffi (Android target only) and by unit tests (L3).
@@ -1130,7 +1134,7 @@ fn effective_dns_servers(
                 // The push filtered to nothing: the server-mode answer
                 // is the built-in defaults — say the same here so the
                 // notice never reads "server DNS" with an empty list
-                // (review).
+                //.
                 return (BUILTIN_DNS.to_vec(), true);
             }
             (filtered, true)
@@ -1491,7 +1495,7 @@ mod tests {
         let (list, fell_back) =
             effective_dns_servers(&["10.0.0.1".to_string()], None, &[], DnsMode::Custom);
         assert!(list.is_empty() && !fell_back);
-        // N4 (review): fell back AND the push filters to nothing (all
+        // N4: fell back AND the push filters to nothing (all
         // private/off-tunnel) -> the server-mode answer (built-in
         // defaults), still flagged — never "server DNS" with an empty
         // list.

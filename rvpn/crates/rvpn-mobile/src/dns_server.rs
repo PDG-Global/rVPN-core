@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
+use hickory_proto::rr::{rdata, Name, RData, Record, RecordType};
 use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
@@ -90,7 +90,7 @@ pub struct DnsServer {
     /// go to the USER's resolvers through the tunnel itself — never the
     /// server's /dns. Bypass/server-host/block handling is unchanged.
     custom_dns: Option<Arc<crate::tunnel_dns::TunnelDnsClient>>,
-    /// Per-exit uplink lookup for custom mode (review): a name
+    /// Per-exit uplink lookup for custom mode: a name
     /// routed to a secondary exit resolves through THAT exit's session,
     /// so the answer is geo-correct for the exit its traffic will take.
     /// Returns None for an unknown exit name (that query ServFails —
@@ -104,9 +104,9 @@ pub struct DnsServer {
     /// properties, never the VPN network's). Used for bypass lookups
     /// in custom mode (option B). None until the platform reports.
     /// Locked so the platform can update it at runtime (a Wi-Fi to
-    /// cellular handover changes the physical DNS) — MED (review).
+    /// cellular handover changes the physical DNS).
     physical_dns: std::sync::RwLock<Option<Vec<SocketAddr>>>,
-    /// Option B ruling (c): on iOS a path change marks the physical
+    /// Option B stale list: on iOS a path change marks the physical
     /// list STALE — it must not be used (the old router's address can
     /// be a different host on the new network), but instead of failing
     /// closed, decision and bypass lookups go through the user's
@@ -121,8 +121,50 @@ pub struct DnsServer {
 static RUNNING_DNS_SERVER: std::sync::RwLock<Option<std::sync::Weak<DnsServer>>> =
     std::sync::RwLock::new(None);
 
-/// The latest physical-DNS report, sequence-numbered (review, the
-/// clear/update race): an update that arrives before the server
+/// This host's interface addresses (for the wildcard-bind self-loop
+/// check). Errors yield an empty list — the check then degrades to the
+/// exact-bind comparison, never to refusing everything.
+#[cfg(unix)]
+fn local_interface_ips() -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return out;
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            let addr = (*cur).ifa_addr;
+            if !addr.is_null() {
+                match (*addr).sa_family as i32 {
+                    libc::AF_INET => {
+                        let sa = addr as *const libc::sockaddr_in;
+                        out.push(IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(
+                            (*sa).sin_addr.s_addr,
+                        ))));
+                    }
+                    libc::AF_INET6 => {
+                        let sa = addr as *const libc::sockaddr_in6;
+                        out.push(IpAddr::V6(std::net::Ipv6Addr::from(
+                            (*sa).sin6_addr.s6_addr,
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            cur = (*cur).ifa_next;
+        }
+        libc::freeifaddrs(head);
+    }
+    out
+}
+
+#[cfg(not(unix))]
+fn local_interface_ips() -> Vec<IpAddr> {
+    Vec::new()
+}
+
+/// The latest physical-DNS report, sequence-numbered (the clear/update race): an update that arrives before the server
 /// publishes, or while no server runs, is NOT lost — publish applies
 /// it. A clear (network change) carries the next sequence, so an
 /// update that already landed for the new network can never be
@@ -130,22 +172,41 @@ static RUNNING_DNS_SERVER: std::sync::RwLock<Option<std::sync::Weak<DnsServer>>>
 static PHYSICAL_DNS_LATEST: std::sync::RwLock<(u64, Option<Vec<SocketAddr>>)> =
     std::sync::RwLock::new((0, None));
 
+/// Live tunnel addressing for the physical-DNS self-loop filter: the
+/// session publishes its tunnel IP and internal DNS servers when the
+/// server's push arrives; set_physical_dns refuses those addresses
+/// (a physical entry pointing at the tunnel loops into our own proxy).
+/// Published late in the session on purpose: filtering uses whatever
+/// is live at set_physical_dns time.
+static TUN_DNS_CONTEXT: std::sync::RwLock<(Option<IpAddr>, Vec<IpAddr>)> =
+    std::sync::RwLock::new((None, Vec::new()));
+
+/// Publish the live tunnel addressing (called by the session when the
+/// server pushes the virtual IP).
+pub fn set_tun_dns_context(tunnel_ip: Option<IpAddr>, internal_dns: Vec<IpAddr>) {
+    let mut ctx = TUN_DNS_CONTEXT
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *ctx = (tunnel_ip, internal_dns);
+}
+
 fn publish_dns_server(server: &Arc<DnsServer>) {
-    let latest = PHYSICAL_DNS_LATEST
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .1
-        .clone();
     {
         let mut slot = RUNNING_DNS_SERVER
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *slot = Some(Arc::downgrade(server));
     }
+    // The lock is held across the read AND the apply: a concurrent
+    // update/clear (which takes the write lock) cannot land between
+    // them and get lost.
+    let latest = PHYSICAL_DNS_LATEST
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // A report newer than the config value wins (the app's path
     // monitor may have run while the tunnel was down).
-    if let Some(servers) = latest {
-        server.set_physical_dns(servers);
+    if let Some(servers) = &latest.1 {
+        server.set_physical_dns(servers.clone());
     }
 }
 
@@ -165,18 +226,32 @@ fn apply_physical_dns_to_running(servers: Vec<SocketAddr>) {
 /// at runtime from the path monitor / onLinkPropertiesChanged of the
 /// underlying network. Recorded even with no server running.
 pub fn update_physical_dns_runtime(servers: Vec<SocketAddr>) {
+    let latest = PHYSICAL_DNS_LATEST
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     {
-        let mut latest = PHYSICAL_DNS_LATEST
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut latest = latest;
         latest.0 += 1;
         latest.1 = Some(servers.clone());
+        info!("physical DNS updated at runtime: {servers:?}");
+        // Applied under the write lock: a publish or another update
+        // cannot interleave and overwrite this value with an older one.
+        apply_physical_dns_to_running(servers);
     }
-    info!("physical DNS updated at runtime: {servers:?}");
-    apply_physical_dns_to_running(servers);
 }
 
-/// Mark the physical list stale on the running server (ruling (c)):
+/// Forget any recorded physical-DNS report. Called when a new VPN
+/// session starts: the mobile-process static survives a stop/start,
+/// and a stale report must never override the new session's config.
+pub fn reset_physical_dns_runtime() {
+    let mut latest = PHYSICAL_DNS_LATEST
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    latest.0 += 1;
+    latest.1 = None;
+}
+
+/// Mark the physical list stale on the running server:
 /// iOS calls this on a path change — bypass lookups fall back to the
 /// tunnel client instead of failing closed.
 pub fn mark_physical_dns_stale_runtime() {
@@ -196,17 +271,18 @@ pub fn mark_physical_dns_stale_runtime() {
 /// network's servers. Sequence-numbered with the updates, so a clear
 /// never overrides an update that already landed for the new network.
 pub fn clear_physical_dns_runtime() {
+    let latest = PHYSICAL_DNS_LATEST
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     {
-        let mut latest = PHYSICAL_DNS_LATEST
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut latest = latest;
         latest.0 += 1;
         latest.1 = Some(Vec::new());
+        info!(
+            "physical DNS cleared (network changed); bypass lookups fail closed until the platform reports"
+        );
+        apply_physical_dns_to_running(Vec::new());
     }
-    info!(
-        "physical DNS cleared (network changed); bypass lookups fail closed until the platform reports"
-    );
-    apply_physical_dns_to_running(Vec::new());
 }
 
 impl DnsServer {
@@ -275,7 +351,7 @@ impl DnsServer {
     /// Create a new DNS server with an optional DoH client. Custom
     /// dnsMode passes None: building a DohClient does a blocking system
     /// lookup of the server hostname, a resolver path custom mode must
-    /// not use (#79 review).
+    /// not use.
     pub fn with_doh_option(
         split_tunnel: SplitTunnel,
         doh_client: Option<Arc<DohClient>>,
@@ -341,14 +417,45 @@ impl DnsServer {
     /// network-change call (rvpn_tun_update_physical_dns) can replace
     /// the list while the server is running.
     pub fn set_physical_dns(&self, mut servers: Vec<SocketAddr>) {
-        // Canonical IP + port: the self-loop needs OUR listening
-        // socket, so same-host on another port stays valid (a local
-        // dnsmasq is a legitimate physical resolver), while a
-        // v4-mapped v6 literal of our bind is still caught.
+        // Self-loop guards, against the LIVE state at this moment:
+        // 1. The tunnel's own address and the TUN's internal DNS
+        //    servers (querying them loops into the proxy).
+        {
+            let ctx = TUN_DNS_CONTEXT
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let tunnel_ip = ctx.0.map(|ip| ip.to_canonical());
+            let internal: Vec<IpAddr> = ctx.1.iter().map(|ip| ip.to_canonical()).collect();
+            servers.retain(|addr| {
+                let ip = addr.ip().to_canonical();
+                if Some(ip) == tunnel_ip {
+                    warn!("physical DNS entry {addr} is the tunnel IP; ignoring it (self-loop guard)");
+                    return false;
+                }
+                if internal.contains(&ip) {
+                    warn!("physical DNS entry {addr} is a TUN internal DNS server; ignoring it (self-loop guard)");
+                    return false;
+                }
+                true
+            });
+        }
+        // 2. Our own listen socket. Canonical IP + port: same host on
+        //    another port stays valid (a local dnsmasq is a legitimate
+        //    physical resolver). A wildcard bind (0.0.0.0/::) listens
+        //    on every local address, so any LOCAL interface address on
+        //    that port loops back into us.
         if let Ok(bind) = self.bind_addr.parse::<SocketAddr>() {
             let bind_ip = bind.ip().to_canonical();
+            let local_ips: Vec<IpAddr> = if bind_ip.is_unspecified() {
+                local_interface_ips()
+            } else {
+                vec![bind.ip()]
+            };
             servers.retain(|addr| {
-                if addr.ip().to_canonical() == bind_ip && addr.port() == bind.port() {
+                let ip = addr.ip().to_canonical();
+                if addr.port() == bind.port()
+                    && local_ips.iter().any(|l| l.to_canonical() == ip)
+                {
                     warn!("physical DNS entry {addr} is our own proxy address; ignoring it (self-loop guard)");
                     false
                 } else {
@@ -367,9 +474,11 @@ impl DnsServer {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *physical = Some(servers);
+        // A new list must not inherit 30s-old negative answers.
+        self.dns_resolver.clear_failures();
     }
 
-    /// Mark the physical list stale (ruling (c), iOS path change with
+    /// Mark the physical list stale (iOS path change with
     /// no re-discovery API): decision and bypass lookups then go
     /// through the user's custom resolvers over the tunnel — nothing
     /// leaves the physical interface for DNS until a fresh list
@@ -380,25 +489,32 @@ impl DnsServer {
         }
         self.physical_stale
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.dns_resolver.clear_failures();
         // The stale list must not be queried; the tunnel fallback
         // carries decision lookups.
         self.dns_resolver.restrict_to_dns_servers(Vec::new());
         if let Some(client) = &self.custom_dns {
             let client = Arc::clone(client);
-            self.dns_resolver.set_tunnel_fallback(Some(Arc::new(move |name: &str| {
-                let client = Arc::clone(&client);
-                let name = name.to_string();
-                Box::pin(async move {
-                    client
-                        .lookup(&name, RecordType::A)
-                        .await
-                        .map(|answers| answers.into_iter().map(|(ip, _ttl)| ip).collect::<Vec<_>>())
-                        .map_err(|e| e.to_string())
-                })
-                    as std::pin::Pin<
-                        Box<dyn std::future::Future<Output = Result<Vec<IpAddr>, String>> + Send>,
-                    >
-            })));
+            self.dns_resolver
+                .set_tunnel_fallback(Some(Arc::new(move |name: &str| {
+                    let client = Arc::clone(&client);
+                    let name = name.to_string();
+                    Box::pin(async move {
+                        client
+                            .lookup(&name, RecordType::A)
+                            .await
+                            .map(|answers| {
+                                answers.into_iter().map(|(ip, _ttl)| ip).collect::<Vec<_>>()
+                            })
+                            .map_err(|e| e.to_string())
+                    })
+                        as std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<Output = Result<Vec<IpAddr>, String>>
+                                    + Send,
+                            >,
+                        >
+                })));
         }
     }
 
@@ -408,7 +524,10 @@ impl DnsServer {
     /// configured defaults in server mode.
     fn bypass_nameservers(&self) -> Vec<SocketAddr> {
         if self.custom_dns.is_some() {
-            if self.physical_stale.load(std::sync::atomic::Ordering::SeqCst) {
+            if self
+                .physical_stale
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return Vec::new(); // stale: never queried
             }
             return self
@@ -425,6 +544,7 @@ impl DnsServer {
     /// (port 53) or host:port. Private and loopback addresses are
     /// expected here — the local network's DNS is usually the router —
     /// so, unlike custom resolvers, these are NOT F2-filtered.
+    #[allow(dead_code)] // used from the JNI FFI (target-gated), not the host android build
     pub(crate) fn parse_physical_dns_servers(raw: &[String]) -> Vec<SocketAddr> {
         let mut out: Vec<SocketAddr> = Vec::new();
         for entry in raw {
@@ -522,7 +642,7 @@ impl DnsServer {
     /// default exit — absence from the route map already means "default".
     fn note_routed_answer(&self, exit: &str, addrs: &[IpAddr], ttl_secs: u32) {
         if let Some(route_map) = &self.route_map {
-            // Clamp 30s..=3600s (review): a resolver-handed TTL of
+            // Clamp 30s..=3600s: a resolver-handed TTL of
             // hours would pin a stale exit long past the route's truth.
             let ttl = Duration::from_secs(ttl_secs.clamp(30, 3600) as u64);
             let mut map = route_map.lock().unwrap();
@@ -559,7 +679,7 @@ impl DnsServer {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        // Fail closed until the platform reports (review low): with no
+        // Fail closed until the platform reports: with no
         // list at all the shared resolver would keep its defaults,
         // which are exactly the built-in servers option B forbids.
         self.dns_resolver
@@ -1092,7 +1212,7 @@ impl DnsServer {
         // server hostname while the tunnel is down (and this proxy is the
         // system resolver); sending that query through DoH deadlocks
         // reconnection.
-        if self.server_hostnames.iter().any(|h| *h == domain_lower) {
+        if self.server_hostnames.contains(&domain_lower) {
             info!(
                 "Routing {} to local resolver (VPN server hostname, never tunneled)",
                 name
@@ -1406,16 +1526,18 @@ impl DnsServer {
             }
             Err(e) => {
                 if self.custom_dns.is_some()
-                    && self.physical_stale.load(std::sync::atomic::Ordering::SeqCst)
+                    && self
+                        .physical_stale
+                        .load(std::sync::atomic::Ordering::SeqCst)
                 {
-                    // Ruling (c): the physical list is stale (iOS path
+                    // Stale physical list (iOS path
                     // change) — bypass lookups go through the tunnel
                     // client instead of SERVFAILing until the platform
                     // reports the new network's DNS.
                     return self.resolve_custom(request, name, query_type, None).await;
                 }
                 if self.custom_dns.is_some() {
-                    // M2/option B (#79 review): in custom mode the
+                    // M2/option B: in custom mode the
                     // physical network's resolvers are the whole
                     // answer — a failure must surface as SERVFAIL,
                     // never silently substitute built-in or system
@@ -1453,7 +1575,14 @@ impl DnsServer {
         } else {
             (2, std::time::Duration::from_secs(3))
         };
+        // Custom mode is latency-critical (a bypass client's connect is
+        // waiting): one capped attempt per resolver inside a 2.5s total.
+        let custom_deadline =
+            custom.then(|| std::time::Instant::now() + std::time::Duration::from_millis(2500));
         for ns in &nameservers {
+            if custom_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                break;
+            }
             match Self::query_nameserver_udp_raw(
                 *ns,
                 &query_bytes,
@@ -2033,7 +2162,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_choose_exit_with_router() {
-        use rvpn_split_tunnel::{DEFAULT_SERVER_NAME, Router, RoutingRule};
+        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
 
         let mut routing: std::collections::HashMap<String, RoutingRule> =
             std::collections::HashMap::new();
@@ -2064,10 +2193,11 @@ mod tests {
         assert_eq!(server.choose_exit("other.example.org"), None);
     }
 
-    /// H3 (review): in custom mode a name routed to a secondary exit
+    /// H3: in custom mode a name routed to a secondary exit
     /// resolves through THAT exit's tunnel uplink (geo-correct answer),
     /// the default-exit uplink is never touched, and the answer is
     /// learned into the route map so the traffic follows.
+    #[allow(clippy::await_holding_lock)] // TEST_PORT_MUTEX serializes the fixed port across awaits
     #[tokio::test]
     async fn test_custom_mode_routed_name_resolves_via_its_exit() {
         // Serialise with the port-draw override tests in tunnel_dns:
@@ -2076,10 +2206,10 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
-        use rvpn_split_tunnel::{DEFAULT_SERVER_NAME, Router, RoutingRule};
+        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
         use std::net::Ipv4Addr;
-        use std::sync::Mutex as StdMutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
 
         let resolver = Ipv4Addr::new(9, 9, 9, 9);
         let tun_ip = Ipv4Addr::new(10, 200, 0, 5);
@@ -2229,7 +2359,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_note_routed_answer_records_a_only_and_prewarms() {
-        use rvpn_split_tunnel::{DEFAULT_SERVER_NAME, Router, RoutingRule};
+        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
 
         let mut routing: std::collections::HashMap<String, RoutingRule> =
             std::collections::HashMap::new();
@@ -2455,6 +2585,7 @@ mod tests {
     /// the DoH client — deliberately never started — is never touched.
     /// Without the custom path this exact setup is ServFail (the
     /// test_doh_failure arm), so a real answer proves the routing.
+    #[allow(clippy::await_holding_lock)] // TEST_PORT_MUTEX serializes the fixed port across awaits
     #[tokio::test]
     async fn test_custom_mode_uses_tunnel_not_doh() {
         // Serialise with the port-draw override tests in tunnel_dns:
@@ -2588,6 +2719,7 @@ mod tests {
     /// a VPN exit's own hostname resolves on the direct path even in
     /// custom mode (the reconnect path depends on it while the tunnel
     /// is down — the review's server-hostname rule + the gate row).
+    #[allow(clippy::await_holding_lock)] // TEST_PORT_MUTEX serializes the fixed port across awaits
     #[tokio::test]
     async fn test_custom_mode_server_hostname_stays_direct() {
         // Serialise with the port-draw override tests in tunnel_dns:
@@ -2597,8 +2729,8 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
         use std::net::Ipv4Addr;
-        use std::sync::Mutex as StdMutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
 
         // The custom client PANICS the test if it is ever consulted for
         // the server hostname: an uplink counter is enough (the lookup
@@ -2650,7 +2782,7 @@ mod tests {
         let mut server = DnsServer::new(split_tunnel);
         server.set_custom_dns(Arc::new(client));
         server.set_server_hostnames(vec!["vpn.example.com".to_string()]);
-        // Option B (#79 review): the server hostname is a bypass
+        // Option B: the server hostname is a bypass
         // lookup — in custom mode it goes to the physical network's
         // DNS. The fake nameserver stands in for it (private/loopback
         // is exactly what a router address looks like).
@@ -2698,12 +2830,13 @@ mod tests {
     /// Mutant i: resolve_raw must route a Tunnel-decision query through
     /// the custom client too (the dns_proxy_ffi path) — `if
     /// self.custom_dns.is_some()` flipped off must fail a test.
+    #[allow(clippy::await_holding_lock)] // TEST_PORT_MUTEX serializes the fixed port across awaits
     #[tokio::test]
     async fn test_resolve_raw_honours_custom_mode() {
         use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
         use std::net::Ipv4Addr;
-        use std::sync::Mutex as StdMutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
 
         let resolver = Ipv4Addr::new(9, 9, 9, 9);
         let demux = Arc::new(DnsDemux::default());
@@ -2782,10 +2915,11 @@ mod tests {
     /// learned into the route map — absence already means default, and
     /// a learned default entry would pin flows to a name that never
     /// resolved through it.
+    #[allow(clippy::await_holding_lock)] // TEST_PORT_MUTEX serializes the fixed port across awaits
     #[tokio::test]
     async fn test_custom_mode_default_exit_learns_nothing() {
         use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
-        use rvpn_split_tunnel::{DEFAULT_SERVER_NAME, Router, RoutingRule};
+        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
         use std::net::Ipv4Addr;
         use std::sync::Mutex as StdMutex;
 
@@ -2863,6 +2997,7 @@ mod tests {
     /// gate N3 pin: the route map learns the ANSWER's TTL (min across
     /// the answers), clamped to 3600 — a fixed 60 s and a max-TTL bug
     /// both fail here.
+    #[allow(clippy::await_holding_lock)] // TEST_PORT_MUTEX serializes the fixed port across awaits
     #[tokio::test]
     async fn test_custom_mode_learns_answer_ttl() {
         // Serialise with the port-draw override tests in tunnel_dns:
@@ -2871,7 +3006,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
-        use rvpn_split_tunnel::{DEFAULT_SERVER_NAME, Router, RoutingRule};
+        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
         use std::net::Ipv4Addr;
         use std::sync::Mutex as StdMutex;
 
@@ -3045,6 +3180,7 @@ mod tests {
     /// gate unknown-exit pin: a routed name whose exit has no session
     /// ServFails and learns NOTHING — silently resolving via the default
     /// exit would poison the route map.
+    #[allow(clippy::await_holding_lock)] // TEST_PORT_MUTEX serializes the fixed port across awaits
     #[tokio::test]
     async fn test_custom_mode_unknown_exit_servfails_without_learning() {
         // Serialise with the port-draw override tests in tunnel_dns:
@@ -3053,10 +3189,10 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
-        use rvpn_split_tunnel::{DEFAULT_SERVER_NAME, Router, RoutingRule};
+        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
         use std::net::Ipv4Addr;
-        use std::sync::Mutex as StdMutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
 
         let resolver = Ipv4Addr::new(9, 9, 9, 9);
         let tun_ip = Ipv4Addr::new(10, 200, 0, 5);
@@ -3237,7 +3373,7 @@ mod tests {
         assert!(server.custom_dns.is_none());
     }
 
-    /// #79 review M1/option B: in custom mode the shared DnsResolver
+    /// #79: option B: in custom mode the shared DnsResolver
     /// (CN bypass-country checks, server hostnames, proxy decisions)
     /// carries EXACTLY the physical network's DNS servers — no
     /// last-resort entries, no system fallback, none of the user's
@@ -3268,7 +3404,7 @@ mod tests {
         assert_eq!(server.dns_resolver.nameservers(), physical);
         assert!(server.dns_resolver.no_system_fallback());
         // Server mode ignores the list.
-        let mut server = DnsServer::new(test_split_tunnel().await);
+        let server = DnsServer::new(test_split_tunnel().await);
         server.set_physical_dns(physical.clone());
         assert!(
             !server.dns_resolver.no_system_fallback(),
@@ -3276,7 +3412,7 @@ mod tests {
         );
     }
 
-    /// #79 review M1: restricted, a dead resolver surfaces as failure
+    /// #79: restricted, a dead resolver surfaces as failure
     /// fast — never a silent switch to the system resolver.
     #[tokio::test]
     async fn restricted_resolver_fails_fast_without_system_fallback() {
@@ -3314,7 +3450,7 @@ mod tests {
         );
     }
 
-    /// #79 review M2: in custom mode a bypass-decision lookup whose
+    /// #79: in custom mode a bypass-decision lookup whose
     /// UDP forward fails answers SERVFAIL — never falls back to the
     /// system resolver.
     #[tokio::test]
@@ -3340,7 +3476,7 @@ mod tests {
         assert!(response.answers.is_empty());
     }
 
-    /// #79 review M2 (server mode unchanged): the built-in defaults
+    /// #79: (server mode unchanged): the built-in defaults
     /// include the last-resort entries on the shared resolver path.
     #[tokio::test]
     async fn server_mode_shared_resolver_keeps_last_resort_and_fallback() {
@@ -3401,7 +3537,7 @@ mod tests {
         (addr, queries)
     }
 
-    /// #79 review/option B: a Bypass-decision lookup
+    /// #79: option B: a Bypass-decision lookup
     /// (resolve_host_to_ips, the CN bypass-country check and proxy
     /// decision path) hits ONLY the physical network's DNS in custom
     /// mode — never the built-in last-resort entries, the system
@@ -3442,7 +3578,7 @@ mod tests {
         );
     }
 
-    /// #79 review/option B: with the physical resolver dead, the
+    /// #79: option B: with the physical resolver dead, the
     /// decision lookup fails — it must NOT fall through to the
     /// last-resort entries or the system resolver (either would answer
     /// on a live network and turn this test green for the wrong
@@ -3472,7 +3608,7 @@ mod tests {
         );
     }
 
-    /// #79 review/option B (reconnect): the VPN server's own name is a
+    /// #79: option B (reconnect): the VPN server's own name is a
     /// bypass lookup — it resolves via the physical network's DNS, and
     /// the shared cache serves it when the physical resolver is dead at
     /// reconnect time.
@@ -3531,7 +3667,7 @@ mod tests {
         );
     }
 
-    /// #79 High (review): an empty physical list in custom mode must
+    /// #79 High: an empty physical list in custom mode must
     /// fail with NO system lookup — "none reported" is not a license
     /// for getaddrinfo (which loops back into our own proxy on Apple).
     #[tokio::test]
@@ -3569,7 +3705,7 @@ mod tests {
         assert!(response.answers.is_empty());
     }
 
-    /// #79 MED (review): the physical list is replaceable at runtime —
+    /// #79 MED: the physical list is replaceable at runtime —
     /// the next lookup uses the new server (a network handover must not
     /// need a VPN restart).
     #[tokio::test]
@@ -3686,23 +3822,22 @@ mod tests {
         );
     }
 
-
-
     /// #79 High: the decision path (shared resolver) is tight in custom
     /// mode too — a BLACK-HOLED physical resolver (timeouts, not the
     /// instant refusal of a dead loopback port) must fail well under
     /// the 5s connect budget.
+    #[allow(clippy::await_holding_lock)] // TEST_PORT_MUTEX serializes the fixed port across awaits
     #[tokio::test]
     async fn custom_mode_blackholed_physical_resolver_fails_under_budget() {
         let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
         let mut server = DnsServer::new(test_split_tunnel().await);
         server.set_custom_dns(std::sync::Arc::new(client));
-        // 192.0.2.0/24 (TEST-NET-1): unroutable — the query is sent and
-        // the recv times out, exercising the timeout path.
-        server.set_physical_dns(vec![SocketAddr::new(
-            std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            53,
-        )]);
+        // A bound UDP socket that never replies: the query is sent and
+        // the recv times out, exercising the timeout path — local, no
+        // packets leave the host.
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        server.set_physical_dns(vec![silent_addr]);
         let t0 = std::time::Instant::now();
         let ips = server
             .split_tunnel
@@ -3718,24 +3853,25 @@ mod tests {
         );
     }
 
-
-
-
-    /// #79 ruling (c): with the physical list marked stale (iOS path
+    /// #79 stale-list mode: with the physical list marked stale (iOS path
     /// change, no re-discovery), decision lookups go ONLY through the
     /// tunnel client — no packet to the stale physical resolver — until
     /// a fresh list arrives.
+    #[allow(clippy::await_holding_lock)] // TEST_PORT_MUTEX serializes the fixed port across awaits
     #[tokio::test]
     async fn custom_mode_stale_physical_list_uses_tunnel_fallback() {
         use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
         use hickory_proto::serialize::binary::BinDecodable;
-        use std::sync::Mutex as StdMutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
 
         // The stale physical resolver (counting).
         let mut answers: std::collections::HashMap<String, Ipv4Addr> =
             std::collections::HashMap::new();
-        answers.insert("decision.example.com".to_string(), Ipv4Addr::new(198, 51, 100, 7));
+        answers.insert(
+            "decision.example.com".to_string(),
+            Ipv4Addr::new(198, 51, 100, 7),
+        );
         let (ns, ns_queries) = spawn_counting_fake_nameserver(answers).await;
 
         // The tunnel client answers through its uplink.
@@ -3803,7 +3939,11 @@ mod tests {
             0,
             "no packet to the stale physical resolver"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "the tunnel uplink answered");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the tunnel uplink answered"
+        );
 
         // A bypass-name client query also rides the tunnel (not SERVFAIL).
         let name = Name::from_ascii("bypass-stale.example.com").unwrap();
@@ -3828,11 +3968,193 @@ mod tests {
             .await
             .resolve_host_to_ips("decision-fresh.example.com")
             .await;
-        assert!(ips.is_none(), "the fresh fake resolver has no answer for this name");
+        assert!(
+            ips.is_none(),
+            "the fresh fake resolver has no answer for this name"
+        );
         assert!(
             ns_queries.load(Ordering::SeqCst) >= 1,
             "the physical resolver is queried again after the update"
         );
+    }
+
+
+
+    /// Serializes tests that touch the process-wide runtime statics.
+    static RUNTIME_STATICS_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Custom mode with NO physical list reported fails closed — the
+    /// built-in defaults must not answer (a mutant re-enabling them
+    /// turns this red: the lookup would hang for seconds, not fail in
+    /// microseconds).
+    #[tokio::test]
+    async fn custom_mode_without_physical_list_fails_closed() {
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        let t0 = std::time::Instant::now();
+        let ips = server
+            .split_tunnel
+            .read()
+            .await
+            .resolve_host_to_ips("no-list.example.com")
+            .await;
+        assert!(ips.is_none());
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "an empty restricted list fails immediately, no built-in resolver is tried"
+        );
+    }
+
+    /// A runtime update with no server running is applied when the
+    /// server publishes; a reset at session start forgets it.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
+    #[tokio::test]
+    async fn publish_applies_recorded_latest_and_reset_forgets() {
+        let _hold = RUNTIME_STATICS_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_physical_dns_runtime();
+        let ns = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55)), 53);
+        update_physical_dns_runtime(vec![ns]);
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        let server = Arc::new(server);
+        publish_dns_server(&server);
+        assert_eq!(
+            server.bypass_nameservers(),
+            vec![ns],
+            "the recorded update is applied at publish"
+        );
+        reset_physical_dns_runtime();
+        let client2 = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server2 = DnsServer::new(test_split_tunnel().await);
+        server2.set_custom_dns(std::sync::Arc::new(client2));
+        let server2 = Arc::new(server2);
+        publish_dns_server(&server2);
+        assert!(
+            server2.bypass_nameservers().is_empty(),
+            "after a reset, publish applies nothing over the fresh config"
+        );
+        reset_physical_dns_runtime();
+    }
+
+    /// A runtime clear reaches the running server (fail closed).
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
+    #[tokio::test]
+    async fn runtime_clear_reaches_the_running_server() {
+        let _hold = RUNTIME_STATICS_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_physical_dns_runtime();
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        let ns = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 56)), 53);
+        server.set_physical_dns(vec![ns]);
+        let server = Arc::new(server);
+        publish_dns_server(&server);
+        clear_physical_dns_runtime();
+        assert!(
+            server.bypass_nameservers().is_empty(),
+            "the clear reached the running server"
+        );
+        reset_physical_dns_runtime();
+    }
+
+    /// The wildcard-bind guard: with the proxy bound to 0.0.0.0:P, any
+    /// LOCAL interface address on port P is a self-loop and is refused;
+    /// a remote address on the same port stays.
+    #[tokio::test]
+    async fn wildcard_bind_guard_refuses_local_addresses() {
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.bind_addr = format!("0.0.0.0:{port}");
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        let local = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let remote_same_port =
+            SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 57)), port);
+        let local_other_port =
+            SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), port + 1);
+        server.set_physical_dns(vec![local, remote_same_port, local_other_port]);
+        let kept = server.bypass_nameservers();
+        assert!(
+            !kept.contains(&local),
+            "local address on the bind port is a self-loop"
+        );
+        assert!(
+            kept.contains(&remote_same_port),
+            "a remote resolver on the same port is fine"
+        );
+        assert!(
+            kept.contains(&local_other_port),
+            "same host on another port is fine (a local dnsmasq)"
+        );
+    }
+
+    /// An IPv6 physical resolver gets an IPv6 socket (the v4-only bind
+    /// used to make v6 servers unreachable).
+    #[tokio::test]
+    async fn v6_physical_resolver_is_queried_over_v6() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::UdpSocket;
+        let listener = match UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0)).await {
+            Ok(l) => l,
+            Err(_) => return, // no v6 loopback on this host — nothing to test
+        };
+        let addr = listener.local_addr().unwrap();
+        let answers: std::collections::HashMap<String, Ipv4Addr> =
+            [("v6.example.com".to_string(), Ipv4Addr::new(198, 51, 100, 44))]
+                .into_iter()
+                .collect();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let q2 = Arc::clone(&queries);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = listener.recv_from(&mut buf).await {
+                q2.fetch_add(1, Ordering::SeqCst);
+                if let Ok(query) = Message::from_vec(&buf[..n]) {
+                    let qname = query
+                        .queries
+                        .first()
+                        .map(|q| q.name().to_ascii().trim_end_matches('.').to_string())
+                        .unwrap_or_default();
+                    let mut reply =
+                        Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+                    for q in &query.queries {
+                        reply.add_query(q.clone());
+                    }
+                    if let Some(ip) = answers.get(&qname) {
+                        reply.add_answer(Record::from_rdata(
+                            query.queries[0].name().clone(),
+                            60,
+                            RData::A(rdata::A(*ip)),
+                        ));
+                    }
+                    let _ = listener.send_to(&reply.to_vec().unwrap(), peer).await;
+                }
+            }
+        });
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        server.set_physical_dns(vec![addr]);
+        let ips = server
+            .split_tunnel
+            .read()
+            .await
+            .resolve_host_to_ips("v6.example.com")
+            .await;
+        assert_eq!(
+            ips,
+            Some(vec![std::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44))]),
+            "the v6 resolver answered the decision lookup"
+        );
+        assert!(queries.load(Ordering::SeqCst) >= 1);
     }
 
 }
