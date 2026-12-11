@@ -154,3 +154,6 @@ default = ["dns", "mimalloc"]
 # fmt layer for examples (e.g. reconnect_soak) — never linked into the
 # shipped staticlib/cdylib.
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+# temp identity-key/prekey-bundle files for FFI tests that build a real
+# IosTunClient (never linked into the shipped library).
+tempfile.workspace = true

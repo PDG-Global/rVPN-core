@@ -52,6 +52,132 @@ static TUN_CLIENT_CREATING: std::sync::atomic::AtomicBool =
 #[cfg(feature = "dns")]
 static DNS_PROXY_HANDLE: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
 
+/// Parse the configured custom resolver list (L4): IPv4 literals only
+/// (anything else drops with a warning), private/LAN, loopback,
+/// link-local, multicast, unspecified or reserved entries REFUSED (#67
+/// ruling — they would have to leave via the physical interface, which
+/// the kill switch forbids), deduped and capped at 4 (desktop's cap).
+#[cfg(feature = "dns")]
+fn parse_custom_resolvers(list: &[String]) -> Vec<std::net::Ipv4Addr> {
+    let mut resolvers: Vec<std::net::Ipv4Addr> = Vec::new();
+    for raw in list {
+        match raw.trim().parse::<std::net::Ipv4Addr>() {
+            Ok(v4) => {
+                if let Some(why) = crate::tunnel_dns::custom_dns_entry_error_v4(&v4) {
+                    warn!(
+                        "[IOS_TUN_FFI] custom dns_servers entry {raw} refused: {why}; \
+                         custom resolvers must be public IPv4 addresses"
+                    );
+                } else if !resolvers.contains(&v4) {
+                    resolvers.push(v4);
+                }
+            }
+            Err(_) => {
+                warn!("[IOS_TUN_FFI] custom dns_servers entry {raw:?} is not an IPv4 literal; ignoring it")
+            }
+        }
+        if resolvers.len() >= 4 {
+            break;
+        }
+    }
+    resolvers
+}
+
+/// Whether custom dns_mode fell back to the server leg: the mode is
+/// custom but the list parses to nothing usable. Computed on read
+/// (A2), like Android's dns_custom_fell_back — never a static flag
+/// that could be set late, cleared early, or survive a reconnect.
+#[cfg(feature = "dns")]
+fn custom_dns_fell_back(mode: &str, list: &[String]) -> bool {
+    dns_plan_is_custom(mode) && parse_custom_resolvers(list).is_empty()
+}
+
+/// The one place the resolved mode string is compared (c1): the
+/// builder and the fell-back read MUST agree on it. dns_mode() already
+/// lowercased and validated the value.
+#[cfg(feature = "dns")]
+fn dns_plan_is_custom(mode: &str) -> bool {
+    mode == "custom"
+}
+
+/// The resolved DNS plan for a session (HIGH): every leg and wiring
+/// decision rides on this — never on the raw mode string. A custom
+/// profile that falls back (empty list, all entries refused, client
+/// build error) has NO custom client, so its /dns legs start; an
+/// active custom client suppresses them (A1/L5). The call site only
+/// reads the fields, so the whole decision is testable (h1/h2/h5).
+#[cfg(feature = "dns")]
+struct DnsPlan {
+    custom_client: Option<Arc<crate::tunnel_dns::TunnelDnsClient>>,
+    start_default_leg: bool,
+    start_extra_legs: bool,
+}
+
+/// Resolve the DNS plan from the profile: custom mode with usable
+/// resolvers builds the client and starts no legs; any fall-back path
+/// leaves the client None and the legs start.
+#[cfg(feature = "dns")]
+fn resolve_dns_plan(
+    mode: &str,
+    list: &[String],
+    tun_ip: Arc<std::sync::Mutex<Option<std::net::Ipv4Addr>>>,
+    demux: Arc<crate::tunnel_dns::DnsDemux>,
+    uplink: crate::tunnel_dns::Uplink,
+) -> DnsPlan {
+    let custom_client = if dns_plan_is_custom(mode) {
+        let resolvers = parse_custom_resolvers(list);
+        if resolvers.is_empty() {
+            warn!("[IOS_TUN_FFI] dns_mode = custom but no usable dns_servers entries; using the server-advertised resolvers");
+            None
+        } else {
+            match crate::tunnel_dns::TunnelDnsClient::new(resolvers.clone(), tun_ip, demux, uplink)
+            {
+                Ok(custom) => {
+                    info!("[IOS_TUN_FFI] DNS proxy: custom mode, user resolvers {resolvers:?}");
+                    Some(Arc::new(custom))
+                }
+                Err(e) => {
+                    // Unreachable when the entry filter above ran; treat
+                    // like an unusable list rather than break DNS (the
+                    // fell-back read then says 1 only when the list is
+                    // empty, so a refused non-empty list is logged here
+                    // as the closest truth).
+                    error!("[IOS_TUN_FFI] custom resolver list refused by the client: {e}; using the server-advertised resolvers");
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let legs = custom_client.is_none();
+    DnsPlan {
+        custom_client,
+        start_default_leg: legs,
+        start_extra_legs: legs,
+    }
+}
+
+/// The custom-mode per-exit uplink hook (M1): given a routed name's
+/// exit, lazily start its session and hand back an uplink bound to it.
+#[cfg(feature = "dns")]
+type ExitUplinkHook = Arc<dyn Fn(&str) -> Option<crate::tunnel_dns::Uplink> + Send + Sync>;
+
+/// 1 when the running tunnel asked for custom DNS but fell back to the
+/// server-advertised resolvers; 0 otherwise. Read after connect — the
+/// answer derives from the profile's config, so it is correct the
+/// moment the client exists.
+#[cfg(feature = "dns")]
+#[no_mangle]
+pub extern "C" fn rvpn_tun_dns_custom_fell_back() -> c_int {
+    match TUN_CLIENT.lock().unwrap().as_ref() {
+        Some(client) => {
+            custom_dns_fell_back(&client.dns_mode(), client.config_dns_servers()) as c_int
+        }
+        None => 0,
+    }
+}
+
 // ============================================================================
 // Core Runtime Functions
 // ============================================================================
@@ -326,6 +452,8 @@ struct MobileConfig {
     #[serde(default)]
     dns_servers: Vec<String>,
     #[serde(default)]
+    dns_mode: Option<String>,
+    #[serde(default)]
     socks5_listen: Option<String>,
     #[serde(default)]
     enable_dns_proxy: Option<bool>,
@@ -347,6 +475,42 @@ struct MobileConfig {
 
 fn default_dns_bind_addr() -> String {
     "127.0.0.1:53".to_string()
+}
+
+/// MobileConfig → TunConfig for the legacy rvpn_start shim.
+///
+/// The legacy MobileConfig had a single `server_fingerprint` slot that
+/// this shim used to fill `TunConfig.tls_fingerprint` (the stealth
+/// ClientHello selector). That silently parsed a TOFU pin as a browser
+/// name — the pin was dropped and enforcement never happened. Route it
+/// into `server_identity_pin` instead. Stealth mimicry stays at Chrome
+/// by default; expose it via `stealth_fingerprint` in a future
+/// MobileConfig field if a caller ever needs to change it here.
+fn tun_config_from_mobile(mobile_config: MobileConfig) -> TunConfig {
+    TunConfig {
+        server_address: mobile_config.server_address,
+        identity_key_path: mobile_config.identity_key_path,
+        prekey_bundle_path: mobile_config.prekey_bundle_path,
+        dns_servers: mobile_config.dns_servers,
+        dns_mode: mobile_config.dns_mode,
+        bypass_networks: vec![],
+        mtu: 1420,
+        split_tunnel_enabled: mobile_config.split_tunnel_enabled.unwrap_or(false),
+        builtin_bypass_countries: mobile_config.builtin_bypass_countries,
+        bypass_domains: mobile_config.bypass_domains,
+        tunnel_domains: mobile_config.tunnel_domains,
+        block_ads: mobile_config.block_ads.unwrap_or(false),
+        dns_bind_addr: mobile_config.dns_bind_addr,
+        enable_dns_proxy: mobile_config.enable_dns_proxy.unwrap_or(false),
+        stealth_fingerprint: None,
+        server_identity_pin: mobile_config.server_fingerprint,
+        signed_x25519_seen: false,
+        trust_on_first_use: mobile_config.trust_on_first_use.unwrap_or(true),
+        country_ips_file: mobile_config.country_ips_file,
+        // Legacy MobileConfig predates multi-server routing.
+        extra_servers: vec![],
+        routing: std::collections::HashMap::new(),
+    }
 }
 
 /// Start VPN using Direct TUN mode
@@ -402,41 +566,9 @@ pub unsafe extern "C" fn rvpn_start(config_json: *const c_char) -> c_int {
         return ERROR_INVALID_CONFIG;
     }
 
-    // Build TunConfig for rvpn_tun_create.
-    //
-    // The legacy MobileConfig had a single `server_fingerprint` slot that
-    // this shim used to fill `TunConfig.tls_fingerprint` (the stealth
-    // ClientHello selector). That silently parsed a TOFU pin as a browser
-    // name — the pin was dropped and enforcement never happened. Route it
-    // into `server_identity_pin` instead. Stealth mimicry stays at Chrome
-    // by default; expose it via `stealth_fingerprint` in a future
-    // MobileConfig field if a caller ever needs to change it here.
-    let tun_config = TunConfig {
-        server_address: mobile_config.server_address,
-        identity_key_path: mobile_config.identity_key_path,
-        prekey_bundle_path: mobile_config.prekey_bundle_path,
-        dns_servers: mobile_config.dns_servers,
-        // The iOS/macOS apps resolve the server/custom choice on the
-        // Swift side (#178); the core getter can take it later.
-        dns_mode: None,
-        bypass_networks: vec![],
-        mtu: 1420,
-        split_tunnel_enabled: mobile_config.split_tunnel_enabled.unwrap_or(false),
-        builtin_bypass_countries: mobile_config.builtin_bypass_countries,
-        bypass_domains: mobile_config.bypass_domains,
-        tunnel_domains: mobile_config.tunnel_domains,
-        block_ads: mobile_config.block_ads.unwrap_or(false),
-        dns_bind_addr: mobile_config.dns_bind_addr,
-        enable_dns_proxy: mobile_config.enable_dns_proxy.unwrap_or(false),
-        stealth_fingerprint: None,
-        server_identity_pin: mobile_config.server_fingerprint,
-        signed_x25519_seen: false,
-        trust_on_first_use: mobile_config.trust_on_first_use.unwrap_or(true),
-        country_ips_file: mobile_config.country_ips_file,
-        // Legacy MobileConfig predates multi-server routing.
-        extra_servers: vec![],
-        routing: std::collections::HashMap::new(),
-    };
+    // Build TunConfig for rvpn_tun_create (extracted so the
+    // dns_mode/dns_servers pass-through is testable — c3).
+    let tun_config = tun_config_from_mobile(mobile_config);
 
     // Serialize to JSON
     let tun_json = match serde_json::to_string(&tun_config) {
@@ -767,13 +899,29 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
     };
 
     let doh_client = Arc::new(DohClient::new(flow_config, dns_path));
-    doh_client.clone().start_cleanup_task();
-    doh_client.start().await?;
-
-    info!(
-        "[IOS_TUN_FFI] DoH client started, connecting to {}/dns",
-        base_path
+    // Resolve the DNS plan FIRST (HIGH): the /dns legs start unless a
+    // usable custom client was built. A custom profile that falls back
+    // (empty list, all entries refused, client build error) must run
+    // the server DoH legs — skipping them on the raw mode left DNS
+    // dead while the fell-back read said "server DNS".
+    let dns_plan = resolve_dns_plan(
+        &client.dns_mode(),
+        client.config_dns_servers(),
+        client.primary_tunnel_ip(),
+        client.dns_demux(),
+        crate::tunnel_dns::session_uplink(client, client.runtime_handle()),
     );
+    if dns_plan.start_default_leg {
+        // A1/L5: an active custom mode resolves everything through the
+        // TunnelDnsClient and starts NO /dns legs (Android parity) — a
+        // failing DoH leg must not kill custom DNS it never uses.
+        doh_client.clone().start_cleanup_task();
+        doh_client.start().await?;
+        info!(
+            "[IOS_TUN_FFI] DoH client started, connecting to {}/dns",
+            base_path
+        );
+    }
 
     // Multi-server: one extra DoH client per secondary exit, each with its
     // own persistent /dns WebSocket to that exit (same X3DH + ratchet
@@ -791,6 +939,14 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
             .iter()
             .map(|(_, host, _, _, _, _, _)| host.clone()),
     );
+    // A1/L5: an active custom mode starts no extra /dns legs either
+    // (Android's doh_legs_for_plan shape) — routed names resolve
+    // through the per-exit uplink hook instead.
+    let extra_dns_info = if dns_plan.start_extra_legs {
+        extra_dns_info
+    } else {
+        Vec::new()
+    };
     for (name, host, port, base_path, bundle, security, resumption) in extra_dns_info {
         let dns_path = format!(
             "{}/dns",
@@ -841,6 +997,28 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
         client.get_dns_bind_addr().to_string(),
     );
     dns_server.set_server_hostnames(server_hostnames);
+
+    // Custom dns_mode (public #66, app side): the user's own resolvers do
+    // the resolution via tunnel injection. The client was resolved before
+    // the DoH legs (HIGH — a fell-back custom profile still gets its
+    // legs). A list with no usable entries falls back to the server leg
+    // and the app reads that as rvpn_tun_dns_custom_fell_back() = 1
+    // (computed from the config, A2).
+    if let Some(custom) = dns_plan.custom_client {
+        dns_server.set_custom_dns(custom);
+        // M1: routed names resolve through THEIR exit's
+        // session uplink (Android parity): the hook lazily
+        // starts the exit session and returns an uplink
+        // bound to it. Without it every routed name
+        // ServFails (dns_server.rs fails closed).
+        let weak = Arc::downgrade(client);
+        let exit_uplink: ExitUplinkHook = Arc::new(move |exit: &str| {
+            let client = weak.upgrade()?;
+            client.ensure_session_started(exit);
+            Some(client.session_for_exit(exit)?.custom_exit_uplink())
+        });
+        dns_server.set_custom_exit_uplink(exit_uplink);
+    }
 
     // Wire multi-server routing into the DNS layer. The pre-warm hook holds
     // a Weak<IosTunClient> so the DNS proxy task never keeps the client (or
@@ -1771,4 +1949,375 @@ pub unsafe extern "C" fn rvpn_validate_identity(identity_content: *const c_char)
 
     info!("[IOS_TUN_FFI] rvpn_validate_identity() - identity is valid");
     0
+}
+
+/// The internal (private-range) resolvers accepted from the server's
+/// VirtualIp push (#74): resolvers in ranges opened via
+/// `allowed_internal_ranges`. JSON array of address strings ("[]" until
+/// the push lands or when the server advertised none). The app excludes
+/// these from its local-network exclusion list so the exclusion can't
+/// shadow internal routes through the tunnel.
+/// Returns "[]" when no tunnel client exists (never started) or the
+/// server advertised none; NULL only if the string can't be built.
+/// Caller must free with rvpn_free_string().
+#[no_mangle]
+pub extern "C" fn rvpn_tun_internal_dns_servers() -> *mut c_char {
+    let json = match TUN_CLIENT.lock().unwrap().as_ref() {
+        Some(client) => {
+            let names: Vec<String> = client
+                .get_internal_dns_servers()
+                .iter()
+                .map(|ip| ip.to_string())
+                .collect();
+            serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string())
+        }
+        None => "[]".to_string(),
+    };
+    match CString::new(json) {
+        Ok(c_str) => c_str.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[cfg(all(test, feature = "dns"))]
+mod custom_dns_entry_tests {
+    use crate::tunnel_dns::custom_dns_entry_error_v4;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn public_resolvers_are_accepted() {
+        for ok in ["1.1.1.1", "8.8.8.8", "9.9.9.9", "208.67.222.222"] {
+            let v4: Ipv4Addr = ok.parse().unwrap();
+            assert!(custom_dns_entry_error_v4(&v4).is_none(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn private_lan_reserved_are_refused() {
+        let cases = [
+            ("10.0.0.1", "a private/LAN address"),
+            ("172.16.0.1", "a private/LAN address"),
+            ("172.31.255.254", "a private/LAN address"),
+            ("192.168.1.1", "a private/LAN address"),
+            ("100.64.0.1", "a private/LAN address"),
+            ("127.0.0.1", "a loopback address"),
+            ("169.254.0.1", "a link-local address"),
+            ("224.0.0.1", "a multicast address"),
+            ("0.0.0.0", "an unspecified address"),
+            ("255.255.255.255", "a reserved address"),
+            ("240.0.0.1", "a reserved address"),
+            ("192.0.0.1", "a reserved address"),
+            ("198.18.0.1", "a reserved address"),
+            ("198.19.255.255", "a reserved address"),
+            ("192.0.2.1", "a reserved address"),
+            ("198.51.100.1", "a reserved address"),
+            ("203.0.113.1", "a reserved address"),
+        ];
+        for (raw, why) in cases {
+            let v4: Ipv4Addr = raw.parse().unwrap();
+            assert_eq!(custom_dns_entry_error_v4(&v4), Some(why), "{raw}");
+        }
+        // 172.15 is not private; 100.63/100.128 are not CGNAT.
+        for ok in ["172.15.0.1", "100.63.0.1", "100.128.0.1"] {
+            let v4: Ipv4Addr = ok.parse().unwrap();
+            assert!(custom_dns_entry_error_v4(&v4).is_none(), "{ok}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod mobile_config_dns_mode_tests {
+    /// The MobileConfig → TunConfig plumbing: dns_mode survives the
+    /// JSON parse AND the conversion rvpn_start hands to
+    /// rvpn_tun_create (a dropped field silently forces "server" — the
+    /// MobileConfig-drops-dns_mode and c3 mutants).
+    #[test]
+    fn dns_mode_survives_config_parse() {
+        let json = serde_json::json!({
+            "serverAddress": "vpn.example.com",
+            "identityKeyPath": "/tmp/ik",
+            "prekeyBundlePath": "/tmp/pb",
+            "dnsMode": "CUSTOM",
+            "dnsServers": ["9.9.9.9"],
+        });
+        let config: super::MobileConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(config.dns_mode.as_deref(), Some("CUSTOM"));
+        assert_eq!(config.dns_servers, vec!["9.9.9.9".to_string()]);
+        let tun = super::tun_config_from_mobile(config);
+        assert_eq!(tun.dns_mode.as_deref(), Some("CUSTOM"));
+        assert_eq!(tun.dns_servers, vec!["9.9.9.9".to_string()]);
+        let absent: super::MobileConfig = serde_json::from_value(serde_json::json!({
+            "serverAddress": "vpn.example.com",
+            "identityKeyPath": "/tmp/ik",
+            "prekeyBundlePath": "/tmp/pb",
+        }))
+        .unwrap();
+        assert!(absent.dns_mode.is_none(), "missing dns_mode stays None");
+        assert!(absent.dns_servers.is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "dns"))]
+mod fallback_flag_tests {
+    /// A2 + L4: the fell-back answer is computed from the config on
+    /// read — the mutants (flag never set, broken mode compare, missing
+    /// mode becomes custom, trim/dedupe/cap/empty removed) all die here.
+    use super::{custom_dns_fell_back, parse_custom_resolvers};
+
+    #[test]
+    fn parse_trims_refuses_dedupes_and_caps() {
+        // Trim: the padded " 1.1.1.1 " parses only BECAUSE of the trim
+        // (e1 — no unpadded twin hides a removed trim).
+        // Refusal: private/LAN, loopback, link-local, multicast,
+        // unspecified, reserved and non-IPv4 entries drop (warnings
+        // only).
+        // Dedupe: repeats collapse BEFORE the cap, so the cap still
+        // admits four distinct resolvers from a longer list.
+        let list = vec![
+            " 1.1.1.1 ".to_string(),
+            "9.9.9.9".to_string(),
+            "192.168.0.53".to_string(),
+            "127.0.0.1".to_string(),
+            "169.254.0.1".to_string(),
+            "224.0.0.1".to_string(),
+            "0.0.0.0".to_string(),
+            "240.0.0.1".to_string(),
+            "not-an-ip".to_string(),
+            "fd00::1".to_string(),
+            "9.9.9.9".to_string(),
+            "8.8.8.8".to_string(),
+            "208.67.222.222".to_string(),
+            "1.0.0.1".to_string(),
+        ];
+        let out = parse_custom_resolvers(&list);
+        assert_eq!(
+            out,
+            vec![
+                std::net::Ipv4Addr::new(1, 1, 1, 1),
+                std::net::Ipv4Addr::new(9, 9, 9, 9),
+                std::net::Ipv4Addr::new(8, 8, 8, 8),
+                std::net::Ipv4Addr::new(208, 67, 222, 222),
+            ],
+            "trim, refusal classes, dedupe and the 4-cap all apply"
+        );
+    }
+
+    #[test]
+    fn fell_back_only_when_custom_and_empty() {
+        let good = vec!["9.9.9.9".to_string()];
+        let bad = vec!["192.168.0.53".to_string()];
+        assert!(!custom_dns_fell_back("server", &bad));
+        assert!(!custom_dns_fell_back("server", &good));
+        assert!(!custom_dns_fell_back("custom", &good));
+        assert!(custom_dns_fell_back("custom", &bad));
+        assert!(custom_dns_fell_back("custom", &[]));
+        // dns_mode() lowercases before this is called; a raw uppercase
+        // mode here must NOT compare true (the caller's lowercase is
+        // pinned by resolve_apple_dns_mode_cases).
+        assert!(!custom_dns_fell_back("CUSTOM", &bad));
+    }
+
+    /// HIGH (h1/h2/h5): the plan drives every leg and wiring decision
+    /// — server mode starts the legs with no client; usable custom
+    /// starts none and builds the client; a fell-back custom profile
+    /// (empty or refused-only list) keeps the legs.
+    #[test]
+    fn resolve_dns_plan_cases() {
+        let demux = || std::sync::Arc::new(crate::tunnel_dns::DnsDemux::default());
+        let uplink =
+            || -> crate::tunnel_dns::Uplink { std::sync::Arc::new(|_| Box::pin(async { Ok(()) })) };
+        let ip = || std::sync::Arc::new(std::sync::Mutex::new(None));
+        let p =
+            super::resolve_dns_plan("server", &["9.9.9.9".to_string()], ip(), demux(), uplink());
+        assert!(p.start_default_leg && p.start_extra_legs && p.custom_client.is_none());
+        let p =
+            super::resolve_dns_plan("custom", &["9.9.9.9".to_string()], ip(), demux(), uplink());
+        assert!(!p.start_default_leg && !p.start_extra_legs && p.custom_client.is_some());
+        for list in [vec![], vec!["192.168.0.53".to_string()]] {
+            let p = super::resolve_dns_plan("custom", &list, ip(), demux(), uplink());
+            assert!(
+                p.start_default_leg && p.start_extra_legs && p.custom_client.is_none(),
+                "fell-back list {list:?} keeps the legs and has no client"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "dns"))]
+mod apple_dns_wiring_tests {
+    //! B2 / i3-i5: a REAL IosTunClient (temp identity key + prekey
+    //! bundle) drives the session_for_exit mapping and the internal-DNS
+    //! JSON getter through the TUN_CLIENT static, so the wiring mutants
+    //! (getter returns dns_servers / a constant / null; the hook binds
+    //! the default session for every exit) die here.
+    use super::*;
+    use crate::ffi::{MobileServerEntry, TunConfig};
+    use std::sync::Arc;
+
+    fn test_runtime_handle() -> tokio::runtime::Handle {
+        static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        RT.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
+            .handle()
+            .clone()
+    }
+
+    fn build_client(with_extra: bool) -> Arc<IosTunClient> {
+        build_client_tuned(with_extra, None, Vec::new())
+    }
+
+    fn build_client_tuned(
+        with_extra: bool,
+        dns_mode: Option<&str>,
+        dns_servers: Vec<String>,
+    ) -> Arc<IosTunClient> {
+        let dir = tempfile::tempdir().unwrap();
+        let ik_path = dir.path().join("identity.key");
+        rvpn_core::crypto::IdentityKey::generate()
+            .save(&ik_path)
+            .unwrap();
+        let bundle_path = dir.path().join("bundle.json");
+        let bundle = rvpn_core::crypto::X3DHResponder::new().get_public_bundle();
+        std::fs::write(&bundle_path, serde_json::to_string(&bundle).unwrap()).unwrap();
+        let bundle_path = bundle_path.to_string_lossy().into_owned();
+        let extra_servers = if with_extra {
+            vec![MobileServerEntry {
+                name: "sg".to_string(),
+                address: "127.0.0.1:1443/ws".to_string(),
+                prekey_bundle_path: bundle_path.clone(),
+                server_identity_pin: None,
+                signed_x25519_seen: false,
+                sni_hostname: None,
+            }]
+        } else {
+            vec![]
+        };
+        let config = TunConfig {
+            server_address: "127.0.0.1:443/tun".to_string(),
+            identity_key_path: ik_path.to_string_lossy().into_owned(),
+            prekey_bundle_path: bundle_path,
+            dns_servers,
+            dns_mode: dns_mode.map(str::to_string),
+            bypass_networks: vec![],
+            mtu: 1420,
+            split_tunnel_enabled: false,
+            builtin_bypass_countries: vec![],
+            bypass_domains: vec![],
+            tunnel_domains: vec![],
+            block_ads: false,
+            dns_bind_addr: "127.0.0.1:5353".to_string(),
+            enable_dns_proxy: false,
+            stealth_fingerprint: None,
+            server_identity_pin: None,
+            signed_x25519_seen: false,
+            trust_on_first_use: true,
+            country_ips_file: None,
+            extra_servers,
+            routing: std::collections::HashMap::new(),
+        };
+        Arc::new(IosTunClient::new(&config, test_runtime_handle()).unwrap())
+    }
+
+    #[test]
+    fn session_for_exit_binds_the_named_session() {
+        let client = build_client(true);
+        let default = client
+            .session_for_exit(rvpn_split_tunnel::DEFAULT_SERVER_NAME)
+            .unwrap();
+        let sg = client.session_for_exit("sg").unwrap();
+        assert!(
+            !Arc::ptr_eq(&default, &sg),
+            "each exit binds its own session (m1b)"
+        );
+        assert!(Arc::ptr_eq(
+            &default,
+            &client
+                .session_for_exit(rvpn_split_tunnel::DEFAULT_SERVER_NAME)
+                .unwrap()
+        ));
+        assert!(client.session_for_exit("unknown").is_none());
+    }
+
+    /// One test for the whole getter surface: the cases swap the
+    /// TUN_CLIENT static, and two tests doing that in parallel could
+    /// see each other's client (L1).
+    #[test]
+    fn internal_dns_getter_cases() {
+        fn read_getter() -> String {
+            let ptr = rvpn_tun_internal_dns_servers();
+            assert!(!ptr.is_null(), "the getter returns a string, not null (i5)");
+            let text = unsafe { std::ffi::CStr::from_ptr(ptr) }
+                .to_str()
+                .unwrap()
+                .to_owned();
+            unsafe { rvpn_free_string(ptr) };
+            text
+        }
+
+        let prev = TUN_CLIENT.lock().unwrap().take();
+        assert_eq!(
+            read_getter(),
+            "[]",
+            "no client means an empty list, not null"
+        );
+        // A client that never saw a push also reads "[]".
+        *TUN_CLIENT.lock().unwrap() = Some(build_client(false));
+        assert_eq!(read_getter(), "[]", "no push yet means an empty list");
+        // After a push the getter serializes the FILTERED internal list.
+        let client = build_client(false);
+        let lan = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 53));
+        let public = std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
+        client.test_apply_push(&rvpn_core::protocol::VirtualIp {
+            ipv4: Some(std::net::Ipv4Addr::new(10, 200, 0, 2)),
+            ipv6: None,
+            gateway_ip: None,
+            dns_servers: vec![public, lan],
+            internal_dns_servers: vec![lan],
+            mtu: 1500,
+        });
+        *TUN_CLIENT.lock().unwrap() = Some(client);
+        assert_eq!(
+            read_getter(),
+            "[\"10.0.0.53\"]",
+            "the getter serializes the FILTERED internal list — not dns_servers (i3), never a constant (i4)"
+        );
+
+        // The fell-back wrapper reads the same static (f2/f3): no
+        // client reads 0; custom + no usable entries reads 1; usable
+        // custom and server mode read 0.
+        *TUN_CLIENT.lock().unwrap() = None;
+        assert_eq!(rvpn_tun_dns_custom_fell_back(), 0, "no client reads 0 (f2)");
+        *TUN_CLIENT.lock().unwrap() = Some(build_client_tuned(false, Some("custom"), vec![]));
+        assert_eq!(
+            rvpn_tun_dns_custom_fell_back(),
+            1,
+            "custom mode with an empty list fell back"
+        );
+        *TUN_CLIENT.lock().unwrap() = Some(build_client_tuned(
+            false,
+            Some("custom"),
+            vec!["192.168.0.53".to_string()],
+        ));
+        assert_eq!(
+            rvpn_tun_dns_custom_fell_back(),
+            1,
+            "custom mode with a refused-only list fell back"
+        );
+        *TUN_CLIENT.lock().unwrap() = Some(build_client_tuned(
+            false,
+            Some("custom"),
+            vec!["9.9.9.9".to_string()],
+        ));
+        assert_eq!(
+            rvpn_tun_dns_custom_fell_back(),
+            0,
+            "usable custom resolvers: no fallback"
+        );
+        *TUN_CLIENT.lock().unwrap() = Some(build_client_tuned(false, Some("server"), vec![]));
+        assert_eq!(
+            rvpn_tun_dns_custom_fell_back(),
+            0,
+            "server mode never fell back"
+        );
+        *TUN_CLIENT.lock().unwrap() = prev;
+    }
 }

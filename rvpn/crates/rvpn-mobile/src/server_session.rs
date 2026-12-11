@@ -251,6 +251,11 @@ pub(crate) struct ServerSession {
     gateway_ip: Arc<std::sync::Mutex<Option<String>>>,
     /// DNS servers from VirtualIp
     dns_servers: Arc<std::sync::Mutex<Vec<std::net::IpAddr>>>,
+    /// Internal (private-range) resolvers from VirtualIp (#74): the
+    /// server's advertised list filtered to ranges opened via
+    /// `allowed_internal_ranges`. Exposed to the app so its
+    /// local-network exclusion can't shadow internal routes.
+    internal_dns_servers: Arc<std::sync::Mutex<Vec<std::net::IpAddr>>>,
     /// MTU from VirtualIp
     mtu: Arc<std::sync::Mutex<u16>>,
     /// Shutdown signal
@@ -330,6 +335,50 @@ pub(crate) struct ServerSession {
     mem_log_path: Option<std::path::PathBuf>,
 }
 
+/// Filter a VirtualIp's advertised internal resolvers before storage
+/// (#74 follow-up, M2): refuse loopback, link-local, multicast,
+/// unspecified and reserved addresses (private/CGNAT is the point of
+/// the list and stays), drop v6 (the tunnel is IPv4-only), dedupe, cap
+/// at 4, and keep only entries the same push ALSO advertised as
+/// dns_servers — the server lists an internal range in both only after
+/// validating it as operator-opened, so the app never widens its
+/// local-network exclusion for an entry the push didn't stand behind.
+fn filter_internal_dns_servers(
+    dns_servers: &[std::net::IpAddr],
+    internal: &[std::net::IpAddr],
+) -> Vec<std::net::IpAddr> {
+    const MAX_INTERNAL_DNS: usize = 4;
+    let mut out: Vec<std::net::IpAddr> = Vec::new();
+    for ip in internal {
+        let usable = match ip {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                let reserved = v4.is_broadcast()
+                    || o[0] >= 240
+                    || o[0] == 0
+                    || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                    || (o[0] == 198 && (18..=19).contains(&o[1]))
+                    || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                    || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                    || (o[0] == 203 && o[1] == 0 && o[2] == 113);
+                !v4.is_loopback()
+                    && !v4.is_link_local()
+                    && !v4.is_multicast()
+                    && !v4.is_unspecified()
+                    && !reserved
+            }
+            std::net::IpAddr::V6(_) => false,
+        };
+        if usable && dns_servers.contains(ip) && !out.contains(ip) {
+            out.push(*ip);
+        }
+        if out.len() >= MAX_INTERNAL_DNS {
+            break;
+        }
+    }
+    out
+}
+
 /// Walk the u16-LE length-prefixed packet batch and lift out any packet
 /// the DNS demux claims. Rewrites the batch in place.
 #[cfg(feature = "dns")]
@@ -371,23 +420,39 @@ impl ServerSession {
     /// and — on the default session — clear the custom-DNS resolver marks
     /// (a new VirtualIp is a new session; a resolver that recovered while
     /// we were down re-enters at the user's preferred position).
-    fn apply_virtual_ip_assignment(&self, ipv4_str: &str, virtual_ip: &VirtualIp) {
-        // Store tunnel IP, gateway IP, DNS servers, and MTU
+    pub(crate) fn apply_virtual_ip_assignment(&self, ipv4_str: &str, virtual_ip: &VirtualIp) {
+        // DNS lists first, tunnel IP last (Android order, A4): the
+        // lists and the IP live under separate mutexes, so a reader can
+        // observe a mid-apply state — storing the IP last means no
+        // reader ever sees an assigned IP with an empty resolver list.
+        // The order is load-bearing (review-pinned): a reader that sees
+        // the IP may assume the lists are populated.
         {
-            let mut tunnel_ip = self.tunnel_ip.lock().unwrap();
-            *tunnel_ip = Some(ipv4_str.to_string());
+            let mut dns = self.dns_servers.lock().unwrap();
+            *dns = virtual_ip.dns_servers.clone();
+        }
+        {
+            // M2: internal resolvers land FILTERED with the same
+            // assignment — refused classes, no v6, deduped, capped at
+            // 4, and only entries the push also advertised as
+            // dns_servers.
+            let mut internal_dns = self.internal_dns_servers.lock().unwrap();
+            *internal_dns = filter_internal_dns_servers(
+                &virtual_ip.dns_servers,
+                &virtual_ip.internal_dns_servers,
+            );
         }
         {
             let mut gateway_ip = self.gateway_ip.lock().unwrap();
             *gateway_ip = virtual_ip.gateway_ip.map(|v4| v4.to_string());
         }
         {
-            let mut dns = self.dns_servers.lock().unwrap();
-            *dns = virtual_ip.dns_servers.clone();
-        }
-        {
             let mut mtu = self.mtu.lock().unwrap();
             *mtu = virtual_ip.mtu;
+        }
+        {
+            let mut tunnel_ip = self.tunnel_ip.lock().unwrap();
+            *tunnel_ip = Some(ipv4_str.to_string());
         }
 
         // The default session's tunnel IP is the address the OS utun
@@ -447,6 +512,7 @@ impl ServerSession {
             tunnel_ip: Arc::new(std::sync::Mutex::new(None)),
             gateway_ip: Arc::new(std::sync::Mutex::new(None)),
             dns_servers: Arc::new(std::sync::Mutex::new(Vec::new())),
+            internal_dns_servers: Arc::new(std::sync::Mutex::new(Vec::new())),
             mtu: Arc::new(std::sync::Mutex::new(1420)),
             shutdown_tx,
             server_bundle,
@@ -1999,6 +2065,14 @@ impl ServerSession {
         guard.clone()
     }
 
+    /// Get the internal (private-range) resolvers accepted from the
+    /// VirtualIp push (#74). Empty until a VirtualIp lands, and empty
+    /// when the server advertised none.
+    pub(crate) fn get_internal_dns_servers(&self) -> Vec<std::net::IpAddr> {
+        let guard = self.internal_dns_servers.lock().unwrap();
+        guard.clone()
+    }
+
     /// Get the MTU from VirtualIp
     pub(crate) fn get_mtu(&self) -> u16 {
         let guard = self.mtu.lock().unwrap();
@@ -2067,6 +2141,30 @@ impl ServerSession {
         packet: Vec<u8>,
     ) -> Result<(), tokio::sync::mpsc::error::TrySendError<Vec<u8>>> {
         self.from_swift_sender.try_send(packet)
+    }
+
+    /// The custom-mode per-exit uplink bound to THIS session (M1): the
+    /// exit-uplink hook hands one of these out for the exit a routed
+    /// name belongs to. F2 (gate): a query before the tunnel IP lands
+    /// fails fast as NotReady — never marks the resolver, and never
+    /// stashes into pending_uplink where it would time out and then go
+    /// out late as a stray.
+    #[cfg(feature = "dns")]
+    pub(crate) fn custom_exit_uplink(self: &Arc<Self>) -> crate::tunnel_dns::Uplink {
+        let session = Arc::clone(self);
+        Arc::new(move |packet: Vec<u8>| {
+            let session = Arc::clone(&session);
+            Box::pin(async move {
+                if session.get_tunnel_ip().is_none() {
+                    return Err(anyhow::Error::new(
+                        crate::tunnel_dns::QueryFailure::NotReady,
+                    ));
+                }
+                session
+                    .enqueue_uplink(packet)
+                    .map_err(|e| anyhow::anyhow!("exit uplink closed: {e}"))
+            })
+        })
     }
 
     /// Enqueue an uplink packet that the demux routed to this (secondary)
@@ -2664,6 +2762,164 @@ mod tests {
         assert!(
             !session.shared().dns_demux.is_marked_for_test(0),
             "a new VirtualIp clears the session-scoped marks"
+        );
+    }
+
+    /// M1: the custom-mode per-exit uplink fails fast as NotReady while
+    /// the tunnel IP is unknown (never marks the resolver, never
+    /// stashes into pending_uplink) and enqueues once VirtualIp lands.
+    #[cfg(feature = "dns")]
+    #[test]
+    fn custom_exit_uplink_fails_fast_until_virtual_ip() {
+        let (session, rt) = test_session();
+        // A well-formed minimal IPv4 packet (IHL=5, total len 20).
+        let packet: Vec<u8> = {
+            let mut p = vec![0u8; 20];
+            p[0] = 0x45;
+            p[2..4].copy_from_slice(&20u16.to_be_bytes());
+            p
+        };
+        let uplink = session.custom_exit_uplink();
+        rt.block_on(async {
+            let err = uplink(packet.clone()).await.unwrap_err();
+            let failure = err
+                .downcast::<crate::tunnel_dns::QueryFailure>()
+                .expect("the F2 gate fails as QueryFailure");
+            assert!(
+                matches!(failure, crate::tunnel_dns::QueryFailure::NotReady),
+                "no tunnel IP yet: NotReady, not a stash"
+            );
+            assert!(
+                session.pending_uplink.lock().unwrap().is_empty(),
+                "the F2 gate must not stash into pending_uplink"
+            );
+        });
+        let virtual_ip = VirtualIp {
+            ipv4: Some(std::net::Ipv4Addr::new(10, 200, 0, 2)),
+            ipv6: None,
+            gateway_ip: None,
+            dns_servers: vec![],
+            internal_dns_servers: vec![],
+            mtu: 1500,
+        };
+        session.apply_virtual_ip_assignment("10.200.0.2", &virtual_ip);
+        rt.block_on(async {
+            uplink(packet)
+                .await
+                .expect("with the tunnel IP known the query enqueues");
+        });
+    }
+
+    /// #74 follow-up + M2: the session stores the push's internal
+    /// resolvers FILTERED (only entries also advertised as dns_servers,
+    /// no loopback/link-local/multicast/unspecified/reserved, no v6,
+    /// deduped, capped at 4) — a hostile push can't widen the app's
+    /// local-network exclusion. An empty push list clears the stored
+    /// list (a reconnect onto a server with no opened ranges must not
+    /// keep the old one).
+    #[test]
+    fn apply_virtual_ip_stores_internal_dns_servers() {
+        let (session, _rt) = test_session();
+        let lan1 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 53));
+        let lan2 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 53));
+        let public = std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
+        let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1));
+        let link_local = std::net::IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 0, 1));
+        let multicast = std::net::IpAddr::V4(std::net::Ipv4Addr::new(224, 0, 0, 1));
+        let unspecified = std::net::IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0));
+        let unknown_private = std::net::IpAddr::V4(std::net::Ipv4Addr::new(172, 16, 0, 53));
+        let v6 = "fd00::53".parse::<std::net::IpAddr>().unwrap();
+        let virtual_ip = VirtualIp {
+            ipv4: Some(std::net::Ipv4Addr::new(10, 200, 0, 2)),
+            ipv6: None,
+            gateway_ip: None,
+            // The push advertises the LAN resolvers, a public one, AND
+            // the refused-class entries (B1: the refusal clauses must
+            // drop them, not the not-in-pushed clause).
+            dns_servers: vec![
+                lan1,
+                lan2,
+                public,
+                loopback,
+                link_local,
+                multicast,
+                unspecified,
+                v6,
+            ],
+            // ...while internal adds a duplicate and a private address
+            // it never advertised.
+            internal_dns_servers: vec![
+                lan1,
+                loopback,
+                link_local,
+                multicast,
+                unspecified,
+                lan2,
+                v6,
+                unknown_private,
+                lan1,
+            ],
+            mtu: 1500,
+        };
+        session.apply_virtual_ip_assignment("10.200.0.2", &virtual_ip);
+        assert_eq!(
+            session.get_internal_dns_servers(),
+            vec![lan1, lan2],
+            "refused classes, v6, unadvertised-private and the duplicate are filtered out"
+        );
+        assert_eq!(
+            session.get_dns_servers(),
+            vec![
+                lan1,
+                lan2,
+                public,
+                loopback,
+                link_local,
+                multicast,
+                unspecified,
+                v6,
+            ],
+            "dns_servers itself is stored as pushed"
+        );
+        let cleared = VirtualIp {
+            dns_servers: vec![],
+            internal_dns_servers: vec![],
+            ..virtual_ip
+        };
+        session.apply_virtual_ip_assignment("10.200.0.2", &cleared);
+        assert!(
+            session.get_internal_dns_servers().is_empty(),
+            "a push without internal resolvers clears the stored list"
+        );
+    }
+
+    /// M2 lows: reserved ranges are refused even when advertised, and
+    /// the stored list caps at 4 entries.
+    #[test]
+    fn internal_dns_filter_refuses_reserved_and_caps_at_four() {
+        let (session, _rt) = test_session();
+        let ip =
+            |a: u8, b: u8, c: u8, d: u8| std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d));
+        let reserved_240 = ip(240, 0, 0, 1);
+        let reserved_192_0_0 = ip(192, 0, 0, 1);
+        let reserved_benchmark = ip(198, 18, 0, 1);
+        let keep: Vec<std::net::IpAddr> = (1..=6).map(|n| ip(10, 0, 0, n)).collect();
+        let mut push: Vec<std::net::IpAddr> =
+            vec![reserved_240, reserved_192_0_0, reserved_benchmark];
+        push.extend(keep.iter().copied());
+        let virtual_ip = VirtualIp {
+            ipv4: Some(std::net::Ipv4Addr::new(10, 200, 0, 2)),
+            ipv6: None,
+            gateway_ip: None,
+            dns_servers: push.clone(),
+            internal_dns_servers: push,
+            mtu: 1500,
+        };
+        session.apply_virtual_ip_assignment("10.200.0.2", &virtual_ip);
+        assert_eq!(
+            session.get_internal_dns_servers(),
+            keep[..4].to_vec(),
+            "reserved entries are refused and the survivors cap at 4"
         );
     }
 
