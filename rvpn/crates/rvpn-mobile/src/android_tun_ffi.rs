@@ -562,7 +562,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
     );
 
     // The proxy plan comes from the client's effective_dns_servers
-    // (M2): legacy profiles, mixed case and whitespace behave
+    // : legacy profiles, mixed case and whitespace behave
     // identically here, in the FFI getter and in the app notice.
     let plan = client.dns_proxy_plan();
 
@@ -632,7 +632,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
     let mut extra_doh_clients: std::collections::HashMap<String, Arc<DohClient>> =
         std::collections::HashMap::new();
     let extra_dns_info = client.extra_session_dns_info();
-    // N1: the exit servers' own hostnames must always bypass the tunnel
+    // the exit servers' own hostnames must always bypass the tunnel
     // in the DNS layer, in EVERY mode — the reconnect path resolves them
     // while the tunnel is down. Independent of the DoH-leg decision.
     let server_hostnames: Vec<String> = crate::android_tun::proxy_server_hostnames(
@@ -642,7 +642,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
             .map(|(_, host, _, _, _, _)| host.clone())
             .collect(),
     );
-    // M4: custom mode starts no /dns legs at all, not even per-exit.
+    // custom mode starts no /dns legs at all, not even per-exit.
     let extra_dns_info = crate::android_tun::doh_legs_for_plan(&plan, extra_dns_info);
     for (name, host, port, base_path, bundle, security) in extra_dns_info {
         let dns_path = format!(
@@ -712,7 +712,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
     // Custom mode wiring (the plan was computed above, M2/M4): the
     // user's own resolvers resolve via tunnel injection — queries never
     // reach the server's /dns. Routed names go through their exit's
-    // session (H3): the hook lazily starts the exit session and returns
+    // session : the hook lazily starts the exit session and returns
     // an uplink bound to it.
     if let Some(custom_client) = custom_dns_client {
         let weak = Arc::downgrade(client);

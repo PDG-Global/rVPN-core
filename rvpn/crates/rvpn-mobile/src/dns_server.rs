@@ -561,15 +561,24 @@ impl DnsServer {
         if self.custom_dns.is_none() {
             return;
         }
-        // Serialized with set_physical_dns (same lock): no interleave
-        // can leave the restricted resolver on an older filtered list.
-        let raw = self
+        // While stale the decision path rides the tunnel fallback;
+        // do not repopulate the restricted list.
+        if self
+            .physical_stale
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        // The WRITE guard is held across read, filter, restrict and
+        // the effective-list write: a concurrent set_physical_dns
+        // (same lock) can never slip between them and leave the
+        // resolver on an older network's filtered list.
+        let physical = self
             .physical_dns
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(raw) = raw {
-            let effective = filter_physical_list(&raw, self.bind_addr(), self.bound_addr());
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(raw) = physical.as_ref() {
+            let effective = filter_physical_list(raw, self.bind_addr(), self.bound_addr());
             self.dns_resolver.restrict_to_dns_servers(effective.clone());
             *self
                 .physical_dns_effective
@@ -764,7 +773,7 @@ impl DnsServer {
     /// Enable custom DNS mode: Tunnel-decision queries go to the user's
     /// own resolvers through the tunnel (public #66).
     pub fn set_custom_dns(&mut self, client: Arc<crate::tunnel_dns::TunnelDnsClient>) {
-        // #79 option B (M3 re-ruled): in custom dnsMode, Bypass-decision
+        // #79 option B: in custom dnsMode, Bypass-decision
         // lookups (server hostnames, bypass countries/networks, proxy
         // decisions) resolve via the PHYSICAL NETWORK's own DNS servers,
         // supplied by the platform through set_physical_dns — never the
@@ -786,7 +795,7 @@ impl DnsServer {
         self.custom_dns = Some(client);
     }
 
-    /// Wire the per-exit uplink lookup for custom mode (H3).
+    /// Wire the per-exit uplink lookup for custom mode
     pub fn set_custom_exit_uplink(
         &mut self,
         hook: Arc<dyn Fn(&str) -> Option<crate::tunnel_dns::Uplink> + Send + Sync>,
@@ -962,7 +971,7 @@ impl DnsServer {
             return self.make_base_response(request);
         }
         let domain = name.to_ascii().trim_end_matches('.').to_lowercase();
-        // A routed name resolves through its exit's tunnel (H3), so the
+        // A routed name resolves through its exit's tunnel , so the
         // answer is geo-correct for where the traffic will leave. An
         // unknown exit ServFails rather than silently resolving via the
         // default exit (which would also poison the route map).
@@ -2338,7 +2347,7 @@ mod tests {
         assert_eq!(server.choose_exit("other.example.org"), None);
     }
 
-    /// H3: in custom mode a name routed to a secondary exit
+    /// in custom mode a name routed to a secondary exit
     /// resolves through THAT exit's tunnel uplink (geo-correct answer),
     /// the default-exit uplink is never touched, and the answer is
     /// learned into the route map so the traffic follows.
@@ -3508,7 +3517,7 @@ mod tests {
         }
     }
 
-    /// #79 (M3): server dnsMode (and any fell-back plan that installs
+    /// #79 : server dnsMode (and any fell-back plan that installs
     /// no client) keeps the built-in defaults — no client means no
     /// adoption.
     #[tokio::test]
@@ -4391,6 +4400,7 @@ mod tests {
 
     /// The restricted-mode budget is a TOTAL cap, not per attempt:
     /// four dead resolvers still finish inside it on the forward path.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
     #[tokio::test]
     async fn forward_raw_dns_total_cap_holds_with_dead_resolvers() {
         let _hold = RUNTIME_STATICS_MUTEX
@@ -4430,6 +4440,7 @@ mod tests {
     /// A publish after a stale mark keeps the new server stale: the
     /// forward path holds the list but the decision path rides the
     /// tunnel until a fresh report.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
     #[tokio::test]
     async fn publish_after_stale_mark_keeps_staleness() {
         let _hold = RUNTIME_STATICS_MUTEX
@@ -4457,6 +4468,7 @@ mod tests {
 
     /// The create-time reset forgets the previous session's report:
     /// after reset, a publish applies nothing until a new report.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
     #[tokio::test]
     async fn create_reset_forgets_previous_report() {
         let _hold = RUNTIME_STATICS_MUTEX

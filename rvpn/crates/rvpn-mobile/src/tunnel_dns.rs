@@ -395,7 +395,7 @@ impl TunnelDnsClient {
 
     /// Same lookup, injected through a specific uplink — a name routed
     /// to a secondary exit resolves through THAT exit's session so the
-    /// answer is geo-correct for the exit the traffic will take (H3).
+    /// answer is geo-correct for the exit the traffic will take
     pub async fn lookup_via(
         &self,
         name: &str,
@@ -853,7 +853,7 @@ mod tests {
         assert!(d.try_divert(&valid_reply(RESOLVER, TUN, EPH)));
         assert!(rx.try_recv().is_ok(), "diverted packet delivered");
         // Exact tuple but junk payload: NOT diverted — flows to Swift
-        // instead of filling the reply channel (N5).
+        // instead of filling the reply channel
         assert!(!d.try_divert(&reply_packet(RESOLVER, TUN, EPH)));
         // Wrong destination IP: passes through. These use VALID reply
         // payloads (R1): with junk payloads the identity check would do
@@ -887,6 +887,7 @@ mod tests {
 
     /// The RAII guard deregisters even when the query future is dropped
     /// (cancellation) — no stale entry can swallow later packets.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn guard_deregisters_on_drop() {
         let d = DnsDemux::default();
@@ -974,6 +975,7 @@ mod tests {
     /// The production uplink-error path deregisters via the guard:
     /// after a failed injection the demux is empty, so a late reply
     /// flows to Swift instead of being swallowed.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn failed_injection_deregisters() {
         let demux = Arc::new(DnsDemux::default());
@@ -1039,6 +1041,7 @@ mod tests {
     /// question echo must be ignored INSIDE the receive loop — the
     /// attempt keeps waiting and the resolver is not demoted. Removing
     /// the txid or question check makes this test fail.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn mismatched_replies_keep_waiting() {
         let demux = Arc::new(DnsDemux::default());
@@ -1090,7 +1093,7 @@ mod tests {
             build_udp4_packet(RESOLVER, TUN, 53, sport, &m.to_bytes().unwrap())
         };
 
-        // Mismatches flow to Swift, never into the reply channel (N5) —
+        // Mismatches flow to Swift, never into the reply channel —
         // the attempt keeps waiting.
         // 1. wrong txid.
         let wrong_txid = reply_wire(
@@ -1167,6 +1170,7 @@ mod tests {
     /// R4: exhausting the port draws refuses the query as a LOCAL
     /// condition — the resolver is not marked, and the lookup fails
     /// without marking anything.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn port_draw_exhaustion_refuses_without_marking() {
         let _hold = crate::tunnel_dns::TEST_PORT_MUTEX
@@ -1203,6 +1207,7 @@ mod tests {
     /// a 2 s budget ends the attempt at ~2 s total, not ~3.9 s, and the
     /// receive-window timeout is what marks (the send itself succeeded,
     /// so it is not an Injection).
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn slow_send_shares_the_deadline() {
         let _hold = crate::tunnel_dns::TEST_PORT_MUTEX
@@ -1237,6 +1242,7 @@ mod tests {
     /// Mutant x15: when less than 50 ms of the total budget remains,
     /// the next resolver is NOT started — without the floor the walk
     /// burns another full per-resolver window per resolver.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn budget_floor_skips_late_resolvers() {
         let _hold = crate::tunnel_dns::TEST_PORT_MUTEX
@@ -1295,6 +1301,7 @@ mod tests {
     /// Marks are an ordering hint, not a wall: a successful answer
     /// CLEARS the dead mark (the resolver re-enters at its preferred
     /// position).
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn success_clears_the_mark() {
         // Serialise with the port-draw override tests: every lookup
@@ -1344,6 +1351,7 @@ mod tests {
 
     /// NXDOMAIN is a FINAL answer: Ok(empty), the next resolver is NOT
     /// tried, and nothing is marked.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn nxdomain_is_final() {
         // Serialise with the port-draw override tests: every lookup
@@ -1395,6 +1403,7 @@ mod tests {
 
     /// TC (truncated) is NOT an answer: the walk moves to the next
     /// resolver, which answers.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn truncated_advances_to_next_resolver() {
         // Serialise with the port-draw override tests: every lookup
@@ -1448,6 +1457,7 @@ mod tests {
     /// L1: an uplink injection failure is a LOCAL condition —
     /// the lookup fails but the resolver is NOT marked dead, and the
     /// same holds before the tunnel IP is assigned.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn injection_failure_and_preconnect_do_not_mark() {
         // Serialise with the port-draw override tests: every lookup
@@ -1490,6 +1500,7 @@ mod tests {
     /// F4: a port collision redraws instead of overwriting the live
     /// registration. Deterministic draws: two concurrent queries, the
     /// first three draws collide, the fourth lands a fresh port.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn port_collision_redraws_without_overwrite() {
         let _hold = crate::tunnel_dns::TEST_PORT_MUTEX

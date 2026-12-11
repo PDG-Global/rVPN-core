@@ -158,7 +158,7 @@ fn resolve_dns_plan(
     }
 }
 
-/// The custom-mode per-exit uplink hook (M1): given a routed name's
+/// The custom-mode per-exit uplink hook : given a routed name's
 /// exit, lazily start its session and hand back an uplink bound to it.
 #[cfg(feature = "dns")]
 type ExitUplinkHook = Arc<dyn Fn(&str) -> Option<crate::tunnel_dns::Uplink> + Send + Sync>;
@@ -768,14 +768,6 @@ pub unsafe extern "C" fn rvpn_tun_create(config_json: *const c_char) -> c_int {
         }
     }
 
-    // A new session must not inherit the last session's runtime
-    // physical-DNS report or tunnel context (the process statics
-    // survive stop/start). Reset AFTER the already-created check: a
-    // repeat create must not wipe the running session's state. Done at
-    // CREATE so a path-monitor update arriving before start survives
-    // to publish.
-    crate::dns_server::reset_physical_dns_runtime();
-
     // Claim creation lock to prevent duplicate clients during iOS double-startTunnel race.
     // iOS can call startTunnel() twice within microseconds. Without this guard,
     // both threads pass the fast-path check, create separate clients, and spawn
@@ -792,6 +784,15 @@ pub unsafe extern "C" fn rvpn_tun_create(config_json: *const c_char) -> c_int {
         warn!("[IOS_TUN_FFI] TUN client creation already in progress, ignoring duplicate call");
         return SUCCESS;
     }
+
+    // A new session must not inherit the last session's runtime
+    // physical-DNS report or tunnel context (the process statics
+    // survive stop/start). Reset AFTER winning the creation CAS: the
+    // loser of the double-startTunnel race must not wipe the winner's
+    // session state, and a repeat create must not wipe the running
+    // session. Done at CREATE so a path-monitor update arriving
+    // before start survives to publish.
+    crate::dns_server::reset_physical_dns_runtime();
 
     // Build the tokio runtime here (was previously inside IosTunClient::new).
     // Owning the Runtime in the FFI static — separate from IosTunClient —
@@ -1093,7 +1094,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
     // (computed from the config, A2).
     if let Some(custom) = dns_plan.custom_client {
         dns_server.set_custom_dns(custom);
-        // M1: routed names resolve through THEIR exit's
+        // routed names resolve through THEIR exit's
         // session uplink (Android parity): the hook lazily
         // starts the exit session and returns an uplink
         // bound to it. Without it every routed name

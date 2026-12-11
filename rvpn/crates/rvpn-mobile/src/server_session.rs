@@ -436,7 +436,7 @@ impl ServerSession {
             *dns = virtual_ip.dns_servers.clone();
         }
         {
-            // M2: internal resolvers land FILTERED with the same
+            // internal resolvers land FILTERED with the same
             // assignment — refused classes, no v6, deduped, capped at
             // 4, and only entries the push also advertised as
             // dns_servers.
@@ -2156,7 +2156,7 @@ impl ServerSession {
         self.from_swift_sender.try_send(packet)
     }
 
-    /// The custom-mode per-exit uplink bound to THIS session (M1): the
+    /// The custom-mode per-exit uplink bound to THIS session : the
     /// exit-uplink hook hands one of these out for the exit a routed
     /// name belongs to. F2 (gate): a query before the tunnel IP lands
     /// fails fast as NotReady — never marks the resolver, and never
@@ -2779,7 +2779,7 @@ mod tests {
         );
     }
 
-    /// M1: the custom-mode per-exit uplink fails fast as NotReady while
+    /// the custom-mode per-exit uplink fails fast as NotReady while
     /// the tunnel IP is unknown (never marks the resolver, never
     /// stashes into pending_uplink) and enqueues once VirtualIp lands.
     #[cfg(feature = "dns")]

@@ -1552,7 +1552,7 @@ mod tests {
         );
     }
 
-    /// H2: the Android downlink diverts custom-mode DNS replies
+    /// the Android downlink diverts custom-mode DNS replies
     /// to the demux instead of the app — driven through the session's
     /// receive path (`downlink_frame_for_app`, the exact fn the RX loop
     /// calls), so deleting the hook fails this test.

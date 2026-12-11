@@ -248,7 +248,7 @@ impl DnsResolver {
 
         // Try custom nameservers first (direct UDP, bypasses system resolver)
         let nameservers = self.nameservers();
-        // High: the no-fallback guard must run even
+        // the no-fallback guard must run even
         // with an EMPTY list — "no physical DNS reported" means fail,
         // not getaddrinfo (which loops back into our own proxy while
         // capture is live on Apple).

@@ -488,7 +488,7 @@ impl AndroidTunClient {
     /// returns ([], false): "not connected yet" is distinguishable
     /// from "the server pushed nothing" — a pre-connect answer of the
     /// built-in defaults would let the app hand queries to a resolver
-    /// the profile never chose (Medium). Callers read
+    /// the profile never chose. Callers read
     /// the list only after the connected callback.
     pub fn effective_dns_servers(&self) -> (Vec<std::net::IpAddr>, bool) {
         let mode = resolve_dns_mode(self.config.dns_mode.as_deref(), &self.config.dns_servers);
@@ -763,7 +763,7 @@ impl AndroidTunClient {
     }
 
     /// The named (secondary) exit session, when configured. Custom-mode
-    /// DNS uses it to resolve routed names through their own exit (H3).
+    /// DNS uses it to resolve routed names through their own exit
     #[cfg(feature = "dns")]
     // Used by the android-target FFI only (host builds see it dead).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -916,7 +916,7 @@ pub(crate) fn choose_exit_name(
 /// What the DNS proxy should do (public #66): `Server` runs the DoH
 /// /dns legs (default and per-exit); `Custom` answers Tunnel-decision
 /// queries through the user's resolvers via the tunnel and never opens
-/// /dns at all (M4).
+/// /dns at all
 #[cfg(feature = "dns")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DnsProxyPlan {
@@ -924,7 +924,7 @@ pub enum DnsProxyPlan {
     Custom(Vec<std::net::Ipv4Addr>),
 }
 
-/// The /dns legs a proxy plan starts (M4 + N1): custom mode
+/// The /dns legs a proxy plan starts : custom mode
 /// starts NONE — not even per-exit — while server mode starts one per
 /// secondary exit. Generic so the FFI passes its session-info tuples
 /// through untouched.
@@ -951,7 +951,7 @@ pub(crate) fn proxy_server_hostnames(server_host: &str, exit_hosts: Vec<String>)
 }
 
 /// Plan computation (host-testable): the proxy consumes
-/// `effective_dns_servers`, never raw config (M2).
+/// `effective_dns_servers`, never raw config
 #[cfg(feature = "dns")]
 fn dns_proxy_plan_fn(
     dns_mode: Option<&str>,
@@ -1086,7 +1086,7 @@ fn filter_pushed_dns(
 /// answer is then ([], false) so "not connected yet" never masquerades
 /// as "server pushed nothing" and the app keeps waiting for the push
 /// instead of setting built-in resolvers the profile did not choose
-/// (Medium).
+///
 ///
 /// Custom mode note: a refused entry next to usable ones is DROPPED
 /// silently here — the desktop client refuses to start instead, but
@@ -1117,7 +1117,7 @@ fn effective_dns_servers(
                 log::info!("DNS source: custom list ({} servers)", client_parsed.len());
                 return (client_parsed, false);
             }
-            // Apple-consistent fallback (M1): a custom list
+            // Apple-consistent fallback : a custom list
             // with no usable entries falls back to the SERVER leg, and
             // the reported list is what the server advertised — not the
             // built-in defaults (the proxy's DoH path is what actually
@@ -1494,7 +1494,7 @@ mod tests {
         let (list, fell_back) =
             effective_dns_servers(&["10.0.0.1".to_string()], None, &[], DnsMode::Custom);
         assert!(list.is_empty() && !fell_back);
-        // N4: fell back AND the push filters to nothing (all
+        // fell back AND the push filters to nothing (all
         // private/off-tunnel) -> the server-mode answer (built-in
         // defaults), still flagged — never "server DNS" with an empty
         // list.
@@ -1563,7 +1563,7 @@ mod tests {
         let v4 = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
         // No VirtualIp yet (None push): empty answer, no fallback flag —
         // the app waits instead of building resolvers from the built-in
-        // defaults (Medium).
+        // defaults
         let (got, fell) = effective_dns_servers(&[], None, &[], DnsMode::Server);
         assert!(got.is_empty());
         assert!(!fell);
