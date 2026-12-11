@@ -943,6 +943,16 @@ impl IosTunClient {
         self.default_session.get_dns_servers()
     }
 
+    /// Get the internal (private-range) resolvers the server advertised
+    /// in VirtualIp and the client accepted (#74): resolvers in an
+    /// opened `allowed_internal_ranges` range. The app excludes these
+    /// from its local-network exclusion list so the exclusion can't
+    /// shadow internal routes through the tunnel. Empty until the
+    /// default session applies its VirtualIp.
+    pub fn get_internal_dns_servers(&self) -> Vec<std::net::IpAddr> {
+        self.default_session.get_internal_dns_servers()
+    }
+
     /// Get the MTU from VirtualIp
     pub fn get_mtu(&self) -> u16 {
         self.default_session.get_mtu()
@@ -966,6 +976,36 @@ impl IosTunClient {
     /// Get DNS bind address from config
     pub fn get_dns_bind_addr(&self) -> &str {
         &self.config.dns_bind_addr
+    }
+
+    /// The app's DNS mode (public #66), compared case-insensitively:
+    /// "server" (default when unset) or "custom" (the user's own
+    /// resolvers through the tunnel). Unknown values warn and fall back
+    /// to "server". A MISSING mode with a non-empty dns_servers list is
+    /// "server" on Apple (no legacy inference — the app editor sets the
+    /// mode explicitly; the infer-from-list rule is Android/CLI-only).
+    #[cfg(feature = "dns")]
+    pub fn dns_mode(&self) -> String {
+        resolve_apple_dns_mode(self.config.dns_mode.as_deref())
+    }
+
+    /// The configured custom resolver list (raw strings; validated by
+    /// the custom-DNS builder).
+    #[cfg(feature = "dns")]
+    pub fn config_dns_servers(&self) -> &[String] {
+        &self.config.dns_servers
+    }
+
+    /// Shared demux for custom-mode DNS replies (empty unless custom).
+    #[cfg(feature = "dns")]
+    pub(crate) fn dns_demux(&self) -> Arc<crate::tunnel_dns::DnsDemux> {
+        Arc::clone(&self.default_session.shared().dns_demux)
+    }
+
+    /// The shared cell carrying the assigned tunnel IPv4.
+    #[cfg(feature = "dns")]
+    pub(crate) fn primary_tunnel_ip(&self) -> Arc<std::sync::Mutex<Option<std::net::Ipv4Addr>>> {
+        Arc::clone(&self.default_session.shared().primary_tunnel_ip)
     }
 
     /// Get builtin bypass countries from config
@@ -1063,6 +1103,25 @@ impl IosTunClient {
     /// or unparseable packets, and anything no rule matches).
     fn choose_exit(&self, packet: &[u8]) -> Option<String> {
         choose_exit_name(self.router.as_deref(), self.route_map.as_deref(), packet)
+    }
+
+    /// The named exit session, when configured (DEFAULT_SERVER_NAME
+    /// resolves to the default session). Custom-mode DNS uses it to
+    /// resolve routed names through their own exit (H3, Android parity).
+    #[cfg(feature = "dns")]
+    pub(crate) fn session_for_exit(&self, name: &str) -> Option<Arc<ServerSession>> {
+        if name == DEFAULT_SERVER_NAME {
+            return Some(Arc::clone(&self.default_session));
+        }
+        self.sessions.get(name).cloned()
+    }
+
+    /// Test support: apply a VirtualIp push to the default session so
+    /// FFI tests can drive the internal-DNS getter end to end.
+    #[cfg(all(test, feature = "dns"))]
+    pub(crate) fn test_apply_push(&self, virtual_ip: &rvpn_core::protocol::VirtualIp) {
+        self.default_session
+            .apply_virtual_ip_assignment("10.200.0.2", virtual_ip);
     }
 
     /// Start the named session's connect/reconnect loop if it isn't running
@@ -1279,9 +1338,42 @@ pub(crate) fn choose_exit_name(
     }
 }
 
+/// The Apple DNS-mode resolution (L3 ruling): compared
+/// case-insensitively; unknown values warn and fall back to "server";
+/// a MISSING mode is "server" even with a non-empty dns_servers list
+/// (no legacy inference on Apple — the app editor sets the mode
+/// explicitly; infer-from-list is Android/CLI-only).
+#[cfg(feature = "dns")]
+pub(crate) fn resolve_apple_dns_mode(mode: Option<&str>) -> String {
+    match mode.map(str::to_ascii_lowercase) {
+        Some(m) if m == "server" || m == "custom" => m,
+        Some(m) => {
+            warn!("unknown dnsMode {m:?}; using \"server\"");
+            "server".to_string()
+        }
+        None => "server".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "dns")]
+    #[test]
+    fn resolve_apple_dns_mode_cases() {
+        // Case-insensitive, exact match only; unknown and missing both
+        // resolve to "server" — no legacy inference from a list (L3).
+        assert_eq!(resolve_apple_dns_mode(Some("custom")), "custom");
+        assert_eq!(resolve_apple_dns_mode(Some("CUSTOM")), "custom");
+        assert_eq!(resolve_apple_dns_mode(Some("Custom")), "custom");
+        assert_eq!(resolve_apple_dns_mode(Some("server")), "server");
+        assert_eq!(resolve_apple_dns_mode(Some("SERVER")), "server");
+        assert_eq!(resolve_apple_dns_mode(Some("bogus")), "server");
+        assert_eq!(resolve_apple_dns_mode(Some("customise")), "server");
+        assert_eq!(resolve_apple_dns_mode(Some("")), "server");
+        assert_eq!(resolve_apple_dns_mode(None), "server");
+    }
 
     #[test]
     fn test_tun_client_state_from_i32() {

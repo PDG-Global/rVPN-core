@@ -4,6 +4,14 @@
 // DNS proxy FFI for NEDNSProxyProvider extension.
 // Runs on a dedicated OS thread with its own Tokio runtime.
 // No block_on — uses channels for synchronous FFI calls.
+//
+// Scope note (public #66): proxy mode does NOT implement the custom
+// dns_mode — it has no tunnel to send injected queries through, so its
+// dns_servers entries keep meaning plain DoH forwarding destinations
+// (the behaviour that field has always had here). Custom mode exists
+// only in direct TUN mode (ios_tun_ffi); the app warns when it falls
+// back to the server leg (rvpn_tun_dns_custom_fell_back, computed on
+// read from the profile config).
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -234,6 +242,11 @@ pub unsafe extern "C" fn rvpn_dns_proxy_start(config_json: *const c_char) -> c_i
                     ..Default::default()
                 };
 
+                // No config carries bypass nameservers yet (nothing
+                // upstream of this FFI passes them): empty list, same as
+                // before the round. When a caller does pass them, they
+                // must be validated to the same rules as custom DNS
+                // before reaching this resolver.
                 let dns_resolver =
                     std::sync::Arc::new(DnsResolver::new(true, 14400, 200, false, true, vec![]));
                 dns_resolver.start_cleanup_task();
