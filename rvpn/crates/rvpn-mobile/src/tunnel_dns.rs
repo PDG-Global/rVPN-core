@@ -425,7 +425,7 @@ impl TunnelDnsClient {
                     match e.downcast_ref::<QueryFailure>() {
                         // A server-sent status answered, or a LOCAL
                         // condition (port-draw exhaustion, uplink down,
-                        // pre-connect): move on, no mark (L1 —
+                        // pre-connect): move on, no mark (a local failure is
                         // non-query failures must not demote a healthy
                         // resolver).
                         Some(QueryFailure::Refused)
@@ -532,7 +532,7 @@ impl TunnelDnsClient {
         let key = (resolver, src_ip, src_port);
         // Deregister on EVERY exit — success, deadline, error AND
         // cancellation of this future — so a late reply flows to Swift
-        // as an ordinary packet (pin).
+        // as an ordinary packet.
         let _guard = RegistrationGuard {
             demux: &self.demux,
             key,
@@ -845,7 +845,7 @@ mod tests {
     /// DIFFERENT destination (wrong tun IP or wrong port) passes through
     /// to Swift untouched. (The downlinks rewrite an exit-routed reply's
     /// dst back to the primary tunnel IP before this runs, so the exact
-    /// match already covers the H3 exit shape.)
+    /// match already covers the exit shape.)
     #[test]
     fn demux_diverts_only_the_exact_4_tuple() {
         let (d, mut rx) = demux_with((RESOLVER, TUN, EPH));
@@ -1454,7 +1454,7 @@ mod tests {
         );
     }
 
-    /// L1: an uplink injection failure is a LOCAL condition —
+    /// An uplink injection failure is a LOCAL condition —
     /// the lookup fails but the resolver is NOT marked dead, and the
     /// same holds before the tunnel IP is assigned.
     #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits

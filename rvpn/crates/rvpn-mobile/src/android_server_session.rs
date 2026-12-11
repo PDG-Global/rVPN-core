@@ -427,7 +427,7 @@ impl AndroidServerSession {
         // effective_dns_servers treats tunnel_ip.is_some() as
         // "VirtualIp applied", so a read between the two blocks must
         // never see Some(ip) with the push still empty
-        // (pin).
+        //
         {
             let mut dns = self.dns_servers.lock().unwrap();
             *dns = virtual_ip.dns_servers.clone();
@@ -540,7 +540,7 @@ impl AndroidServerSession {
                     .agree(&validated.bundle)
                     .context("X3DH key agreement failed")?;
 
-                // Third flight (S1): ClientAuth admission proof, then
+                // Third flightClientAuth admission proof, then
                 // ServerAccept (or the pending_approval refusal).
                 let wire_identity_ed25519 = validated.bundle.identity_key;
                 let wire_identity_x25519 = validated.bundle.identity_x25519_key;

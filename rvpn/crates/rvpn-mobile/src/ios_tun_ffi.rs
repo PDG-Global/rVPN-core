@@ -52,7 +52,7 @@ static TUN_CLIENT_CREATING: std::sync::atomic::AtomicBool =
 #[cfg(feature = "dns")]
 static DNS_PROXY_HANDLE: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
 
-/// Parse the configured custom resolver list (L4): IPv4 literals only
+/// Parse the configured custom resolver listIPv4 literals only
 /// (anything else drops with a warning), private/LAN, loopback,
 /// link-local, multicast, unspecified or reserved entries REFUSED (#67
 /// ruling — they would have to leave via the physical interface, which
@@ -85,7 +85,7 @@ fn parse_custom_resolvers(list: &[String]) -> Vec<std::net::Ipv4Addr> {
 
 /// Whether custom dns_mode fell back to the server leg: the mode is
 /// custom but the list parses to nothing usable. Computed on read
-/// (A2), like Android's dns_custom_fell_back — never a static flag
+///like Android's dns_custom_fell_back — never a static flag
 /// that could be set late, cleared early, or survive a reconnect.
 #[cfg(feature = "dns")]
 fn custom_dns_fell_back(mode: &str, list: &[String]) -> bool {
@@ -104,7 +104,7 @@ fn dns_plan_is_custom(mode: &str) -> bool {
 /// decision rides on this — never on the raw mode string. A custom
 /// profile that falls back (empty list, all entries refused, client
 /// build error) has NO custom client, so its /dns legs start; an
-/// active custom client suppresses them (A1/L5). The call site only
+/// active custom client suppresses them. The call site only
 /// reads the fields, so the whole decision is testable (h1/h2/h5).
 #[cfg(feature = "dns")]
 struct DnsPlan {
@@ -158,7 +158,7 @@ fn resolve_dns_plan(
     }
 }
 
-/// The custom-mode per-exit uplink hook : given a routed name's
+/// The custom-mode per-exit uplink hook: given a routed name's
 /// exit, lazily start its session and hand back an uplink bound to it.
 #[cfg(feature = "dns")]
 type ExitUplinkHook = Arc<dyn Fn(&str) -> Option<crate::tunnel_dns::Uplink> + Send + Sync>;
@@ -762,9 +762,16 @@ pub unsafe extern "C" fn rvpn_tun_create(config_json: *const c_char) -> c_int {
     // Fast path: check if already initialized
     {
         let guard = TUN_CLIENT.lock().unwrap();
-        if guard.is_some() {
-            warn!("[IOS_TUN_FFI] TUN client already created");
-            return SUCCESS; // Already created, not an error
+        if let Some(client) = guard.as_ref() {
+            if client.any_session_running() {
+                warn!("[IOS_TUN_FFI] TUN client already created");
+                return SUCCESS; // Already created, not an error
+            }
+            // Stopped but not destroyed: reused below, and the new
+            // start must not keep the old network's report.
+            crate::dns_server::reset_physical_dns_runtime();
+            info!("[IOS_TUN_FFI] TUN client exists but is stopped; reusing with a fresh runtime state");
+            return SUCCESS;
         }
     }
 
@@ -993,7 +1000,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
         .start_default_leg
         .then(|| Arc::new(DohClient::new(flow_config, dns_path)));
     if dns_plan.start_default_leg {
-        // A1/L5: an active custom mode resolves everything through the
+        //an active custom mode resolves everything through the
         // TunnelDnsClient and starts NO /dns legs (Android parity) — a
         // failing DoH leg must not kill custom DNS it never uses.
         let doh_client = doh_client.as_ref().expect("checked above");
@@ -1021,7 +1028,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
             .iter()
             .map(|(_, host, _, _, _, _, _)| host.clone()),
     );
-    // A1/L5: an active custom mode starts no extra /dns legs either
+    //an active custom mode starts no extra /dns legs either
     // (Android's doh_legs_for_plan shape) — routed names resolve
     // through the per-exit uplink hook instead.
     let extra_dns_info = if dns_plan.start_extra_legs {
@@ -1091,7 +1098,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
     // the DoH legs (HIGH — a fell-back custom profile still gets its
     // legs). A list with no usable entries falls back to the server leg
     // and the app reads that as rvpn_tun_dns_custom_fell_back() = 1
-    // (computed from the config, A2).
+    // (computed from the config).
     if let Some(custom) = dns_plan.custom_client {
         dns_server.set_custom_dns(custom);
         // routed names resolve through THEIR exit's
@@ -2147,7 +2154,7 @@ mod mobile_config_dns_mode_tests {
 
 #[cfg(all(test, feature = "dns"))]
 mod fallback_flag_tests {
-    /// A2 + L4: the fell-back answer is computed from the config on
+    ///the fell-back answer is computed from the config on
     /// read — the mutants (flag never set, broken mode compare, missing
     /// mode becomes custom, trim/dedupe/cap/empty removed) all die here.
     use super::{custom_dns_fell_back, parse_custom_resolvers};
@@ -2328,7 +2335,7 @@ mod apple_dns_wiring_tests {
 
     /// One test for the whole getter surface: the cases swap the
     /// TUN_CLIENT static, and two tests doing that in parallel could
-    /// see each other's client (L1).
+    /// see each other's client.
     #[test]
     fn internal_dns_getter_cases() {
         fn read_getter() -> String {

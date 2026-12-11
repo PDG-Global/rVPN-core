@@ -445,4 +445,35 @@ mod tests {
             );
         }
     }
+
+    /// The persisted file is 0600 from the start, and a leftover tmp
+    /// file with wider permissions is tightened before the rename.
+    #[cfg(unix)]
+    #[test]
+    fn saved_ip_file_is_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("identity.key");
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 4, 4));
+        super::store_last_server_ip(&key, "vpn.example.com", ip);
+        let path = super::last_server_ip_path(&key);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "persisted file mode is 0600, got {mode:o}");
+
+        // A leftover 0644 tmp file must not survive the rename.
+        let tmp = path.with_extension("last-server-ip.tmp");
+        std::fs::write(
+            &tmp,
+            "leftover
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        super::store_last_server_ip(&key, "vpn.example.com", ip);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "leftover tmp is tightened to 0600, got {mode:o}"
+        );
+    }
 }

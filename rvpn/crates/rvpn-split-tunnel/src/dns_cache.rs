@@ -318,8 +318,10 @@ impl DnsResolver {
                         }
                         // The last attempt gets only the remaining
                         // budget: 4 dead resolvers never exceed 2.5s
-                        // in total.
-                        remaining.min(timeout)
+                        // in total — floored at 300ms so a healthy
+                        // resolver behind dead ones still gets a real
+                        // chance (a 150ms LAN resolver must not starve).
+                        remaining.min(timeout).max(Duration::from_millis(300))
                     }
                     None => timeout,
                 };
@@ -429,6 +431,15 @@ impl DnsResolver {
         };
 
         let mut cache = self.cache.write().await;
+        // Re-check after taking the write lock: a list change landing
+        // during the wait must not let the old network's answer in.
+        if lookup_generation
+            != self
+                .list_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         self.evict_if_needed(&mut cache).await;
         cache.insert(host.to_string(), entry);
     }
@@ -454,6 +465,13 @@ impl DnsResolver {
         };
 
         let mut cache = self.cache.write().await;
+        if lookup_generation
+            != self
+                .list_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         self.evict_if_needed(&mut cache).await;
         cache.insert(host.to_string(), entry);
     }
@@ -551,6 +569,13 @@ impl DnsResolver {
         };
 
         let mut cache = self.cache.write().await;
+        if generation
+            != self
+                .list_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         self.evict_if_needed(&mut cache).await;
         cache.insert(host.to_string(), entry);
     }
@@ -809,10 +834,7 @@ pub fn parse_dns_a_response(data: &[u8], expected_txid: u16) -> anyhow::Result<(
             // A record
             if pos + 4 <= data.len() {
                 let ip = IpAddr::V4(std::net::Ipv4Addr::new(
-                    data[pos],
-                    data[pos + 1],
-                    data[pos + 2],
-                    data[pos + 3],
+                    data[pos], data[pos + 1], data[pos + 2], data[pos + 3],
                 ));
                 ips.push(ip);
                 if ttl < min_ttl {
@@ -968,4 +990,88 @@ mod tests {
             t0.elapsed()
         );
     }
+
+
+    /// A cached negative from the old list never suppresses a query
+    /// after the list changes: fail against a dead resolver, swap to
+    /// a live one, and the next resolve succeeds at once.
+    #[tokio::test]
+    async fn test_negative_cache_does_not_outlive_list_change() {
+        let dead = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        std::mem::forget(dead);
+        let resolver = DnsResolver::new(true, 300, 1000, true, true, vec![]);
+        resolver.restrict_to_dns_servers(vec![dead_addr]);
+        assert!(resolver.resolve("swap.example.com", 443).await.is_err());
+
+        // A live fake nameserver answers the next lookup.
+        let live = std::sync::Arc::new(
+            tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
+        let live_addr = live.local_addr().unwrap();
+        let responder = live.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = responder.recv_from(&mut buf).await {
+                // Minimal valid A answer: copy the header, QR|RA, one
+                // answer appended as a pointer name + fixed fields.
+                let mut resp = buf[..len].to_vec();
+                resp[2] = 0x81;
+                resp[3] = 0x80;
+                resp[6] = 0;
+                resp[7] = 1;
+                resp.extend_from_slice(&[
+                    0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 7,
+                ]);
+                let _ = responder.send_to(&resp, from).await;
+            }
+        });
+        resolver.restrict_to_dns_servers(vec![live_addr]);
+        let t0 = std::time::Instant::now();
+        let addrs = resolver.resolve("swap.example.com", 443).await;
+        assert!(
+            addrs.is_ok(),
+            "the new list answers immediately, no negative-cache wait"
+        );
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    /// A positive answer stored while a list change waits on the cache
+    /// lock is dropped: the old network's answer must not enter the
+    /// cache under the new generation.
+    #[tokio::test]
+    async fn test_old_generation_positive_store_dropped() {
+        let resolver = DnsResolver::new(true, 300, 1000, true, true, vec![]);
+        // Occupy the cache write lock so the store below waits.
+        let hold = resolver.cache.write().await;
+        let start_gen = resolver
+            .list_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // The store waits on the lock while the list changes.
+        let ((), ()) = tokio::join!(
+            async {
+                resolver
+                    .store_ips_gen(
+                        "late.example.com",
+                        vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 77))],
+                        None,
+                        start_gen,
+                    )
+                    .await;
+            },
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                resolver.restrict_to_dns_servers(vec![]);
+                drop(hold);
+            }
+        );
+        let cache = resolver.cache.read().await;
+        assert!(
+            cache.get("late.example.com").is_none(),
+            "a store that waited across a list change is dropped"
+        );
+    }
+
 }

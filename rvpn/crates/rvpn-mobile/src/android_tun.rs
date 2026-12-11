@@ -800,6 +800,16 @@ impl AndroidTunClient {
     ///
     /// Starts the default session's reconnect loop; secondary sessions start
     /// lazily via `ensure_session_started` on the first routed packet.
+    /// Any session still running: a stopped-but-not-destroyed client
+    /// reports false, so a create reusing it gets a fresh runtime
+    /// state.
+    // Only referenced from android_tun_ffi (Android target); kept as
+    // a public-in-crate API like its iOS sibling.
+    #[allow(dead_code)]
+    pub(crate) fn any_session_running(&self) -> bool {
+        self.sessions.values().any(|s| s.is_started())
+    }
+
     /// Idempotent — repeated calls are no-ops while the loop is running.
     pub fn start(self: &Arc<Self>) {
         self.default_session.start();
@@ -929,7 +939,7 @@ pub enum DnsProxyPlan {
 /// secondary exit. Generic so the FFI passes its session-info tuples
 /// through untouched.
 // Used by android_tun_ffi (Android target only) and by unit tests; on a
-// host android-direct-tun check nothing else references them (L3).
+// host android-direct-tun check nothing else references them.
 #[cfg(all(feature = "dns", any(target_os = "android", test)))]
 pub(crate) fn doh_legs_for_plan<T>(plan: &DnsProxyPlan, extra: Vec<T>) -> Vec<T> {
     match plan {
@@ -942,7 +952,7 @@ pub(crate) fn doh_legs_for_plan<T>(plan: &DnsProxyPlan, extra: Vec<T>) -> Vec<T>
 /// mode: the default server plus every secondary exit. A
 /// reconnecting exit resolves its own hostname while its tunnel is
 /// down; routing that through the tunnel deadlocks the reconnect.
-// Used by android_tun_ffi (Android target only) and by unit tests (L3).
+// Used by android_tun_ffi (Android target only) and by unit tests.
 #[cfg(all(feature = "dns", any(target_os = "android", test)))]
 pub(crate) fn proxy_server_hostnames(server_host: &str, exit_hosts: Vec<String>) -> Vec<String> {
     let mut v = vec![server_host.to_string()];
@@ -1410,7 +1420,7 @@ mod tests {
             dns_proxy_plan_fn(Some("custom"), &["9.9.9.9".to_string()], Some(pushed)),
             DnsProxyPlan::Custom(vec![Ipv4Addr::new(9, 9, 9, 9)])
         );
-        // Legacy profile (no mode, non-empty list) — the M2 hole:
+        // Legacy profile (no mode, non-empty list):
         // the proxy must take the SAME list the app is told about.
         assert_eq!(
             dns_proxy_plan_fn(None, &["9.9.9.9".to_string()], Some(pushed)),
@@ -1421,7 +1431,7 @@ mod tests {
             dns_proxy_plan_fn(Some("Custom"), &["9.9.9.9".to_string()], Some(pushed)),
             DnsProxyPlan::Custom(vec![Ipv4Addr::new(9, 9, 9, 9)])
         );
-        // Whitespace-padded entry parses (M2: the old arm didn't trim).
+        // Whitespace-padded entry parsesthe old arm didn't trim).
         assert_eq!(
             dns_proxy_plan_fn(Some("custom"), &["  9.9.9.9 ".to_string()], Some(pushed)),
             DnsProxyPlan::Custom(vec![Ipv4Addr::new(9, 9, 9, 9)])
@@ -1441,7 +1451,7 @@ mod tests {
         );
     }
 
-    /// N1 + M4: custom mode starts NO /dns legs (default or
+    ///custom mode starts NO /dns legs (default or
     /// per-exit), but the exit hostnames stay on the direct path in
     /// every mode — a reconnecting exit resolves its own name while its
     /// tunnel is down.

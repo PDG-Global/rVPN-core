@@ -1134,7 +1134,7 @@ impl IosTunClient {
 
     /// The named exit session, when configured (DEFAULT_SERVER_NAME
     /// resolves to the default session). Custom-mode DNS uses it to
-    /// resolve routed names through their own exit (H3, Android parity).
+    /// resolve routed names through their own exitAndroid parity).
     #[cfg(feature = "dns")]
     pub(crate) fn session_for_exit(&self, name: &str) -> Option<Arc<ServerSession>> {
         if name == DEFAULT_SERVER_NAME {
@@ -1153,6 +1153,13 @@ impl IosTunClient {
 
     /// Start the named session's connect/reconnect loop if it isn't running
     /// yet (lazy start for secondary exits). Idempotent — `start()` guards
+    /// Any session still running: a stopped-but-not-destroyed client
+    /// reports false, so a create reusing it gets a fresh runtime
+    /// state.
+    pub(crate) fn any_session_running(&self) -> bool {
+        self.sessions.values().any(|s| s.is_started())
+    }
+
     /// with a compare-exchange; the early `is_started` check just avoids log
     /// noise. Called from the uplink demux on the first routed packet and
     /// from the DNS layer's pre-warm hook when a routed domain is resolved.
@@ -1365,7 +1372,7 @@ pub(crate) fn choose_exit_name(
     }
 }
 
-/// The Apple DNS-mode resolution (L3 ruling): compared
+/// The Apple DNS-mode resolution: compared
 /// case-insensitively; unknown values warn and fall back to "server";
 /// a MISSING mode is "server" even with a non-empty dns_servers list
 /// (no legacy inference on Apple — the app editor sets the mode
@@ -1390,7 +1397,7 @@ mod tests {
     #[test]
     fn resolve_apple_dns_mode_cases() {
         // Case-insensitive, exact match only; unknown and missing both
-        // resolve to "server" — no legacy inference from a list (L3).
+        // resolve to "server" — no legacy inference from a list.
         assert_eq!(resolve_apple_dns_mode(Some("custom")), "custom");
         assert_eq!(resolve_apple_dns_mode(Some("CUSTOM")), "custom");
         assert_eq!(resolve_apple_dns_mode(Some("Custom")), "custom");

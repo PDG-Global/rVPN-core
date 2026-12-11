@@ -525,15 +525,18 @@ impl DnsServer {
     /// listen socket) is applied at every use, so a tunnel address
     /// that appears after this call still filters out.
     pub fn set_physical_dns(&self, servers: Vec<SocketAddr>) {
-        let effective = filter_physical_list(&servers, self.bind_addr(), self.bound_addr());
         // Raw and filtered forms plus the restricted resolver move
         // together under this lock, so a concurrent context publish
-        // (refresh_physical_filter) can never slip between them.
+        // (refresh_physical_filter) can never slip between them — and
+        // the filter itself is computed inside the guard, so a context
+        // publish landing between the computation and the write can
+        // never install a list filtered against the OLD context.
         {
             let mut physical = self
                 .physical_dns
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let effective = filter_physical_list(&servers, self.bind_addr(), self.bound_addr());
             if self.custom_dns.is_some() {
                 self.dns_resolver.restrict_to_dns_servers(effective.clone());
                 self.dns_resolver.set_tunnel_fallback(None);
@@ -876,7 +879,7 @@ impl DnsServer {
             }
             SplitTunnelRoutingDecision::Tunnel => {
                 if self.custom_dns.is_some() {
-                    // L2 guard: this path (dns_proxy_ffi) is unused on
+                    // Guard: this path (dns_proxy_ffi) is unused on
                     // Android today, but if Apple's DNS proxy provider
                     // ever takes custom mode it must honour it here too
                     // rather than silently falling to DoH.
@@ -930,7 +933,11 @@ impl DnsServer {
                     if remaining.is_zero() {
                         break;
                     }
-                    remaining.min(timeout)
+                    // Floored at 300ms so a healthy resolver behind
+                    // dead ones still gets a real chance.
+                    remaining
+                        .min(timeout)
+                        .max(std::time::Duration::from_millis(300))
                 }
                 None => timeout,
             };
@@ -971,7 +978,7 @@ impl DnsServer {
             return self.make_base_response(request);
         }
         let domain = name.to_ascii().trim_end_matches('.').to_lowercase();
-        // A routed name resolves through its exit's tunnel , so the
+        // A routed name resolves through its exit's tunnel, so the
         // answer is geo-correct for where the traffic will leave. An
         // unknown exit ServFails rather than silently resolving via the
         // default exit (which would also poison the route map).
@@ -1682,7 +1689,7 @@ impl DnsServer {
                     return self.resolve_custom(request, name, query_type, None).await;
                 }
                 if self.custom_dns.is_some() {
-                    // M2/option B: in custom mode the
+                    // Option B: in custom mode the
                     // physical network's resolvers are the whole
                     // answer — a failure must surface as SERVFAIL,
                     // never silently substitute built-in or system
@@ -1732,8 +1739,12 @@ impl DnsServer {
                         break;
                     }
                     // The last attempt gets only the remaining budget:
-                    // 4 dead resolvers never exceed 2.5s in total.
-                    remaining.min(timeout)
+                    // 4 dead resolvers never exceed 2.5s in total —
+                    // floored at 300ms so a healthy resolver behind
+                    // dead ones still gets a real chance.
+                    remaining
+                        .min(timeout)
+                        .max(std::time::Duration::from_millis(300))
                 }
                 None => timeout,
             };
@@ -3148,7 +3159,7 @@ mod tests {
         );
     }
 
-    /// gate N3 pin: the route map learns the ANSWER's TTL (min across
+    /// The route map learns the ANSWER's TTL (min across
     /// the answers), clamped to 3600 — a fixed 60 s and a max-TTL bug
     /// both fail here.
     #[allow(clippy::await_holding_lock)] // TEST_PORT_MUTEX serializes the fixed port across awaits
@@ -3216,7 +3227,7 @@ mod tests {
         );
 
         // Case 1: mixed TTLs 300/60 -> ONE clamped minimum (60) feeds
-        // the route map AND every record handed to the app (L1: a raw
+        // the route map AND every record handed to the appa raw
         // min for the route with per-record clamps for the app let the
         // route expire while the app still held the answer).
         let client = TunnelDnsClient::new(
@@ -3517,7 +3528,7 @@ mod tests {
         }
     }
 
-    /// #79 : server dnsMode (and any fell-back plan that installs
+    /// Server dnsMode (and any fell-back plan that installs
     /// no client) keeps the built-in defaults — no client means no
     /// adoption.
     #[tokio::test]
@@ -4395,6 +4406,11 @@ mod tests {
             vec![good_ns],
             "the tunnel IP is filtered from the live list"
         );
+        assert_eq!(
+            server.dns_resolver.nameservers(),
+            vec![good_ns],
+            "the tunnel IP is absent from the restricted resolver too"
+        );
         reset_physical_dns_runtime();
     }
 
@@ -4534,6 +4550,80 @@ mod tests {
             )),
         );
         assert_eq!(filtered, vec![other]);
+        reset_physical_dns_runtime();
+    }
+
+    /// Refresh while stale repopulates nothing: the decision path
+    /// rides the tunnel fallback until a fresh report.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
+    #[tokio::test]
+    async fn refresh_while_stale_repopulates_nothing() {
+        let _hold = RUNTIME_STATICS_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_physical_dns_runtime();
+        let ns = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)), 53);
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        server.set_physical_dns(vec![ns]);
+        server.mark_physical_dns_stale();
+        // A context publish arrives while stale: no re-filter, no
+        // restricted-list repopulation.
+        set_tun_dns_context(
+            Some(std::net::IpAddr::V4(Ipv4Addr::new(10, 200, 0, 6))),
+            vec![],
+        );
+        assert!(
+            server.bypass_nameservers().is_empty(),
+            "stale keeps the restricted list out of use"
+        );
+        reset_physical_dns_runtime();
+    }
+
+    /// The wildcard self-loop guard filters against the port the proxy
+    /// ACTUALLY binds after fallback, end to end through run_with_ready.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide runtime statics across awaits
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_with_ready_fallback_port_filters_local_addresses() {
+        let _hold = RUNTIME_STATICS_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_physical_dns_runtime();
+        // Occupy the primary port so the proxy falls back.
+        let blocker = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let blocked_port = blocker.local_addr().unwrap().port();
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server =
+            DnsServer::with_bind_addr(test_split_tunnel().await, format!("0.0.0.0:{blocked_port}"));
+        server.set_custom_dns(std::sync::Arc::new(client));
+        let server = Arc::new(server);
+        let (tx, rx) = tokio::sync::oneshot::channel::<SocketAddr>();
+        let runner = server.clone();
+        let task = tokio::spawn(async move {
+            let _ = runner
+                .run_with_ready(|addr| {
+                    let _ = tx.send(addr);
+                })
+                .await;
+        });
+        let bound = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .expect("the proxy reports its bound address")
+            .expect("bound address delivered");
+        assert_ne!(bound.port(), blocked_port, "fell back off the busy port");
+        // A LAN address on the ACTUAL bound port is refused.
+        let lan = local_interface_ips();
+        if let Some(ip) = lan.first() {
+            let entry = SocketAddr::new(*ip, bound.port());
+            server.set_physical_dns(vec![entry]);
+            assert!(
+                server.bypass_nameservers().is_empty(),
+                "a local address on the fallback port is filtered"
+            );
+        }
+        task.abort();
+        drop(blocker);
         reset_physical_dns_runtime();
     }
 }

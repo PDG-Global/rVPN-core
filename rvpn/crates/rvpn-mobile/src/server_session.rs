@@ -340,7 +340,7 @@ pub(crate) struct ServerSession {
 }
 
 /// Filter a VirtualIp's advertised internal resolvers before storage
-/// (#74 follow-up, M2): refuse loopback, link-local, multicast,
+/// (#74 follow-up,refuse loopback, link-local, multicast,
 /// unspecified and reserved addresses (private/CGNAT is the point of
 /// the list and stays), drop v6 (the tunnel is IPv4-only), dedupe, cap
 /// at 4, and keep only entries the same push ALSO advertised as
@@ -425,7 +425,7 @@ impl ServerSession {
     /// (a new VirtualIp is a new session; a resolver that recovered while
     /// we were down re-enters at the user's preferred position).
     pub(crate) fn apply_virtual_ip_assignment(&self, ipv4_str: &str, virtual_ip: &VirtualIp) {
-        // DNS lists first, tunnel IP last (Android order, A4): the
+        // DNS lists first, tunnel IP last (Android order,the
         // lists and the IP live under separate mutexes, so a reader can
         // observe a mid-apply state — storing the IP last means no
         // reader ever sees an assigned IP with an empty resolver list.
@@ -1027,7 +1027,7 @@ impl ServerSession {
                     .agree(&validated.bundle)
                     .context("X3DH key agreement failed")?;
 
-                // Third flight (S1): ClientAuth admission proof, then
+                // Third flightClientAuth admission proof, then
                 // ServerAccept (or the pending_approval refusal). The
                 // transcript binds the WIRE keys; extract them before
                 // commit() consumes the validated bundle.
@@ -2824,7 +2824,7 @@ mod tests {
         });
     }
 
-    /// #74 follow-up + M2: the session stores the push's internal
+    /// #74 follow-up +the session stores the push's internal
     /// resolvers FILTERED (only entries also advertised as dns_servers,
     /// no loopback/link-local/multicast/unspecified/reserved, no v6,
     /// deduped, capped at 4) — a hostile push can't widen the app's
@@ -2907,7 +2907,7 @@ mod tests {
         );
     }
 
-    /// M2 lows: reserved ranges are refused even when advertised, and
+    /// Reserved ranges are refused even when advertised, and
     /// the stored list caps at 4 entries.
     #[test]
     fn internal_dns_filter_refuses_reserved_and_caps_at_four() {
@@ -2941,7 +2941,7 @@ mod tests {
     /// no query in flight) passes the batch through untouched; a
     /// registered query claims exactly its reply and the batch keeps the
     /// rest. This pins the BEHAVIOUR (and kills an inverted-idle
-    /// mutant); the M5 early return itself is a pure optimisation with
+    /// mutant); the early return itself is a pure optimisation with
     /// no observable here.
     #[cfg(feature = "dns")]
     #[test]
