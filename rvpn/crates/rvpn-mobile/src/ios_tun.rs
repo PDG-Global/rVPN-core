@@ -1162,14 +1162,6 @@ impl IosTunClient {
         self.sessions.values().any(|s| s.is_started())
     }
 
-    /// The client was started at least once and every session has
-    /// since stopped: only then does a create that reuses it get a
-    /// fresh runtime state. A created-but-never-started client keeps
-    /// any physical-DNS report delivered between create and start.
-    pub(crate) fn was_started_then_stopped(&self) -> bool {
-        self.ever_started.load(std::sync::atomic::Ordering::SeqCst) && !self.any_session_running()
-    }
-
     /// Test-only: mark the client as having run a session that then
     /// stopped (drives the create-path reset without a live loop).
     #[cfg(test)]

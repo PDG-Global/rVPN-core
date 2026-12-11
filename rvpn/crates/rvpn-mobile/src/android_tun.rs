@@ -810,21 +810,14 @@ impl AndroidTunClient {
         self.sessions.values().any(|s| s.is_started())
     }
 
-    /// The client was started at least once and every session has
-    /// since stopped: only then does a create that reuses it get a
-    /// fresh runtime state. A created-but-never-started client keeps
-    /// any physical-DNS report delivered between create and start.
-    // Only referenced from android_tun_ffi (Android target), like its
-    // sibling above.
-    #[allow(dead_code)]
-    pub(crate) fn was_started_then_stopped(&self) -> bool {
-        self.ever_started.load(std::sync::atomic::Ordering::SeqCst) && !self.any_session_running()
-    }
-
     /// Consume the started-then-stopped state: true once per
     /// stop→start cycle, so the create path resets the runtime state
     /// exactly once and a report delivered after that reset survives
-    /// the second create rvpnStart issues.
+    /// the second create rvpnStart issues. A created-but-never-started
+    /// client keeps any report delivered between create and start.
+    // Only referenced from android_tun_ffi (Android target), like its
+    // sibling above.
+    #[allow(dead_code)]
     pub(crate) fn take_started_then_stopped(&self) -> bool {
         self.ever_started
             .swap(false, std::sync::atomic::Ordering::SeqCst)
