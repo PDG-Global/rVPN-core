@@ -162,6 +162,17 @@ impl DnsResolver {
 
         // Try custom nameservers first (direct UDP, bypasses system resolver)
         let nameservers = self.nameservers();
+        // High (option B review): the no-fallback guard must run even
+        // with an EMPTY list — "no physical DNS reported" means fail,
+        // not getaddrinfo (which loops back into our own proxy while
+        // capture is live on Apple).
+        if nameservers.is_empty() && self.no_system_fallback() {
+            self.store_failure(host).await;
+            return Err(anyhow::anyhow!(
+                "DNS lookup failed for {}: no DNS servers and no fallback allowed",
+                host
+            ));
+        }
         if !nameservers.is_empty() {
             for ns in &nameservers {
                 match query_nameserver_udp(*ns, host).await {
@@ -198,12 +209,12 @@ impl DnsResolver {
                 }
             }
             if self.no_system_fallback() {
-                // Custom dnsMode: a dead user resolver must surface as
-                // failure, never as a silent switch to built-in or
-                // system resolvers.
+                // Custom dnsMode: a dead restricted resolver must
+                // surface as failure, never as a silent switch to
+                // built-in or system resolvers.
                 self.store_failure(host).await;
                 return Err(anyhow::anyhow!(
-                    "DNS lookup failed for {}: user resolvers down and no fallback allowed",
+                    "DNS lookup failed for {}: restricted resolvers down and no fallback allowed",
                     host
                 ));
             }
@@ -442,6 +453,33 @@ impl DnsResolver {
 /// Send a DNS A query via UDP to a specific nameserver and parse the response.
 /// Returns the resolved IPv4 addresses and the minimum TTL from the A records.
 /// Retries up to 2 times on timeout to handle brief packet loss on congested networks.
+/// Does the reply's first question echo the asked name (case- and
+/// root-dot-insensitive)?
+fn response_question_matches(response: &[u8], domain: &str) -> bool {
+    if response.len() < 12 {
+        return false;
+    }
+    let qdcount = u16::from_be_bytes([response[4], response[5]]) as usize;
+    if qdcount == 0 {
+        return false;
+    }
+    let mut pos = 12usize;
+    let mut name = String::new();
+    while pos < response.len() && response[pos] != 0 {
+        let len = response[pos] as usize;
+        pos += 1;
+        if len & 0xC0 == 0xC0 || pos + len > response.len() {
+            return false; // a pointer or a truncated label is not a plain echo
+        }
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(&String::from_utf8_lossy(&response[pos..pos + len]));
+        pos += len;
+    }
+    name.eq_ignore_ascii_case(domain.trim_end_matches('.'))
+}
+
 async fn query_nameserver_udp(
     nameserver: SocketAddr,
     domain: &str,
@@ -457,24 +495,46 @@ async fn query_nameserver_udp(
             tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
         }
 
-        let socket = UdpSocket::bind("0.0.0.0:0").await?;
+        // Bind per address family: a v6 server cannot be reached from a
+        // v4-only socket (IPv6-only cellular has no v4 route at all).
+        let bind_addr: SocketAddr = if nameserver.is_ipv6() {
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+        };
+        let socket = match UdpSocket::bind(bind_addr).await {
+            Ok(socket) => socket,
+            Err(e) => {
+                last_error = Some(format!("bind failed: {}", e));
+                continue;
+            }
+        };
+        // Connect, so the kernel pins the reply's source to the server
+        // we asked — an unconnected socket would accept a datagram
+        // from anywhere with a matching 16-bit TXID.
+        if let Err(e) = socket.connect(nameserver).await {
+            last_error = Some(format!("connect failed: {}", e));
+            continue;
+        }
         let txid = DNS_TXID.fetch_add(1, Ordering::Relaxed);
         let query = build_dns_query_packet(domain, txid);
 
-        if let Err(e) = socket.send_to(&query, nameserver).await {
+        if let Err(e) = socket.send(&query).await {
             last_error = Some(format!("send failed: {}", e));
             continue;
         }
 
         let mut buf = [0u8; 512];
-        match tokio::time::timeout(
-            Duration::from_secs(TIMEOUT_SECS),
-            socket.recv_from(&mut buf),
-        )
-        .await
-        {
-            Ok(Ok((len, _))) => {
+        match tokio::time::timeout(Duration::from_secs(TIMEOUT_SECS), socket.recv(&mut buf)).await {
+            Ok(Ok(len)) => {
                 let response = &buf[..len];
+                // The question must echo the name we asked — a stray or
+                // spoofed reply with a matching TXID but a different
+                // question is not an answer to our query.
+                if !response_question_matches(response, domain) {
+                    last_error = Some("reply question mismatch".to_string());
+                    continue;
+                }
                 return parse_dns_a_response(response, txid);
             }
             Ok(Err(e)) => last_error = Some(format!("recv error: {}", e)),

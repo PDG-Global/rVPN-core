@@ -95,7 +95,8 @@ fn main() {
         identity_key_path: identity,
         prekey_bundle_path: bundle,
         dns_servers: vec![],
-        dns_mode: None,        physical_dns_servers: vec![],
+        dns_mode: None,
+        physical_dns_servers: vec![],
 
         bypass_networks: vec![],
         mtu: 1420,

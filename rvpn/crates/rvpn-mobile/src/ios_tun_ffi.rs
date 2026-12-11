@@ -178,6 +178,41 @@ pub extern "C" fn rvpn_tun_dns_custom_fell_back() -> c_int {
     }
 }
 
+/// Update the physical network's DNS servers while the tunnel is
+/// running (option B, #79): the app calls this from its path/network
+/// monitor when the interface or DHCP DNS changes (Wi-Fi to cellular
+/// handover). `servers_json` is a JSON array of IP literals with
+/// optional port (same shape as the config's physicalDnsServers).
+/// Returns 0 on success (including "no DNS proxy running" — the next
+/// start takes the config value), -1 on a malformed argument.
+#[no_mangle]
+pub extern "C" fn rvpn_tun_update_physical_dns(servers_json: *const c_char) -> c_int {
+    if servers_json.is_null() {
+        set_last_error("servers_json is null");
+        return -1;
+    }
+    let json_str = unsafe {
+        match std::ffi::CStr::from_ptr(servers_json).to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                set_last_error("servers_json is not valid UTF-8");
+                return -1;
+            }
+        }
+    };
+    let raw: Vec<String> = match serde_json::from_str(json_str) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(&format!("servers_json is not a string array: {e}"));
+            return -1;
+        }
+    };
+    crate::dns_server::update_physical_dns_runtime(
+        crate::dns_server::DnsServer::parse_physical_dns_servers(&raw),
+    );
+    0
+}
+
 // ============================================================================
 // Core Runtime Functions
 // ============================================================================
@@ -278,6 +313,13 @@ pub extern "C" fn rvpn_network_changed(has_internet: c_int) -> c_int {
     //   forcing reconnect while offline just wastes battery.
     // - When we regain internet (or switch interface), we want to use the
     //   new path immediately.
+    // Fail closed on a network move (option B, Maya's review): the
+    // physical DNS list belongs to the OLD network — on the new one
+    // the same private address can be a different host, and a stale
+    // router address would get clear-text bypass lookups. Clear it;
+    // the app reports the new network's DNS via
+    // rvpn_tun_update_physical_dns from its path monitor.
+    crate::dns_server::update_physical_dns_runtime(vec![]);
     if has_internet == 1 {
         if let Some(client) = TUN_CLIENT.lock().unwrap().as_ref() {
             client.request_reconnect();

@@ -217,6 +217,12 @@ pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnNetworkChanged(
     // request_reconnect() during a real outage would just waste attempts.
     // When we regain internet (or switch WiFi↔5G/roam networks) we want
     // the tunnel to drop its half-dead socket and start fresh.
+    // Fail closed on a network move (option B, Maya's review): the
+    // physical DNS list belongs to the OLD network — on the new one
+    // the same private address can be a different host. Clear it;
+    // Kotlin reports the new underlying network's DNS via
+    // rvpnUpdatePhysicalDns from onLinkPropertiesChanged.
+    crate::dns_server::update_physical_dns_runtime(vec![]);
     if has_internet == 1 {
         if let Some(client) = TUN_CLIENT.lock().clone() {
             client.request_reconnect();
@@ -386,6 +392,38 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnWriteStringTo
 // ============================================================================
 
 #[cfg(target_os = "android")]
+/// Update the physical network's DNS servers while the tunnel runs
+/// (option B, #79): Kotlin calls this from onLinkPropertiesChanged of
+/// the UNDERLYING network (never the VPN network) with a JSON array of
+/// IP literals, optional port.
+/// Returns 0 on success (including "no DNS proxy running"), -1 on a
+/// malformed argument.
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnUpdatePhysicalDns(
+    env_ptr: *mut jni_sys::JNIEnv,
+    _class: jclass,
+    servers_json: jstring,
+) -> c_int {
+    let json_str = match jstring_to_rust(env_ptr, servers_json) {
+        Some(s) => s,
+        None => {
+            set_last_error("Invalid JNI string");
+            return ERROR_INVALID_CONFIG;
+        }
+    };
+    let raw: Vec<String> = match serde_json::from_str(&json_str) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(&format!("servers_json is not a string array: {e}"));
+            return ERROR_INVALID_CONFIG;
+        }
+    };
+    crate::dns_server::update_physical_dns_runtime(
+        crate::dns_server::DnsServer::parse_physical_dns_servers(&raw),
+    );
+    0
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnStart(
     env_ptr: *mut jni_sys::JNIEnv,

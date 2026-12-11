@@ -103,7 +103,40 @@ pub struct DnsServer {
     /// (interface/DHCP; Android: the underlying network's link
     /// properties, never the VPN network's). Used for bypass lookups
     /// in custom mode (option B). None until the platform reports.
-    physical_dns: Option<Vec<SocketAddr>>,
+    /// Locked so the platform can update it at runtime (a Wi-Fi to
+    /// cellular handover changes the physical DNS) — MED (review).
+    physical_dns: std::sync::RwLock<Option<Vec<SocketAddr>>>,
+}
+
+/// Weak handle to the running DNS server, so the FFI's
+/// network-change update reaches it without the platform holding a
+/// reference (the server owns its own lifetime via run()).
+static RUNNING_DNS_SERVER: std::sync::RwLock<Option<std::sync::Weak<DnsServer>>> =
+    std::sync::RwLock::new(None);
+
+fn publish_dns_server(server: &Arc<DnsServer>) {
+    let mut slot = RUNNING_DNS_SERVER
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Some(Arc::downgrade(server));
+}
+
+/// Update the physical network's DNS servers on the running server
+/// (option B, MED review): called from the FFI when the platform's
+/// network changes (Android onLinkPropertiesChanged of the underlying
+/// network; Apple's path/network monitor). No running server, or one
+/// already destroyed, is a no-op success — the next start takes the
+/// config value.
+pub fn update_physical_dns_runtime(servers: Vec<SocketAddr>) {
+    let server = RUNNING_DNS_SERVER
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .and_then(|weak| weak.upgrade());
+    if let Some(server) = server {
+        info!("physical DNS updated at runtime: {servers:?}");
+        server.set_physical_dns(servers);
+    }
 }
 
 impl DnsServer {
@@ -132,7 +165,7 @@ impl DnsServer {
             server_hostnames: Vec::new(),
             custom_dns: None,
             custom_exit_uplink: None,
-            physical_dns: None,
+            physical_dns: std::sync::RwLock::new(None),
         }
     }
 
@@ -154,7 +187,7 @@ impl DnsServer {
             server_hostnames: Vec::new(),
             custom_dns: None,
             custom_exit_uplink: None,
-            physical_dns: None,
+            physical_dns: std::sync::RwLock::new(None),
         }
     }
 
@@ -192,7 +225,7 @@ impl DnsServer {
             server_hostnames: Vec::new(),
             custom_dns: None,
             custom_exit_uplink: None,
-            physical_dns: None,
+            physical_dns: std::sync::RwLock::new(None),
         }
     }
 
@@ -231,15 +264,44 @@ impl DnsServer {
     /// the physical interface, with no built-in or system fallback.
     /// An empty list means "none found" — bypass lookups then fail
     /// (the caller SERVFAILs). Server mode ignores this list.
-    pub fn set_physical_dns(&mut self, servers: Vec<SocketAddr>) {
+    /// Runtime-updatable: takes &self behind the lock, so the FFI's
+    /// network-change call (rvpn_tun_update_physical_dns) can replace
+    /// the list while the server is running.
+    pub fn set_physical_dns(&self, mut servers: Vec<SocketAddr>) {
+        if let Ok(bind) = self.bind_addr.parse::<SocketAddr>() {
+            servers.retain(|addr| {
+                if *addr == bind {
+                    warn!("physical DNS entry {addr} is our own proxy bind address; ignoring it (self-loop guard)");
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         if self.custom_dns.is_some() {
             self.dns_resolver.restrict_to_dns_servers(servers.clone());
-            // The bypass forward path uses the same list: an empty
-            // list ("none found") makes every bypass lookup fail,
-            // which the caller answers SERVFAIL.
-            self.nameservers = servers.clone();
         }
-        self.physical_dns = Some(servers);
+        let mut physical = self
+            .physical_dns
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *physical = Some(servers);
+    }
+
+    /// The nameserver list for the bypass forward path: the physical
+    /// list in custom mode (empty when the platform reported none —
+    /// every bypass lookup then fails and the caller SERVFAILs), the
+    /// configured defaults in server mode.
+    fn bypass_nameservers(&self) -> Vec<SocketAddr> {
+        if self.custom_dns.is_some() {
+            return self
+                .physical_dns
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+                .unwrap_or_default();
+        }
+        self.nameservers.clone()
     }
 
     /// Parse physical-DNS entries from config: bare IPv4/IPv6 literals
@@ -247,21 +309,59 @@ impl DnsServer {
     /// expected here — the local network's DNS is usually the router —
     /// so, unlike custom resolvers, these are NOT F2-filtered.
     pub(crate) fn parse_physical_dns_servers(raw: &[String]) -> Vec<SocketAddr> {
-        raw.iter()
-            .filter_map(|entry| {
-                let entry = entry.trim();
-                if entry.is_empty() {
-                    return None;
-                }
-                if let Ok(addr) = entry.parse::<SocketAddr>() {
-                    return Some(addr);
-                }
+        let mut out: Vec<SocketAddr> = Vec::new();
+        for entry in raw {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            // Self-loop guard (Maya's amplification probe: a physical
+            // "resolver" pointing back at our own proxy re-entered
+            // 8,877 times in 4s, each hop spawning a task). The proxy
+            // binds loopback; connect() treats the unspecified address
+            // as localhost; broadcast/multicast can never be a DNS
+            // server. All refused here.
+            let self_loop = |addr: &SocketAddr| {
+                addr.ip().is_loopback()
+                    || addr.ip().is_unspecified()
+                    || addr.ip().is_multicast()
+                    || addr.ip() == IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
+            };
+            let parsed = if let Ok(addr) = entry.parse::<SocketAddr>() {
+                // A scoped link-local literal (fe80::1%en0) does not
+                // parse here — it is dropped with the warn below; v6
+                // link-local without a scope cannot be reached anyway.
+                Some(addr)
+            } else {
                 entry
                     .parse::<IpAddr>()
                     .ok()
                     .map(|ip| SocketAddr::new(ip, 53))
-            })
-            .collect()
+            };
+            match parsed {
+                Some(addr) if addr.port() == 0 => {
+                    warn!("physical DNS entry {entry:?} has port 0; ignoring it");
+                }
+                Some(addr) if self_loop(&addr) => {
+                    warn!(
+                        "physical DNS entry {entry:?} is loopback/unspecified/broadcast/multicast; ignoring it (self-loop guard)"
+                    );
+                }
+                Some(addr) => {
+                    if !out.contains(&addr) {
+                        out.push(addr);
+                    }
+                }
+                None => {
+                    warn!("physical DNS entry {entry:?} is not an IP literal; ignoring it");
+                }
+            }
+            if out.len() >= 4 {
+                warn!("physical DNS list capped at 4 servers; ignoring the rest");
+                break;
+            }
+        }
+        out
     }
 
     /// Pick the exit for a tunneled domain: the router's choice, or `None`
@@ -334,9 +434,13 @@ impl DnsServer {
         // lookup (while capture is live on Apple that loops back into
         // our own proxy). The restriction is applied here and again on
         // every set_physical_dns update, whichever order they arrive.
-        if let Some(physical) = self.physical_dns.clone() {
-            self.dns_resolver.restrict_to_dns_servers(physical.clone());
-            self.nameservers = physical;
+        let physical = self
+            .physical_dns
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(physical) = physical {
+            self.dns_resolver.restrict_to_dns_servers(physical);
         }
         self.custom_dns = Some(client);
     }
@@ -443,9 +547,29 @@ impl DnsServer {
         expected_id: u16,
         expected_query: Option<&Query>,
     ) -> Result<Vec<u8>> {
-        for ns in &self.nameservers {
-            match Self::query_nameserver_udp_raw(*ns, query_bytes, expected_id, expected_query)
-                .await
+        let nameservers = self.bypass_nameservers();
+        // Maya's timing probe (review): a dead resolver costs 3x3s plus
+        // backoff (~9.6s) per attempt chain — over the 5s connect
+        // budget and, with up to 4 servers, minutes in total. Custom
+        // mode therefore makes ONE tightly-capped attempt per resolver
+        // (well under 5s for the worst-case 4-server list); server
+        // mode keeps the loss-tolerant 3x3s retries.
+        let custom = self.custom_dns.is_some();
+        let (retries, timeout) = if custom {
+            (0, std::time::Duration::from_millis(1200))
+        } else {
+            (2, std::time::Duration::from_secs(3))
+        };
+        for ns in &nameservers {
+            match Self::query_nameserver_udp_raw(
+                *ns,
+                query_bytes,
+                expected_id,
+                expected_query,
+                retries,
+                timeout,
+            )
+            .await
             {
                 Ok(response_bytes) => return Ok(response_bytes),
                 Err(_) => continue,
@@ -700,6 +824,7 @@ impl DnsServer {
     where
         F: FnOnce(SocketAddr) + Send,
     {
+        publish_dns_server(&self);
         let bind_addr: SocketAddr = self.bind_addr.parse().context("Invalid bind address")?;
 
         // Try to bind to the address - if primary port fails, try fallback ports
@@ -1190,9 +1315,23 @@ impl DnsServer {
         let expected_query = request.queries.first();
 
         // Try each nameserver in order
-        for ns in &self.nameservers {
-            match Self::query_nameserver_udp_raw(*ns, &query_bytes, expected_id, expected_query)
-                .await
+        let nameservers = self.bypass_nameservers();
+        let custom = self.custom_dns.is_some();
+        let (retries, timeout) = if custom {
+            (0, std::time::Duration::from_millis(1200))
+        } else {
+            (2, std::time::Duration::from_secs(3))
+        };
+        for ns in &nameservers {
+            match Self::query_nameserver_udp_raw(
+                *ns,
+                &query_bytes,
+                expected_id,
+                expected_query,
+                retries,
+                timeout,
+            )
+            .await
             {
                 Ok(response_bytes) => match Message::from_vec(&response_bytes) {
                     Ok(response) => {
@@ -1234,8 +1373,7 @@ impl DnsServer {
     /// a racing off-path spoof, are dropped and the wait continues within the
     /// same per-attempt timeout.
     /// One capped attempt against one nameserver (the retry loop in
-    /// `query_nameserver_udp_raw` calls this with its 3 s window; the
-    /// server-hostname path calls it with a tighter per-resolver cap).
+    /// `query_nameserver_udp_raw` calls this with its 3 s window).
     async fn query_nameserver_udp_once(
         nameserver: SocketAddr,
         query: &[u8],
@@ -1243,7 +1381,14 @@ impl DnsServer {
         expected_query: Option<&Query>,
         timeout: std::time::Duration,
     ) -> Result<Vec<u8>> {
-        let socket = UdpSocket::bind("0.0.0.0:0")
+        // Bind per address family: a v6 server cannot be reached from
+        // a v4-only socket (IPv6-only cellular has no v4 route at all).
+        let bind_addr: SocketAddr = if nameserver.is_ipv6() {
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+        };
+        let socket = UdpSocket::bind(bind_addr)
             .await
             .context("Failed to bind UDP socket for DNS forward")?;
 
@@ -1317,12 +1462,11 @@ impl DnsServer {
         query: &[u8],
         expected_id: u16,
         expected_query: Option<&Query>,
+        max_retries: usize,
+        timeout: std::time::Duration,
     ) -> Result<Vec<u8>> {
-        const MAX_RETRIES: usize = 2;
-        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
         let mut last_error = None;
-        for attempt in 0..=MAX_RETRIES {
+        for attempt in 0..=max_retries {
             if attempt > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(200 * attempt as u64)).await;
             }
@@ -1331,7 +1475,7 @@ impl DnsServer {
                 query,
                 expected_id,
                 expected_query,
-                TIMEOUT,
+                timeout,
             )
             .await
             {
@@ -1343,7 +1487,7 @@ impl DnsServer {
         Err(anyhow::anyhow!(
             "Nameserver {} failed after {} attempts — last: {}",
             nameserver,
-            MAX_RETRIES + 1,
+            max_retries + 1,
             last_error.unwrap_or_else(|| "unknown".to_string())
         ))
     }
@@ -2067,7 +2211,14 @@ mod tests {
         let expected_query = parsed.queries[0].clone();
 
         let response_bytes =
-            DnsServer::query_nameserver_udp_raw(ns, &query_bytes, 0x4242, Some(&expected_query))
+            DnsServer::query_nameserver_udp_raw(
+                ns,
+                &query_bytes,
+                0x4242,
+                Some(&expected_query),
+                2,
+                std::time::Duration::from_secs(3),
+            )
                 .await
                 .unwrap();
         let response = Message::from_vec(&response_bytes).unwrap();
@@ -3066,13 +3217,6 @@ mod tests {
         assert!(!server.dns_resolver.no_system_fallback());
     }
 
-    /// Loopback (dead) resolver endpoint used to make UDP forwards
-    /// fail deterministically in tests.
-    const LAST_RESORT_NAMESERVERS_FOR_TEST: &[SocketAddr] = &[
-        SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
-        SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
-    ];
-
     /// Counting variant of spawn_fake_nameserver: returns the bind
     /// address and a query counter.
     async fn spawn_counting_fake_nameserver(
@@ -3254,4 +3398,150 @@ mod tests {
             "the cached answer needs no new query"
         );
     }
+
+
+
+    /// #79 High (review): an empty physical list in custom mode must
+    /// fail with NO system lookup — "none reported" is not a license
+    /// for getaddrinfo (which loops back into our own proxy on Apple).
+    #[tokio::test]
+    async fn custom_mode_empty_physical_list_fails_fast() {
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        server.set_physical_dns(vec![]);
+        assert!(server.dns_resolver.no_system_fallback());
+        assert!(server.dns_resolver.nameservers().is_empty());
+
+        // Decision lookup: fails, fast (no resolver to wait on).
+        let t0 = std::time::Instant::now();
+        let ips = server
+            .split_tunnel
+            .read()
+            .await
+            .resolve_host_to_ips("decision.example.com")
+            .await;
+        assert!(ips.is_none(), "an empty physical list must fail");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+
+        // Bypass-name query: SERVFAIL, no system fallback.
+        let name = Name::from_ascii("decision.example.com").unwrap();
+        let mut request = Message::new(0x9401, MessageType::Query, OpCode::Query);
+        request.add_query(Query::query(name.clone(), RecordType::A));
+        let response = server.resolve_local(&request, &name, RecordType::A).await;
+        assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+        assert!(response.answers.is_empty());
+    }
+
+    /// #79 MED (review): the physical list is replaceable at runtime —
+    /// the next lookup uses the new server (a network handover must not
+    /// need a VPN restart).
+    #[tokio::test]
+    async fn physical_dns_runtime_update_takes_effect() {
+        let mut answers_a: std::collections::HashMap<String, Ipv4Addr> =
+            std::collections::HashMap::new();
+        answers_a.insert("move-a.example.com".to_string(), Ipv4Addr::new(198, 51, 100, 7));
+        let (ns_a, queries_a) = spawn_counting_fake_nameserver(answers_a).await;
+        let mut answers_b: std::collections::HashMap<String, Ipv4Addr> =
+            std::collections::HashMap::new();
+        answers_b.insert("move-b.example.com".to_string(), Ipv4Addr::new(203, 0, 113, 9));
+        let (ns_b, queries_b) = spawn_counting_fake_nameserver(answers_b).await;
+
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        server.set_physical_dns(vec![ns_a]);
+        let ips = server
+            .split_tunnel
+            .read()
+            .await
+            .resolve_host_to_ips("move-a.example.com")
+            .await;
+        assert_eq!(
+            ips,
+            Some(vec![std::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))])
+        );
+
+        // Handover: the list is replaced; the next lookup goes to the
+        // new server only.
+        server.set_physical_dns(vec![ns_b]);
+        let before_a = queries_a.load(std::sync::atomic::Ordering::SeqCst);
+        let ips = server
+            .split_tunnel
+            .read()
+            .await
+            .resolve_host_to_ips("move-b.example.com")
+            .await;
+        assert_eq!(
+            ips,
+            Some(vec![std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))]),
+            "the new physical server answers after the update"
+        );
+        assert_eq!(queries_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            queries_a.load(std::sync::atomic::Ordering::SeqCst),
+            before_a,
+            "the old server gets nothing after the update"
+        );
+    }
+
+    /// #79 MED (Maya's timing probe): a dead physical resolver must
+    /// cost well under the 5s connect budget in custom mode — one
+    /// tightly-capped attempt per resolver, no 3x3s retry chain.
+    #[tokio::test]
+    async fn custom_mode_dead_physical_resolver_fails_well_under_budget() {
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        server.set_physical_dns(vec![
+            SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 53),
+            SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 53),
+        ]);
+        let name = Name::from_ascii("dead.example.com").unwrap();
+        let mut request = Message::new(0x9402, MessageType::Query, OpCode::Query);
+        request.add_query(Query::query(name.clone(), RecordType::A));
+        let t0 = std::time::Instant::now();
+        let response = server.resolve_local(&request, &name, RecordType::A).await;
+        let elapsed = t0.elapsed();
+        assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "two dead resolvers must cost well under the connect budget: {elapsed:?}"
+        );
+    }
+
+    /// #79 (Maya's self-loop probe): the physical-DNS parser refuses
+    /// loopback (our own proxy), unspecified, broadcast, multicast,
+    /// port 0 and garbage; it dedups and caps at 4.
+    #[test]
+    fn physical_dns_parser_refuses_self_loop_and_bad_entries() {
+        let parsed = DnsServer::parse_physical_dns_servers(&[
+            "127.0.0.1:15353".to_owned(),       // our own proxy (iOS)
+            "127.0.0.1".to_owned(),             // loopback
+            "0.0.0.0".to_owned(),               // unspecified (connect treats as localhost)
+            "255.255.255.255".to_owned(),       // broadcast
+            "224.0.0.251".to_owned(),           // multicast
+            "::1".to_owned(),                   // v6 loopback
+            "192.168.1.1:0".to_owned(),         // port 0
+            "not-an-ip".to_owned(),             // garbage
+            "fe80::1%en0".to_owned(),           // scoped link-local (unparseable)
+            "192.168.1.1".to_owned(),           // good
+            "192.168.1.1".to_owned(),           // dupe
+            "10.0.0.1".to_owned(),              // good
+            "10.0.0.2".to_owned(),              // good
+            "10.0.0.3".to_owned(),              // good (4th)
+            "10.0.0.4".to_owned(),              // over the cap
+        ]);
+        assert_eq!(
+            parsed,
+            vec![
+                SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 53),
+                SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 53),
+                SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 53),
+                SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)), 53),
+            ],
+            "exactly the good entries, deduped, capped at 4"
+        );
+    }
+
 }
