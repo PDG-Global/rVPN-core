@@ -715,11 +715,6 @@ const ERROR_IDENTITY_MISMATCH: c_int = -20;
 /// The `config_json` pointer must be a valid null-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn rvpn_tun_create(config_json: *const c_char) -> c_int {
-    // A new session must not inherit the last session's runtime
-    // physical-DNS report or tunnel context (the process statics
-    // survive stop/start). Done at CREATE so a path-monitor update
-    // arriving before start survives to publish.
-    crate::dns_server::reset_physical_dns_runtime();
     // Initialize tracing if not already done (Swift may call rvpn_tun_create directly
     // without calling rvpn_initialize first)
     init_tracing();
@@ -772,6 +767,14 @@ pub unsafe extern "C" fn rvpn_tun_create(config_json: *const c_char) -> c_int {
             return SUCCESS; // Already created, not an error
         }
     }
+
+    // A new session must not inherit the last session's runtime
+    // physical-DNS report or tunnel context (the process statics
+    // survive stop/start). Reset AFTER the already-created check: a
+    // repeat create must not wipe the running session's state. Done at
+    // CREATE so a path-monitor update arriving before start survives
+    // to publish.
+    crate::dns_server::reset_physical_dns_runtime();
 
     // Claim creation lock to prevent duplicate clients during iOS double-startTunnel race.
     // iOS can call startTunnel() twice within microseconds. Without this guard,
@@ -2420,7 +2423,7 @@ mod apple_dns_wiring_tests {
         std::fs::write(&bundle_path, serde_json::to_string(&bundle).unwrap()).unwrap();
         let bundle_path = bundle_path.to_string_lossy().into_owned();
         let host = "dead-dns.invalid";
-        let persisted = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
+        let persisted = std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 4, 4));
         crate::ffi::store_last_server_ip(&ik_path, host, persisted);
 
         let mk = |server_address: &str| TunConfig {

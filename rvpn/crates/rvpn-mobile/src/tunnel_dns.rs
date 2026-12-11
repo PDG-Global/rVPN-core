@@ -119,7 +119,7 @@ impl DnsDemux {
     /// the user's custom order is restored on every new VirtualIp).
     /// Whether any query is outstanding. The inbound hot path checks
     /// this before walking a batch (server mode never registers, so the
-    /// walk must stay free there — review).
+    /// walk must stay free there).
     pub fn is_idle(&self) -> bool {
         self.inner
             .lock()
@@ -173,7 +173,7 @@ impl DnsDemux {
         if src_port != 53 {
             return false;
         }
-        // Exact 4-tuple match (review, restored): both platforms'
+        // Exact 4-tuple match (restored): both platforms'
         // downlinks rewrite the destination back to the PRIMARY tunnel
         // IP before this call, so an exit-routed reply already matches
         // the registration keyed on it. The dst check stays as defence
@@ -425,7 +425,7 @@ impl TunnelDnsClient {
                     match e.downcast_ref::<QueryFailure>() {
                         // A server-sent status answered, or a LOCAL
                         // condition (port-draw exhaustion, uplink down,
-                        // pre-connect): move on, no mark (review L1 —
+                        // pre-connect): move on, no mark (L1 —
                         // non-query failures must not demote a healthy
                         // resolver).
                         Some(QueryFailure::Refused)
@@ -532,7 +532,7 @@ impl TunnelDnsClient {
         let key = (resolver, src_ip, src_port);
         // Deregister on EVERY exit — success, deadline, error AND
         // cancellation of this future — so a late reply flows to Swift
-        // as an ordinary packet (review pin).
+        // as an ordinary packet (pin).
         let _guard = RegistrationGuard {
             demux: &self.demux,
             key,
@@ -665,7 +665,7 @@ pub enum QueryFailure {
     Refused,
     ServFail,
     /// Uplink injection failed (tunnel down): a LOCAL condition, not a
-    /// resolver verdict — never marks the resolver dead (review).
+    /// resolver verdict — never marks the resolver dead.
     Injection,
     /// No tunnel IP assigned yet: pre-connect, never marks.
     NotReady,
@@ -693,7 +693,7 @@ impl std::error::Error for QueryFailure {}
 /// Only records whose owner is the queried name or on its CNAME chain
 /// count (stray answers are not answers).
 /// (address, its TTL) pairs; the caller learns the route map with the
-/// ANSWER's TTL, not a fixed one (review).
+/// ANSWER's TTL, not a fixed one.
 fn chain_filter(queried: &Name, answers: &[hickory_proto::rr::Record]) -> Vec<(IpAddr, u32)> {
     let mut allowed: Vec<Name> = vec![queried.clone()];
     loop {
@@ -840,7 +840,7 @@ mod tests {
         build_udp4_packet(src, dst, 53, dst_port, &m.to_bytes().unwrap())
     }
 
-    /// review 4-tuple rule: only the exact in-flight (resolver, tun_ip,
+    /// 4-tuple rule: only the exact in-flight (resolver, tun_ip,
     /// ephemeral) match diverts; a packet from the same resolver:53 to a
     /// DIFFERENT destination (wrong tun IP or wrong port) passes through
     /// to Swift untouched. (The downlinks rewrite an exit-routed reply's
@@ -872,7 +872,7 @@ mod tests {
         assert!(!d.try_divert(&p));
     }
 
-    /// review cleanup pin: once the registration is gone, a late reply
+    /// cleanup pin: once the registration is gone, a late reply
     /// is NOT diverted — it flows to Swift as an ordinary packet.
     #[test]
     fn late_reply_after_deregistration_flows_to_swift() {
@@ -1445,7 +1445,7 @@ mod tests {
         );
     }
 
-    /// L1 (review): an uplink injection failure is a LOCAL condition —
+    /// L1: an uplink injection failure is a LOCAL condition —
     /// the lookup fails but the resolver is NOT marked dead, and the
     /// same holds before the tunnel IP is assigned.
     #[tokio::test]

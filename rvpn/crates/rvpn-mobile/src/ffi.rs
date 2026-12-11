@@ -34,15 +34,50 @@ fn is_public_ip(ip: &std::net::IpAddr) -> bool {
                 || v4.is_multicast()
                 || o[0] == 0
                 || (o[0] == 100 && (o[1] & 0xC0) == 64) // CGNAT 100.64/10
-                || o[0] >= 224)
+                || o[0] >= 224
+                // Benchmark testing 198.18.0.0/15 (RFC 2544/5180)
+                || (o[0] == 198 && (18..=19).contains(&o[1]))
+                // 192.0.0.0/24 (IANA special-purpose) and
+                // 192.0.2.0/24 (TEST-NET-1 documentation)
+                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+                // TEST-NET-2 / TEST-NET-3 (documentation)
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113))
         }
         std::net::IpAddr::V6(v6) => {
-            let s0 = v6.segments()[0];
+            let seg = v6.segments();
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (s0 & 0xfe00) == 0xfc00 // unique-local fc00::/7
-                || (s0 & 0xffc0) == 0xfe80) // link-local fe80::/10
+                || (seg[0] & 0xfe00) == 0xfc00 // unique-local fc00::/7
+                || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                // Documentation 2001:db8::/32
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                // Discard-only 100::/64 (RFC 6666)
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+                // Teredo 2001::/32
+                || (seg[0] == 0x2001 && seg[1] == 0)
+                // NAT64 (64:ff9b::/96) whose embedded v4 is not public
+                || (seg[0] == 0x0064
+                    && seg[1] == 0xff9b
+                    && seg[2] == 0
+                    && seg[3] == 0
+                    && seg[4] == 0
+                    && seg[5] == 0
+                    && !is_public_ip(&std::net::IpAddr::V4(std::net::Ipv4Addr::from([
+                        (seg[6] >> 8) as u8,
+                        (seg[6] & 0xff) as u8,
+                        (seg[7] >> 8) as u8,
+                        (seg[7] & 0xff) as u8,
+                    ]))))
+                // 6to4 (2002::/16) whose embedded v4 is not public
+                || (seg[0] == 0x2002
+                    && !is_public_ip(&std::net::IpAddr::V4(std::net::Ipv4Addr::from([
+                        (seg[1] >> 8) as u8,
+                        (seg[1] & 0xff) as u8,
+                        (seg[2] >> 8) as u8,
+                        (seg[2] & 0xff) as u8,
+                    ])))))
         }
     }
 }
@@ -68,6 +103,10 @@ pub fn load_last_server_ip(
 /// Persist the last-good IP for `host` (atomic tmp + rename, mode
 /// 0600). Non-public addresses are never written.
 pub fn store_last_server_ip(identity_key_path: &std::path::Path, host: &str, ip: std::net::IpAddr) {
+    // One shared tmp path must never race: several sessions can
+    // re-resolve after the same network change.
+    static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _hold = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !is_public_ip(&ip) {
         return;
     }
@@ -101,6 +140,13 @@ pub fn store_last_server_ip(identity_key_path: &std::path::Path, host: &str, ip:
             e
         );
         return;
+    }
+    // A leftover tmp file (after a crash) can exist with wider
+    // permissions: the open-time mode only applies on CREATE.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
     if let Err(e) = std::fs::rename(&tmp, &path) {
         warn!(
@@ -301,7 +347,7 @@ mod tests {
             None,
             "no file -> None"
         );
-        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 4, 4));
         super::store_last_server_ip(&key, host, ip);
         assert_eq!(
             super::load_last_server_ip(&key, host),
@@ -310,7 +356,7 @@ mod tests {
         );
         // A different host (an extra exit) neither reads nor overwrites it.
         assert_eq!(super::load_last_server_ip(&key, "exit.example.com"), None);
-        let exit_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 8));
+        let exit_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
         super::store_last_server_ip(&key, "exit.example.com", exit_ip);
         assert_eq!(super::load_last_server_ip(&key, host), Some(ip));
         assert_eq!(
@@ -330,5 +376,73 @@ mod tests {
             None,
             "corrupt file -> None"
         );
+    }
+
+    /// Non-public ranges are never persisted: private, loopback,
+    /// CGNAT, documentation, benchmark, NAT64 and 6to4 embeddings of
+    /// non-public v4s, and the v4-mapped-v6 forms of them.
+    #[test]
+    fn public_ip_filter_rejects_non_public_ranges() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let rejected: Vec<IpAddr> = vec![
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 0, 9)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            IpAddr::V6("100::1".parse().unwrap()),
+            IpAddr::V6("2001::1".parse().unwrap()),
+            // NAT64 / 6to4 wrapping a private or loopback v4.
+            IpAddr::V6("64:ff9b::c0a8:101".parse().unwrap()),
+            IpAddr::V6("2002:7f00:1::".parse().unwrap()),
+            // v4-mapped v6 of a private v4.
+            IpAddr::V6("::ffff:192.168.1.1".parse().unwrap()),
+            IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+        ];
+        for ip in &rejected {
+            assert!(!super::is_public_ip(ip), "{ip} must not persist");
+        }
+        let accepted: Vec<IpAddr> = vec![
+            IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4)),
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+        ];
+        for ip in &accepted {
+            assert!(super::is_public_ip(ip), "{ip} must persist");
+        }
+    }
+
+    /// Concurrent stores never lose entries: several sessions can
+    /// re-resolve after the same network change.
+    #[test]
+    fn concurrent_saved_ip_stores_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("identity.key");
+        let hosts: Vec<String> = (0..8).map(|i| format!("host{i}.example.com")).collect();
+        std::thread::scope(|scope| {
+            for (i, host) in hosts.iter().enumerate() {
+                let key = key.clone();
+                scope.spawn(move || {
+                    for _ in 0..5 {
+                        super::store_last_server_ip(
+                            &key,
+                            host,
+                            std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 4, (4 + i) as u8)),
+                        );
+                    }
+                });
+            }
+        });
+        for host in &hosts {
+            assert!(
+                super::load_last_server_ip(&key, host).is_some(),
+                "{host} must survive concurrent stores"
+            );
+        }
     }
 }

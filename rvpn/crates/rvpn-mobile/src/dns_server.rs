@@ -106,6 +106,13 @@ pub struct DnsServer {
     /// Locked so the platform can update it at runtime (a Wi-Fi to
     /// cellular handover changes the physical DNS).
     physical_dns: std::sync::RwLock<Option<Vec<SocketAddr>>>,
+    /// The self-loop-filtered form of the raw list, refreshed only
+    /// when the list or the tunnel context changes — not per query.
+    physical_dns_effective: std::sync::RwLock<Vec<SocketAddr>>,
+    /// The address the proxy actually bound (port-fallback aware):
+    /// the self-loop filter refuses local addresses on THIS port, so
+    /// a fallback bind is guarded too.
+    bound_addr: std::sync::RwLock<Option<SocketAddr>>,
     /// Option B stale list: on iOS a path change marks the physical
     /// list STALE — it must not be used (the old router's address can
     /// be a different host on the new network), but instead of failing
@@ -127,13 +134,18 @@ static RUNNING_DNS_SERVER: std::sync::RwLock<Option<std::sync::Weak<DnsServer>>>
 /// for a wildcard bind, any LOCAL interface address on the bind port
 /// (a query to it loops straight back into this proxy). Same host on
 /// another port stays valid (a local dnsmasq is legitimate).
-fn filter_physical_list(servers: &[SocketAddr], bind_addr: &str) -> Vec<SocketAddr> {
+fn filter_physical_list(
+    servers: &[SocketAddr],
+    bind_addr: &str,
+    bound_addr: Option<SocketAddr>,
+) -> Vec<SocketAddr> {
     let ctx = TUN_DNS_CONTEXT
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let tunnel_ip = ctx.0.map(|ip| ip.to_canonical());
     let internal: Vec<IpAddr> = ctx.1.iter().map(|ip| ip.to_canonical()).collect();
-    let bind = bind_addr.parse::<SocketAddr>().ok();
+    // The actual bound address (post port-fallback) wins when known.
+    let bind = bound_addr.or_else(|| bind_addr.parse::<SocketAddr>().ok());
     let local_ips: Vec<IpAddr> = match &bind {
         Some(b) if b.ip().to_canonical().is_unspecified() => local_interface_ips(),
         Some(b) => vec![b.ip()],
@@ -208,12 +220,24 @@ fn local_interface_ips() -> Vec<IpAddr> {
     Vec::new()
 }
 
-/// The latest physical-DNS report: an update that arrives before the
+/// The latest physical-DNS state: an update that arrives before the
 /// server publishes, or while no server runs, is NOT lost — publish
-/// applies it. Every read-modify-apply holds this lock, so a
-/// concurrent clear and update can never interleave.
-static PHYSICAL_DNS_LATEST: std::sync::RwLock<Option<Vec<SocketAddr>>> =
-    std::sync::RwLock::new(None);
+/// applies it. Staleness is part of the state, so a publish can never
+/// re-apply a list as fresh after a stale mark.
+/// Every read-modify-apply holds this lock, so a concurrent clear
+/// and update can never interleave.
+enum PhysicalDnsState {
+    /// No report (fresh session, or cleared with no list).
+    None,
+    /// A fresh physical-DNS list.
+    Fresh(Vec<SocketAddr>),
+    /// The reported list, but stale (the network changed): lookups
+    /// ride the tunnel until a fresh report arrives.
+    Stale(Vec<SocketAddr>),
+}
+
+static PHYSICAL_DNS_LATEST: std::sync::RwLock<PhysicalDnsState> =
+    std::sync::RwLock::new(PhysicalDnsState::None);
 
 /// Live tunnel addressing for the physical-DNS self-loop filter: the
 /// session publishes its tunnel IP and internal DNS servers when the
@@ -259,9 +283,15 @@ fn publish_dns_server(server: &Arc<DnsServer>) {
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     // A report newer than the config value wins (the app's path
-    // monitor may have run while the tunnel was down).
-    if let Some(servers) = &*latest {
-        server.set_physical_dns(servers.clone());
+    // monitor may have run while the tunnel was down). Staleness comes
+    // with the state: a publish never un-stales a newer stale mark.
+    match &*latest {
+        PhysicalDnsState::None => {}
+        PhysicalDnsState::Fresh(servers) => server.set_physical_dns(servers.clone()),
+        PhysicalDnsState::Stale(servers) => {
+            server.set_physical_dns(servers.clone());
+            server.mark_physical_dns_stale();
+        }
     }
 }
 
@@ -284,7 +314,7 @@ pub fn update_physical_dns_runtime(servers: Vec<SocketAddr>) {
     let mut latest = PHYSICAL_DNS_LATEST
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *latest = Some(servers.clone());
+    *latest = PhysicalDnsState::Fresh(servers.clone());
     info!("physical DNS updated at runtime: {servers:?}");
     // Applied under the write lock: a publish or another update cannot
     // interleave and overwrite this value with an older one.
@@ -302,7 +332,7 @@ pub fn reset_physical_dns_runtime() {
         let mut latest = PHYSICAL_DNS_LATEST
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *latest = None;
+        *latest = PhysicalDnsState::None;
     }
     let mut ctx = TUN_DNS_CONTEXT
         .write()
@@ -314,6 +344,20 @@ pub fn reset_physical_dns_runtime() {
 /// iOS calls this on a path change — bypass lookups fall back to the
 /// tunnel client instead of failing closed.
 pub fn mark_physical_dns_stale_runtime() {
+    // The write guard is held across the apply: an update/clear
+    // (which applies under the same guard) can never interleave and
+    // leave the forward path on a new list while the decision path
+    // stays stale, or vice versa.
+    let mut latest = PHYSICAL_DNS_LATEST
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Staleness is recorded under the lock too: a concurrent publish
+    // can never re-apply the list as fresh after this.
+    let current = std::mem::replace(&mut *latest, PhysicalDnsState::None);
+    *latest = match current {
+        PhysicalDnsState::Fresh(list) => PhysicalDnsState::Stale(list),
+        other => other,
+    };
     let server = RUNNING_DNS_SERVER
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -327,13 +371,13 @@ pub fn mark_physical_dns_stale_runtime() {
 
 /// Clear the physical network's DNS servers on a network change (fail
 /// closed): bypass lookups SERVFAIL until the platform reports the new
-/// network's servers. Sequence-numbered with the updates, so a clear
+/// network's servers. A clear and an update are ordered by the lock,
 /// never overrides an update that already landed for the new network.
 pub fn clear_physical_dns_runtime() {
     let mut latest = PHYSICAL_DNS_LATEST
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *latest = Some(Vec::new());
+    *latest = PhysicalDnsState::Fresh(Vec::new());
     info!(
         "physical DNS cleared (network changed); bypass lookups fail closed until the platform reports"
     );
@@ -367,6 +411,8 @@ impl DnsServer {
             custom_dns: None,
             custom_exit_uplink: None,
             physical_dns: std::sync::RwLock::new(None),
+            physical_dns_effective: std::sync::RwLock::new(Vec::new()),
+            bound_addr: std::sync::RwLock::new(None),
             physical_stale: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -390,6 +436,8 @@ impl DnsServer {
             custom_dns: None,
             custom_exit_uplink: None,
             physical_dns: std::sync::RwLock::new(None),
+            physical_dns_effective: std::sync::RwLock::new(Vec::new()),
+            bound_addr: std::sync::RwLock::new(None),
             physical_stale: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -429,6 +477,8 @@ impl DnsServer {
             custom_dns: None,
             custom_exit_uplink: None,
             physical_dns: std::sync::RwLock::new(None),
+            physical_dns_effective: std::sync::RwLock::new(Vec::new()),
+            bound_addr: std::sync::RwLock::new(None),
             physical_stale: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -475,16 +525,23 @@ impl DnsServer {
     /// listen socket) is applied at every use, so a tunnel address
     /// that appears after this call still filters out.
     pub fn set_physical_dns(&self, servers: Vec<SocketAddr>) {
-        let effective = filter_physical_list(&servers, &self.bind_addr);
-        if self.custom_dns.is_some() {
-            self.dns_resolver.restrict_to_dns_servers(effective);
-            self.dns_resolver.set_tunnel_fallback(None);
-        }
+        let effective = filter_physical_list(&servers, self.bind_addr(), self.bound_addr());
+        // Raw and filtered forms plus the restricted resolver move
+        // together under this lock, so a concurrent context publish
+        // (refresh_physical_filter) can never slip between them.
         {
             let mut physical = self
                 .physical_dns
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.custom_dns.is_some() {
+                self.dns_resolver.restrict_to_dns_servers(effective.clone());
+                self.dns_resolver.set_tunnel_fallback(None);
+            }
+            *self
+                .physical_dns_effective
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = effective;
             *physical = Some(servers);
         }
         // The list is in place before the stale flag clears: a lookup
@@ -504,14 +561,20 @@ impl DnsServer {
         if self.custom_dns.is_none() {
             return;
         }
+        // Serialized with set_physical_dns (same lock): no interleave
+        // can leave the restricted resolver on an older filtered list.
         let raw = self
             .physical_dns
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         if let Some(raw) = raw {
-            self.dns_resolver
-                .restrict_to_dns_servers(filter_physical_list(&raw, &self.bind_addr));
+            let effective = filter_physical_list(&raw, self.bind_addr(), self.bound_addr());
+            self.dns_resolver.restrict_to_dns_servers(effective.clone());
+            *self
+                .physical_dns_effective
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = effective;
         }
     }
 
@@ -567,13 +630,11 @@ impl DnsServer {
             {
                 return Vec::new(); // stale: never queried
             }
-            let raw = self
-                .physical_dns
+            return self
+                .physical_dns_effective
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
-                .unwrap_or_default();
-            return filter_physical_list(&raw, &self.bind_addr);
+                .clone();
         }
         self.nameservers.clone()
     }
@@ -751,6 +812,14 @@ impl DnsServer {
         &self.bind_addr
     }
 
+    /// The address the proxy actually bound, after any port fallback.
+    fn bound_addr(&self) -> Option<SocketAddr> {
+        *self
+            .bound_addr
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Resolve a raw DNS query packet and return the raw DNS response packet.
     ///
     /// This is the synchronous FFI entry point — the NEDNSProxyProvider extension
@@ -840,7 +909,22 @@ impl DnsServer {
         } else {
             (2, std::time::Duration::from_secs(3))
         };
+        // Custom mode is latency-critical: the whole loop must fit in
+        // 2.5s, and the last attempt only gets the remaining budget —
+        // 4 dead resolvers then never exceed 2.5s in total.
+        let custom_deadline =
+            custom.then(|| std::time::Instant::now() + std::time::Duration::from_millis(2500));
         for ns in &nameservers {
+            let timeout = match custom_deadline {
+                Some(d) => {
+                    let remaining = d.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    remaining.min(timeout)
+                }
+                None => timeout,
+            };
             match Self::query_nameserver_udp_raw(
                 *ns,
                 query_bytes,
@@ -899,7 +983,7 @@ impl DnsServer {
         match looked_up {
             Ok(addrs) => {
                 // Learn the answer into the route map with the ANSWER's
-                // TTL (review — a fixed 60 s let long-lived flows
+                // TTL (a fixed 60 s let long-lived flows
                 // fall back to the default exit), so the traffic follows
                 // the exit the name resolved through. ONE clamped
                 // minimum feeds the route map AND every record handed
@@ -1113,6 +1197,20 @@ impl DnsServer {
                 .await
                 .context("Failed to bind DNS UDP socket on any port")?,
         );
+        // The wildcard self-loop guard filters against the ACTUAL
+        // bound port, so a fallback-port bind is guarded too.
+        if let Ok(actual) = socket.local_addr() {
+            let previous = self
+                .bound_addr
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .replace(actual);
+            if previous.is_none() {
+                // The stored list may now need re-filtering against
+                // the real port.
+                self.refresh_physical_filter();
+            }
+        }
         ready(
             socket
                 .local_addr()
@@ -1618,9 +1716,18 @@ impl DnsServer {
         let custom_deadline =
             custom.then(|| std::time::Instant::now() + std::time::Duration::from_millis(2500));
         for ns in &nameservers {
-            if custom_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                break;
-            }
+            let timeout = match custom_deadline {
+                Some(d) => {
+                    let remaining = d.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    // The last attempt gets only the remaining budget:
+                    // 4 dead resolvers never exceed 2.5s in total.
+                    remaining.min(timeout)
+                }
+                None => timeout,
+            };
             match Self::query_nameserver_udp_raw(
                 *ns,
                 &query_bytes,
@@ -2618,7 +2725,7 @@ mod tests {
         assert_eq!(response.metadata.id, 0x4321);
     }
 
-    /// dns_mode = custom (public #66, review pin): a Tunnel-decision
+    /// dns_mode = custom (public #66): a Tunnel-decision
     /// query resolves through the USER's resolvers via the tunnel, and
     /// the DoH client — deliberately never started — is never touched.
     /// Without the custom path this exact setup is ServFail (the
@@ -2756,7 +2863,7 @@ mod tests {
     /// The server-hostname branch runs BEFORE the custom-mode dispatch:
     /// a VPN exit's own hostname resolves on the direct path even in
     /// custom mode (the reconnect path depends on it while the tunnel
-    /// is down — the review's server-hostname rule + the gate row).
+    /// is down — the server-hostname rule + the gate row).
     #[allow(clippy::await_holding_lock)] // TEST_PORT_MUTEX serializes the fixed port across awaits
     #[tokio::test]
     async fn test_custom_mode_server_hostname_stays_direct() {
@@ -3705,7 +3812,7 @@ mod tests {
         );
     }
 
-    /// #79 High: an empty physical list in custom mode must
+    /// an empty physical list in custom mode must
     /// fail with NO system lookup — "none reported" is not a license
     /// for getaddrinfo (which loops back into our own proxy on Apple).
     #[tokio::test]
@@ -3743,7 +3850,7 @@ mod tests {
         assert!(response.answers.is_empty());
     }
 
-    /// #79 MED: the physical list is replaceable at runtime —
+    /// the physical list is replaceable at runtime —
     /// the next lookup uses the new server (a network handover must not
     /// need a VPN restart).
     #[tokio::test]
@@ -3801,7 +3908,7 @@ mod tests {
         );
     }
 
-    /// #79 MED: a dead physical resolver must
+    /// a dead physical resolver must
     /// cost well under the 5s connect budget in custom mode — one
     /// tightly-capped attempt per resolver, no 3x3s retry chain.
     #[tokio::test]
@@ -3860,7 +3967,7 @@ mod tests {
         );
     }
 
-    /// #79 High: the decision path (shared resolver) is tight in custom
+    /// the decision path (shared resolver) is tight in custom
     /// mode too — a BLACK-HOLED physical resolver (timeouts, not the
     /// instant refusal of a dead loopback port) must fail well under
     /// the 5s connect budget.
@@ -4279,6 +4386,142 @@ mod tests {
             vec![good_ns],
             "the tunnel IP is filtered from the live list"
         );
+        reset_physical_dns_runtime();
+    }
+
+    /// The restricted-mode budget is a TOTAL cap, not per attempt:
+    /// four dead resolvers still finish inside it on the forward path.
+    #[tokio::test]
+    async fn forward_raw_dns_total_cap_holds_with_dead_resolvers() {
+        let _hold = RUNTIME_STATICS_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_physical_dns_runtime();
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        // Four dead physical resolvers (silent local sockets).
+        let dead: Vec<_> = (0..4)
+            .map(|_| {
+                let sock = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                let addr = sock.local_addr().unwrap();
+                std::mem::forget(sock);
+                addr
+            })
+            .collect();
+        server.set_physical_dns(dead);
+        let t0 = std::time::Instant::now();
+        let query = Message::new(
+            1,
+            hickory_proto::op::MessageType::Query,
+            hickory_proto::op::OpCode::Query,
+        );
+        let _ = server
+            .forward_raw_dns(&query.to_vec().unwrap(), 1, None)
+            .await;
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(2800),
+            "4 dead resolvers must fit the 2.5s total budget, took {:?}",
+            t0.elapsed()
+        );
+        reset_physical_dns_runtime();
+    }
+
+    /// A publish after a stale mark keeps the new server stale: the
+    /// forward path holds the list but the decision path rides the
+    /// tunnel until a fresh report.
+    #[tokio::test]
+    async fn publish_after_stale_mark_keeps_staleness() {
+        let _hold = RUNTIME_STATICS_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_physical_dns_runtime();
+        let stale_ns = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 53);
+        update_physical_dns_runtime(vec![stale_ns]);
+        mark_physical_dns_stale_runtime();
+
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        let server = Arc::new(server);
+        publish_dns_server(&server);
+        assert!(
+            server.bypass_nameservers().is_empty(),
+            "a publish of a stale state must not un-stale the new server"
+        );
+        // A fresh report on the new network clears it.
+        update_physical_dns_runtime(vec![stale_ns]);
+        assert_eq!(server.bypass_nameservers(), vec![stale_ns]);
+        reset_physical_dns_runtime();
+    }
+
+    /// The create-time reset forgets the previous session's report:
+    /// after reset, a publish applies nothing until a new report.
+    #[tokio::test]
+    async fn create_reset_forgets_previous_report() {
+        let _hold = RUNTIME_STATICS_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_physical_dns_runtime();
+        let ns = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 8)), 53);
+        update_physical_dns_runtime(vec![ns]);
+        // Session ends, new session created.
+        reset_physical_dns_runtime();
+
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        let server = Arc::new(server);
+        publish_dns_server(&server);
+        assert!(
+            server.bypass_nameservers().is_empty(),
+            "the reset must forget the previous session's report"
+        );
+        update_physical_dns_runtime(vec![ns]);
+        assert_eq!(server.bypass_nameservers(), vec![ns]);
+        reset_physical_dns_runtime();
+    }
+
+    /// The wildcard self-loop guard refuses local addresses on the
+    /// ACTUAL bound port (the port-fallback port), not just the
+    /// configured one.
+    #[test]
+    fn wildcard_guard_uses_actual_bound_port() {
+        let _hold = RUNTIME_STATICS_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_physical_dns_runtime();
+        let lan = local_interface_ips();
+        if lan.is_empty() {
+            return; // No interfaces to test against (sandboxed CI).
+        }
+        let fallback_port = 1053u16;
+        let entry = SocketAddr::new(lan[0], fallback_port);
+        let list = vec![entry];
+        // Config says :53 but the proxy actually bound :1053.
+        let filtered = filter_physical_list(
+            &list,
+            "0.0.0.0:53",
+            Some(SocketAddr::new(
+                std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                fallback_port,
+            )),
+        );
+        assert!(
+            filtered.is_empty(),
+            "a local address on the actual bound port must be filtered"
+        );
+        // A different port stays.
+        let other = SocketAddr::new(lan[0], 9999);
+        let filtered = filter_physical_list(
+            &[other],
+            "0.0.0.0:53",
+            Some(SocketAddr::new(
+                std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                fallback_port,
+            )),
+        );
+        assert_eq!(filtered, vec![other]);
         reset_physical_dns_runtime();
     }
 }

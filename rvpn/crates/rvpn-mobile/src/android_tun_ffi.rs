@@ -438,9 +438,6 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnStart(
     _class: jclass,
     config_json: jstring,
 ) -> c_int {
-    // A new session must not inherit the last session's runtime
-    // physical-DNS report (the process static survives stop/start).
-    crate::dns_server::reset_physical_dns_runtime();
     logcat_info!("[Android_TUN_FFI] rvpnStart() called");
 
     let json_str = match jstring_to_rust(env_ptr, config_json) {
@@ -565,13 +562,13 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
     );
 
     // The proxy plan comes from the client's effective_dns_servers
-    // (review M2): legacy profiles, mixed case and whitespace behave
+    // (M2): legacy profiles, mixed case and whitespace behave
     // identically here, in the FFI getter and in the app notice.
     let plan = client.dns_proxy_plan();
 
     // Custom mode (public #66): Tunnel-decision queries go to the
     // user's own resolvers through the tunnel — the DoH /dns legs are
-    // NOT started at all (review M4: the server must not see a live
+    // NOT started at all (M4: the server must not see a live
     // /dns session that carries no queries). Mirrors the custom branch
     // of the Apple core's ios_tun_ffi.rs::start_dns_proxy_for_direct_tun.
     let custom_dns_client = match &plan {
@@ -833,6 +830,12 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunCreate(
 }
 
 fn create_tun_client_impl(json_str: &str) -> c_int {
+    // A new session must not inherit the last session's runtime
+    // physical-DNS report or tunnel context (the process statics
+    // survive stop/start). Done at CREATE (covers rvpnStart and
+    // rvpnTunCreate) so a ConnectivityManager callback arriving
+    // between create and start survives to publish.
+    crate::dns_server::reset_physical_dns_runtime();
     logcat_info!("create_tun_client_impl() called");
     DNS_PROXY_PORT.store(0, std::sync::atomic::Ordering::Release);
 
@@ -982,9 +985,6 @@ fn create_tun_client_impl(json_str: &str) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunStart() -> c_int {
-    // Direct-entry parity with rvpnStart: a new session must not
-    // inherit the last session's runtime physical-DNS report.
-    crate::dns_server::reset_physical_dns_runtime();
     logcat_info!("[Android_TUN_FFI] rvpnTunStart() called");
 
     let client = match TUN_CLIENT.lock().clone() {

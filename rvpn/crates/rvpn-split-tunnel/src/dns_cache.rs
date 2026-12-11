@@ -8,8 +8,8 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
@@ -37,10 +37,9 @@ struct DnsEntry {
 type TunnelFallback = Arc<
     dyn Fn(
             &str,
-        )
-            -> std::pin::Pin<
-                Box<dyn std::future::Future<Output = Result<Vec<IpAddr>, String>> + Send>,
-            > + Send
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<IpAddr>, String>> + Send>,
+        > + Send
         + Sync,
 >;
 
@@ -202,6 +201,12 @@ impl DnsResolver {
     /// The internal cache is keyed by hostname only (port is not part of the key),
     /// so resolving the same host on different ports shares the same cached IPs.
     pub async fn resolve(&self, host: &str, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
+        // The resolver-list generation at lookup start: if the list
+        // changes while this lookup runs (a network change), its
+        // results must not be cached under the new generation.
+        let lookup_generation = self
+            .list_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         // Check cache first (including negative entries)
         if self.cache_enabled {
             let cache = self.cache.read().await;
@@ -243,7 +248,7 @@ impl DnsResolver {
 
         // Try custom nameservers first (direct UDP, bypasses system resolver)
         let nameservers = self.nameservers();
-        // High (option B review): the no-fallback guard must run even
+        // High: the no-fallback guard must run even
         // with an EMPTY list — "no physical DNS reported" means fail,
         // not getaddrinfo (which loops back into our own proxy while
         // capture is live on Apple).
@@ -261,18 +266,19 @@ impl DnsResolver {
                         let ttl = Duration::from_secs(60);
                         let addrs: Vec<SocketAddr> =
                             ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
-                        self.store_ips(host, ips, Some(ttl)).await;
+                        self.store_ips_gen(host, ips, Some(ttl), lookup_generation)
+                            .await;
                         Ok(self.order_addresses(addrs))
                     }
                     Ok(_) => {
-                        self.store_failure(host).await;
+                        self.store_failure_gen(host, lookup_generation).await;
                         Err(anyhow::anyhow!(
                             "DNS lookup failed for {}: tunnel fallback returned no addresses",
                             host
                         ))
                     }
                     Err(e) => {
-                        self.store_failure(host).await;
+                        self.store_failure_gen(host, lookup_generation).await;
                         Err(anyhow::anyhow!(
                             "DNS lookup failed for {}: tunnel fallback: {}",
                             host,
@@ -282,7 +288,7 @@ impl DnsResolver {
                 };
             }
             if nameservers.is_empty() {
-                self.store_failure(host).await;
+                self.store_failure_gen(host, lookup_generation).await;
                 return Err(anyhow::anyhow!(
                     "DNS lookup failed for {}: no DNS servers and no fallback allowed",
                     host
@@ -303,10 +309,20 @@ impl DnsResolver {
                 .no_system_fallback()
                 .then(|| std::time::Instant::now() + Duration::from_millis(2500));
             for ns in &nameservers {
-                if restricted_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                    debug!("restricted DNS budget exhausted for {} (2.5s total)", host);
-                    break;
-                }
+                let timeout = match restricted_deadline {
+                    Some(d) => {
+                        let remaining = d.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            debug!("restricted DNS budget exhausted for {} (2.5s total)", host);
+                            break;
+                        }
+                        // The last attempt gets only the remaining
+                        // budget: 4 dead resolvers never exceed 2.5s
+                        // in total.
+                        remaining.min(timeout)
+                    }
+                    None => timeout,
+                };
                 match query_nameserver_udp(*ns, host, retries, timeout).await {
                     Ok((mut ips, ttl_secs)) => {
                         if !self.ipv6_enabled {
@@ -331,7 +347,8 @@ impl DnsResolver {
                             let ttl = Duration::from_secs(ttl_secs as u64);
                             let addrs: Vec<SocketAddr> =
                                 ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
-                            self.store_ips(host, ips, Some(ttl)).await;
+                            self.store_ips_gen(host, ips, Some(ttl), lookup_generation)
+                                .await;
                             return Ok(self.order_addresses(addrs));
                         }
                     }
@@ -344,7 +361,7 @@ impl DnsResolver {
                 // Custom dnsMode: a dead restricted resolver must
                 // surface as failure, never as a silent switch to
                 // built-in or system resolvers.
-                self.store_failure(host).await;
+                self.store_failure_gen(host, lookup_generation).await;
                 return Err(anyhow::anyhow!(
                     "DNS lookup failed for {}: restricted resolvers down and no fallback allowed",
                     host
@@ -365,17 +382,17 @@ impl DnsResolver {
                 let addrs: Vec<SocketAddr> = addrs.collect();
 
                 if addrs.is_empty() {
-                    self.store_failure(host).await;
+                    self.store_failure_gen(host, lookup_generation).await;
                     return Err(anyhow::anyhow!("No addresses found for {}", host));
                 }
 
                 let ips: Vec<IpAddr> = addrs.iter().map(|a| a.ip()).collect();
-                self.store_ips(host, ips, None).await;
+                self.store_ips_gen(host, ips, None, lookup_generation).await;
                 Ok(self.order_addresses(addrs))
             }
             Err(e) => {
                 warn!("DNS lookup failed for {}: {}", host, e);
-                self.store_failure(host).await;
+                self.store_failure_gen(host, lookup_generation).await;
                 Err(anyhow::anyhow!("DNS lookup failed for {}: {}", host, e))
             }
         }
@@ -383,10 +400,23 @@ impl DnsResolver {
 
     /// Store IPs in cache keyed by hostname.
     /// `ttl` overrides the default cache TTL when provided (e.g. actual TTL from a DNS response).
-    async fn store_ips(&self, host: &str, ips: Vec<IpAddr>, ttl: Option<Duration>) {
+    /// Store, with the generation captured when the lookup STARTED:
+    /// a lookup still running when the list changed stores nothing —
+    /// its results describe the old network's resolver, and a stale
+    /// failure must not pin the new network for 30s.
+    async fn store_ips_gen(
+        &self,
+        host: &str,
+        ips: Vec<IpAddr>,
+        ttl: Option<Duration>,
+        lookup_generation: u64,
+    ) {
         let generation = self
             .list_generation
             .load(std::sync::atomic::Ordering::SeqCst);
+        if lookup_generation != generation {
+            return;
+        }
         if !self.cache_enabled {
             return;
         }
@@ -404,10 +434,13 @@ impl DnsResolver {
     }
 
     /// Store a negative cache entry (failed lookup) with short TTL to suppress retry storms.
-    async fn store_failure(&self, host: &str) {
+    async fn store_failure_gen(&self, host: &str, lookup_generation: u64) {
         let generation = self
             .list_generation
             .load(std::sync::atomic::Ordering::SeqCst);
+        if lookup_generation != generation {
+            return;
+        }
         if !self.cache_enabled {
             return;
         }
@@ -627,7 +660,7 @@ fn response_question_matches(response: &[u8], domain: &str) -> bool {
 /// Server mode passes (2 retries, 3s) to tolerate brief packet loss on
 /// congested networks; restricted (custom dnsMode) mode passes
 /// (0, 1.2s) — a dead physical resolver must cost well under the 5s
-/// connect budget (review: 3x3s plus backoff measured ~9.6s per dead
+/// connect budget (3x3s plus backoff measured ~9.6s per dead
 /// resolver, ~38s for a 4-server list).
 async fn query_nameserver_udp(
     nameserver: SocketAddr,
@@ -776,7 +809,10 @@ pub fn parse_dns_a_response(data: &[u8], expected_txid: u16) -> anyhow::Result<(
             // A record
             if pos + 4 <= data.len() {
                 let ip = IpAddr::V4(std::net::Ipv4Addr::new(
-                    data[pos], data[pos + 1], data[pos + 2], data[pos + 3],
+                    data[pos],
+                    data[pos + 1],
+                    data[pos + 2],
+                    data[pos + 3],
                 ));
                 ips.push(ip);
                 if ttl < min_ttl {
@@ -845,5 +881,91 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A lookup that starts before a list change must not cache its
+    /// outcome under the new generation: the old network's resolver
+    /// fails, the list changes mid-flight, and the finished lookup's
+    /// failure is dropped — the new network gets a fresh attempt, not
+    /// 30 s of SERVFAIL.
+    #[tokio::test]
+    async fn test_lookup_from_old_generation_stores_nothing() {
+        // A resolver that takes 400ms to reply (mid-flight list change
+        // is guaranteed).
+        let delay_ns = {
+            let listener = std::sync::Arc::new(
+                tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .unwrap(),
+            );
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                while let Ok((len, from)) = listener.recv_from(&mut buf).await {
+                    let req = buf[..len].to_vec();
+                    let listener2 = listener.clone();
+                    tokio::spawn(async move {
+                        // Delay beyond the update window, then reply
+                        // with a minimal SERVFAIL-shaped response.
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        if len >= 2 {
+                            let mut resp = req.clone();
+                            resp[2] = 0x81; // QR | RD
+                            resp[3] = 0x82; // RA | SERVFAIL
+                            let _ = listener2.send_to(&resp, from).await;
+                        }
+                    });
+                }
+            });
+            addr
+        };
+        let resolver = DnsResolver::new(true, 300, 1000, true, true, vec![]);
+        resolver.restrict_to_dns_servers(vec![delay_ns]);
+        let start_gen = resolver
+            .list_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // Run the lookup concurrently with the mid-flight list change.
+        let (lookup, _) = tokio::join!(resolver.resolve("midflight.example.com", 443), async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            resolver.restrict_to_dns_servers(vec![delay_ns]);
+        });
+        let new_gen = resolver
+            .list_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(new_gen > start_gen, "the list change bumps the generation");
+        let _ = lookup;
+        // The old-generation store was dropped: the cache must not
+        // hold this name.
+        let cache = resolver.cache.read().await;
+        assert!(
+            cache.get("midflight.example.com").is_none(),
+            "an old-generation lookup stores nothing under the new list"
+        );
+    }
+
+    /// The restricted-mode budget is a TOTAL cap: each attempt only
+    /// gets the remaining time, so 4 dead resolvers cannot exceed
+    /// 2.5s in total.
+    #[tokio::test]
+    async fn test_restricted_total_cap_with_dead_resolvers() {
+        let resolver = DnsResolver::new(true, 300, 1000, true, true, vec![]);
+        // Four dead resolvers (silent local sockets kept alive).
+        let dead: Vec<std::net::SocketAddr> = (0..4)
+            .map(|_| {
+                let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+                let addr = sock.local_addr().unwrap();
+                std::mem::forget(sock);
+                addr
+            })
+            .collect();
+        resolver.restrict_to_dns_servers(dead);
+        let t0 = std::time::Instant::now();
+        let result = resolver.resolve("deadcap.example.com", 443).await;
+        assert!(result.is_err());
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(2800),
+            "4 dead resolvers must fit the 2.5s total budget, took {:?}",
+            t0.elapsed()
+        );
     }
 }

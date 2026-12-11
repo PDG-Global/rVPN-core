@@ -429,7 +429,7 @@ impl ServerSession {
         // lists and the IP live under separate mutexes, so a reader can
         // observe a mid-apply state — storing the IP last means no
         // reader ever sees an assigned IP with an empty resolver list.
-        // The order is load-bearing (review-pinned): a reader that sees
+        // The order is load-bearing (pinned): a reader that sees
         // the IP may assume the lists are populated.
         {
             let mut dns = self.dns_servers.lock().unwrap();

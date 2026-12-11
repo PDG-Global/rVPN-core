@@ -488,7 +488,7 @@ impl AndroidTunClient {
     /// returns ([], false): "not connected yet" is distinguishable
     /// from "the server pushed nothing" — a pre-connect answer of the
     /// built-in defaults would let the app hand queries to a resolver
-    /// the profile never chose (review Medium). Callers read
+    /// the profile never chose (Medium). Callers read
     /// the list only after the connected callback.
     pub fn effective_dns_servers(&self) -> (Vec<std::net::IpAddr>, bool) {
         let mode = resolve_dns_mode(self.config.dns_mode.as_deref(), &self.config.dns_servers);
@@ -552,7 +552,7 @@ impl AndroidTunClient {
     }
 
     /// The proxy plan, derived from the SAME source of truth as the FFI
-    /// getter — `effective_dns_servers()` ( the proxy must
+    /// getter — `effective_dns_servers()` (the proxy must
     /// not re-parse raw config with its own rules). Legacy profiles (no
     /// dnsMode, non-empty list), mixed case and whitespace-padded
     /// entries therefore behave identically in the proxy, the FFI
@@ -916,7 +916,7 @@ pub(crate) fn choose_exit_name(
 /// What the DNS proxy should do (public #66): `Server` runs the DoH
 /// /dns legs (default and per-exit); `Custom` answers Tunnel-decision
 /// queries through the user's resolvers via the tunnel and never opens
-/// /dns at all (review M4).
+/// /dns at all (M4).
 #[cfg(feature = "dns")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DnsProxyPlan {
@@ -924,7 +924,7 @@ pub enum DnsProxyPlan {
     Custom(Vec<std::net::Ipv4Addr>),
 }
 
-/// The /dns legs a proxy plan starts (review M4 + N1): custom mode
+/// The /dns legs a proxy plan starts (M4 + N1): custom mode
 /// starts NONE — not even per-exit — while server mode starts one per
 /// secondary exit. Generic so the FFI passes its session-info tuples
 /// through untouched.
@@ -951,7 +951,7 @@ pub(crate) fn proxy_server_hostnames(server_host: &str, exit_hosts: Vec<String>)
 }
 
 /// Plan computation (host-testable): the proxy consumes
-/// `effective_dns_servers`, never raw config (review M2).
+/// `effective_dns_servers`, never raw config (M2).
 #[cfg(feature = "dns")]
 fn dns_proxy_plan_fn(
     dns_mode: Option<&str>,
@@ -1086,12 +1086,12 @@ fn filter_pushed_dns(
 /// answer is then ([], false) so "not connected yet" never masquerades
 /// as "server pushed nothing" and the app keeps waiting for the push
 /// instead of setting built-in resolvers the profile did not choose
-/// (review Medium).
+/// (Medium).
 ///
 /// Custom mode note: a refused entry next to usable ones is DROPPED
 /// silently here — the desktop client refuses to start instead, but
 /// the app editor already refuses bad entries at save time (#179), so
-/// this arm only re-derives a list the editor passed (review
+/// this arm only re-derives a list the editor passed (
 /// low).
 fn effective_dns_servers(
     client: &[String],
@@ -1117,7 +1117,7 @@ fn effective_dns_servers(
                 log::info!("DNS source: custom list ({} servers)", client_parsed.len());
                 return (client_parsed, false);
             }
-            // Apple-consistent fallback (review M1): a custom list
+            // Apple-consistent fallback (M1): a custom list
             // with no usable entries falls back to the SERVER leg, and
             // the reported list is what the server advertised — not the
             // built-in defaults (the proxy's DoH path is what actually
@@ -1133,8 +1133,7 @@ fn effective_dns_servers(
             if filtered.is_empty() {
                 // The push filtered to nothing: the server-mode answer
                 // is the built-in defaults — say the same here so the
-                // notice never reads "server DNS" with an empty list
-                //.
+                // notice never reads "server DNS" with an empty list.
                 return (BUILTIN_DNS.to_vec(), true);
             }
             (filtered, true)
@@ -1390,7 +1389,7 @@ mod tests {
         assert_eq!(resolve_dns_mode(None, &[]), DnsMode::Server);
     }
 
-    /// review M2/M4 pins: the proxy plan derives from
+    /// pins: the proxy plan derives from
     /// effective_dns_servers, so legacy profiles, mixed case and
     /// whitespace match the FFI getter and the app notice exactly.
     #[test]
@@ -1442,7 +1441,7 @@ mod tests {
         );
     }
 
-    /// review N1 + M4: custom mode starts NO /dns legs (default or
+    /// N1 + M4: custom mode starts NO /dns legs (default or
     /// per-exit), but the exit hostnames stay on the direct path in
     /// every mode — a reconnecting exit resolves its own name while its
     /// tunnel is down.
@@ -1471,7 +1470,7 @@ mod tests {
         );
     }
 
-    /// review M1 pins: a custom list with no usable entries falls
+    /// pins: a custom list with no usable entries falls
     /// back to the SERVER-ADVERTISED resolvers (Apple parity), flagged
     /// — not to the built-in defaults.
     #[test]
@@ -1525,7 +1524,7 @@ mod tests {
         assert!(!fell);
         // Custom list with only refused entries (private, loopback):
         // the SERVER-ADVERTISED list and the fallback flag set
-        // (Apple-consistent, review M1 — not the built-in defaults).
+        // (Apple-consistent — not the built-in defaults).
         let pushed = [v4("8.8.4.4")];
         let (got, fell) = effective_dns_servers(
             &["192.168.1.1".to_string(), "127.0.0.1".to_string()],
@@ -1564,7 +1563,7 @@ mod tests {
         let v4 = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
         // No VirtualIp yet (None push): empty answer, no fallback flag —
         // the app waits instead of building resolvers from the built-in
-        // defaults (review Medium).
+        // defaults (Medium).
         let (got, fell) = effective_dns_servers(&[], None, &[], DnsMode::Server);
         assert!(got.is_empty());
         assert!(!fell);
