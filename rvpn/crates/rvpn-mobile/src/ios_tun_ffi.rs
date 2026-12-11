@@ -52,7 +52,7 @@ static TUN_CLIENT_CREATING: std::sync::atomic::AtomicBool =
 #[cfg(feature = "dns")]
 static DNS_PROXY_HANDLE: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
 
-/// Parse the configured custom resolver list (L4): IPv4 literals only
+/// Parse the configured custom resolver list: IPv4 literals only
 /// (anything else drops with a warning), private/LAN, loopback,
 /// link-local, multicast, unspecified or reserved entries REFUSED (#67
 /// ruling — they would have to leave via the physical interface, which
@@ -85,14 +85,14 @@ fn parse_custom_resolvers(list: &[String]) -> Vec<std::net::Ipv4Addr> {
 
 /// Whether custom dns_mode fell back to the server leg: the mode is
 /// custom but the list parses to nothing usable. Computed on read
-/// (A2), like Android's dns_custom_fell_back — never a static flag
+///like Android's dns_custom_fell_back — never a static flag
 /// that could be set late, cleared early, or survive a reconnect.
 #[cfg(feature = "dns")]
 fn custom_dns_fell_back(mode: &str, list: &[String]) -> bool {
     dns_plan_is_custom(mode) && parse_custom_resolvers(list).is_empty()
 }
 
-/// The one place the resolved mode string is compared (c1): the
+/// The one place the resolved mode string is compared: the
 /// builder and the fell-back read MUST agree on it. dns_mode() already
 /// lowercased and validated the value.
 #[cfg(feature = "dns")]
@@ -100,12 +100,12 @@ fn dns_plan_is_custom(mode: &str) -> bool {
     mode == "custom"
 }
 
-/// The resolved DNS plan for a session (HIGH): every leg and wiring
+/// The resolved DNS plan for a session: every leg and wiring
 /// decision rides on this — never on the raw mode string. A custom
 /// profile that falls back (empty list, all entries refused, client
 /// build error) has NO custom client, so its /dns legs start; an
-/// active custom client suppresses them (A1/L5). The call site only
-/// reads the fields, so the whole decision is testable (h1/h2/h5).
+/// active custom client suppresses them. The call site only
+/// reads the fields, so the whole decision is testable.
 #[cfg(feature = "dns")]
 struct DnsPlan {
     custom_client: Option<Arc<crate::tunnel_dns::TunnelDnsClient>>,
@@ -158,7 +158,7 @@ fn resolve_dns_plan(
     }
 }
 
-/// The custom-mode per-exit uplink hook : given a routed name's
+/// The custom-mode per-exit uplink hook: given a routed name's
 /// exit, lazily start its session and hand back an uplink bound to it.
 #[cfg(feature = "dns")]
 type ExitUplinkHook = Arc<dyn Fn(&str) -> Option<crate::tunnel_dns::Uplink> + Send + Sync>;
@@ -762,9 +762,20 @@ pub unsafe extern "C" fn rvpn_tun_create(config_json: *const c_char) -> c_int {
     // Fast path: check if already initialized
     {
         let guard = TUN_CLIENT.lock().unwrap();
-        if guard.is_some() {
-            warn!("[IOS_TUN_FFI] TUN client already created");
-            return SUCCESS; // Already created, not an error
+        if let Some(client) = guard.as_ref() {
+            if client.any_session_running() {
+                warn!("[IOS_TUN_FFI] TUN client already created");
+                return SUCCESS; // Already created, not an error
+            }
+            // Started-then-stopped: reused below, and the new start
+            // must not keep the old network's report. A
+            // created-but-never-started client keeps any report
+            // delivered between create and start.
+            if client.take_started_then_stopped() {
+                crate::dns_server::reset_physical_dns_runtime();
+                info!("[IOS_TUN_FFI] TUN client was started and stopped; reusing with a fresh runtime state");
+            }
+            return SUCCESS;
         }
     }
 
@@ -974,7 +985,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
         resumption: Some(client.resumption_store()),
     };
 
-    // Resolve the DNS plan FIRST (HIGH): the /dns legs start unless a
+    // Resolve the DNS plan FIRST: the /dns legs start unless a
     // usable custom client was built. A custom profile that falls back
     // (empty list, all entries refused, client build error) must run
     // the server DoH legs — skipping them on the raw mode left DNS
@@ -993,7 +1004,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
         .start_default_leg
         .then(|| Arc::new(DohClient::new(flow_config, dns_path)));
     if dns_plan.start_default_leg {
-        // A1/L5: an active custom mode resolves everything through the
+        // an active custom mode resolves everything through the
         // TunnelDnsClient and starts NO /dns legs (Android parity) — a
         // failing DoH leg must not kill custom DNS it never uses.
         let doh_client = doh_client.as_ref().expect("checked above");
@@ -1021,7 +1032,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
             .iter()
             .map(|(_, host, _, _, _, _, _)| host.clone()),
     );
-    // A1/L5: an active custom mode starts no extra /dns legs either
+    // an active custom mode starts no extra /dns legs either
     // (Android's doh_legs_for_plan shape) — routed names resolve
     // through the per-exit uplink hook instead.
     let extra_dns_info = if dns_plan.start_extra_legs {
@@ -1091,7 +1102,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
     // the DoH legs (HIGH — a fell-back custom profile still gets its
     // legs). A list with no usable entries falls back to the server leg
     // and the app reads that as rvpn_tun_dns_custom_fell_back() = 1
-    // (computed from the config, A2).
+    // (computed from the config).
     if let Some(custom) = dns_plan.custom_client {
         dns_server.set_custom_dns(custom);
         // routed names resolve through THEIR exit's
@@ -2114,6 +2125,102 @@ mod custom_dns_entry_tests {
 }
 
 #[cfg(test)]
+mod create_reset_tests {
+    /// A create resets the runtime physical-DNS state even when the
+    /// config then fails validation: seed a report, create with junk
+    /// JSON, and the seeded report is gone.
+    #[test]
+    fn create_resets_runtime_state_before_config_validation() {
+        let _hold = crate::dns_server::runtime_statics_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::dns_server::reset_physical_dns_runtime();
+        crate::dns_server::set_physical_dns_latest_for_tests(vec!["192.0.2.53:53"
+            .parse()
+            .unwrap()]);
+        let json = serde_json::json!({
+            "serverAddress": "vpn.example.com",
+            "identityKeyPath": "/nonexistent/ik",
+            "prekeyBundlePath": "/nonexistent/pb",
+        })
+        .to_string();
+        let c = std::ffi::CString::new(json).unwrap();
+        let rc = unsafe { super::rvpn_tun_create(c.as_ptr()) };
+        assert_ne!(rc, super::SUCCESS, "missing key files fail the create");
+        assert!(
+            crate::dns_server::physical_dns_latest_for_tests().is_none(),
+            "the create reset the seeded report"
+        );
+        crate::dns_server::reset_physical_dns_runtime();
+    }
+}
+
+#[cfg(test)]
+mod create_second_cycle_tests {
+    /// The started-then-stopped reset fires ONCE per cycle: stop →
+    /// create resets and consumes the flag; a report delivered after
+    /// that survives the next create (the rvpnStart re-entry).
+    #[test]
+    fn second_cycle_create_keeps_the_report() {
+        let _hold = crate::dns_server::runtime_statics_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::dns_server::reset_physical_dns_runtime();
+        super::rvpn_tun_destroy();
+
+        let dir = tempfile::tempdir().unwrap();
+        let ik_path = dir.path().join("identity.key");
+        rvpn_core::crypto::IdentityKey::generate()
+            .save(&ik_path)
+            .unwrap();
+        let bundle_path = dir.path().join("bundle.json");
+        let bundle = rvpn_core::crypto::X3DHResponder::new().get_public_bundle();
+        std::fs::write(&bundle_path, serde_json::to_string(&bundle).unwrap()).unwrap();
+        let json = serde_json::json!({
+            "serverAddress": "vpn.example.com",
+            "identityKeyPath": ik_path.to_string_lossy(),
+            "prekeyBundlePath": bundle_path.to_string_lossy(),
+        })
+        .to_string();
+        let c = std::ffi::CString::new(json).unwrap();
+
+        // First create: installs the client.
+        let rc = unsafe { super::rvpn_tun_create(c.as_ptr()) };
+        assert_eq!(rc, super::SUCCESS, "first create installs the client");
+        // The client ran a session and stopped.
+        {
+            let guard = super::TUN_CLIENT.lock().unwrap();
+            guard.as_ref().unwrap().test_mark_started_then_stopped();
+        }
+        // Stop → create: resets the seeded report and consumes the
+        // started-then-stopped state.
+        crate::dns_server::set_physical_dns_latest_for_tests(vec!["192.0.2.53:53"
+            .parse()
+            .unwrap()]);
+        let rc = unsafe { super::rvpn_tun_create(c.as_ptr()) };
+        assert_eq!(rc, super::SUCCESS);
+        assert!(
+            crate::dns_server::physical_dns_latest_for_tests().is_none(),
+            "the stop→start cycle reset the old report"
+        );
+        // The platform reports the new network's DNS, then the app's
+        // rvpnStart re-enters create: the report must SURVIVE.
+        crate::dns_server::set_physical_dns_latest_for_tests(vec!["192.0.2.54:53"
+            .parse()
+            .unwrap()]);
+        let rc = unsafe { super::rvpn_tun_create(c.as_ptr()) };
+        assert_eq!(rc, super::SUCCESS);
+        assert!(
+            crate::dns_server::physical_dns_latest_for_tests().is_some(),
+            "the second create of the cycle keeps the fresh report"
+        );
+
+        super::rvpn_tun_destroy();
+        crate::dns_server::reset_physical_dns_runtime();
+    }
+}
+
+#[cfg(test)]
 mod mobile_config_dns_mode_tests {
     /// The MobileConfig → TunConfig plumbing: dns_mode survives the
     /// JSON parse AND the conversion rvpn_start hands to
@@ -2147,7 +2254,7 @@ mod mobile_config_dns_mode_tests {
 
 #[cfg(all(test, feature = "dns"))]
 mod fallback_flag_tests {
-    /// A2 + L4: the fell-back answer is computed from the config on
+    /// the fell-back answer is computed from the config on
     /// read — the mutants (flag never set, broken mode compare, missing
     /// mode becomes custom, trim/dedupe/cap/empty removed) all die here.
     use super::{custom_dns_fell_back, parse_custom_resolvers};
@@ -2205,7 +2312,7 @@ mod fallback_flag_tests {
         assert!(!custom_dns_fell_back("CUSTOM", &bad));
     }
 
-    /// HIGH (h1/h2/h5): the plan drives every leg and wiring decision
+    /// The plan drives every leg and wiring decision
     /// — server mode starts the legs with no client; usable custom
     /// starts none and builds the client; a fell-back custom profile
     /// (empty or refused-only list) keeps the legs.
@@ -2328,7 +2435,7 @@ mod apple_dns_wiring_tests {
 
     /// One test for the whole getter surface: the cases swap the
     /// TUN_CLIENT static, and two tests doing that in parallel could
-    /// see each other's client (L1).
+    /// see each other's client.
     #[test]
     fn internal_dns_getter_cases() {
         fn read_getter() -> String {
@@ -2370,7 +2477,7 @@ mod apple_dns_wiring_tests {
             "the getter serializes the FILTERED internal list — not dns_servers (i3), never a constant (i4)"
         );
 
-        // The fell-back wrapper reads the same static (f2/f3): no
+        // The fell-back wrapper reads the same static: no
         // client reads 0; custom + no usable entries reads 1; usable
         // custom and server mode read 0.
         *TUN_CLIENT.lock().unwrap() = None;

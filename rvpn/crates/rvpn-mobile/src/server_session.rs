@@ -282,6 +282,10 @@ pub(crate) struct ServerSession {
     rx_count: Arc<AtomicU64>,
     /// Start/reconnect loop running flag (prevents duplicate loops)
     is_started: AtomicBool,
+    /// Bumped on every start() and stop(): a loop spawned under an
+    /// older epoch exits instead of living on next to its
+    /// replacement.
+    loop_epoch: AtomicU64,
     /// Reconnection enabled flag
     reconnect_enabled: AtomicBool,
     /// Maximum reconnection attempts (0 = unlimited)
@@ -340,7 +344,7 @@ pub(crate) struct ServerSession {
 }
 
 /// Filter a VirtualIp's advertised internal resolvers before storage
-/// (#74 follow-up, M2): refuse loopback, link-local, multicast,
+/// (#74 follow-up, refuse loopback, link-local, multicast,
 /// unspecified and reserved addresses (private/CGNAT is the point of
 /// the list and stays), drop v6 (the tunnel is IPv4-only), dedupe, cap
 /// at 4, and keep only entries the same push ALSO advertised as
@@ -425,7 +429,7 @@ impl ServerSession {
     /// (a new VirtualIp is a new session; a resolver that recovered while
     /// we were down re-enters at the user's preferred position).
     pub(crate) fn apply_virtual_ip_assignment(&self, ipv4_str: &str, virtual_ip: &VirtualIp) {
-        // DNS lists first, tunnel IP last (Android order, A4): the
+        // DNS lists first, tunnel IP last (Android order,the
         // lists and the IP live under separate mutexes, so a reader can
         // observe a mid-apply state — storing the IP last means no
         // reader ever sees an assigned IP with an empty resolver list.
@@ -535,6 +539,7 @@ impl ServerSession {
             )),
             rx_count: Arc::new(AtomicU64::new(0)),
             is_started: AtomicBool::new(false),
+            loop_epoch: AtomicU64::new(0),
             reconnect_enabled: AtomicBool::new(false), // Disabled by default, enable via setter
             reconnect_max_attempts: AtomicU32::new(0),
             reconnect_initial_delay_ms: AtomicU64::new(1000),
@@ -849,7 +854,7 @@ impl ServerSession {
     }
 
     /// Connect to the VPN server and perform X3DH handshake
-    pub(crate) async fn connect(self: &Arc<Self>) -> Result<()> {
+    pub(crate) async fn connect(self: &Arc<Self>, epoch: u64) -> Result<()> {
         // Early exit if reconnect was disabled (e.g. stopTunnel() called while we were in backoff)
         if !self.reconnect_enabled.load(Ordering::Relaxed) {
             return Err(anyhow::anyhow!("Connection cancelled by stop"));
@@ -933,6 +938,19 @@ impl ServerSession {
             .await
             .context("Failed to receive VirtualIp")?;
 
+        // Final gate before the shared-state writes: a stop → start
+        // cycle landing during the handshake or the VirtualIp wait
+        // spawned a replacement loop — this one must not publish
+        // tunnel_ip, the process-wide DNS context or MTU, nor spawn a
+        // relay that competes with the new session for packets.
+        if self.loop_epoch.load(Ordering::SeqCst) != epoch
+            || !self.reconnect_enabled.load(Ordering::Relaxed)
+        {
+            return Err(anyhow::anyhow!(
+                "Connection superseded by a stop → start cycle"
+            ));
+        }
+
         // Extract IP address
         let ipv4_str = virtual_ip
             .ipv4
@@ -955,6 +973,15 @@ impl ServerSession {
         // Set state to Connected
         self.notify_state(TunClientState::Connected, Some(&ipv4_str), "Connected")
             .await;
+
+        // The notify awaits above leave a window for a stop → start
+        // cycle to land; re-check before the relay spawns so an old
+        // relay never competes with the new session.
+        if self.loop_epoch.load(Ordering::SeqCst) != epoch {
+            return Err(anyhow::anyhow!(
+                "Connection superseded by a stop → start cycle"
+            ));
+        }
 
         // Start packet relay loop
         info!("[IosTun] connect() entering run_packet_relay()");
@@ -1027,7 +1054,7 @@ impl ServerSession {
                     .agree(&validated.bundle)
                     .context("X3DH key agreement failed")?;
 
-                // Third flight (S1): ClientAuth admission proof, then
+                // Third flightClientAuth admission proof, then
                 // ServerAccept (or the pending_approval refusal). The
                 // transcript binds the WIRE keys; extract them before
                 // commit() consumes the validated bundle.
@@ -2294,6 +2321,7 @@ impl ServerSession {
             return;
         }
 
+        let epoch = self.loop_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let client = Arc::clone(self);
         self.shared.handle.spawn(async move {
             let mut attempts: u32 = 0;
@@ -2302,6 +2330,13 @@ impl ServerSession {
                 // Check if reconnection is enabled
                 if !client.reconnect_enabled.load(Ordering::Relaxed) {
                     info!("[IosTun] Reconnection disabled, exiting reconnect loop");
+                    break;
+                }
+                // A stop()/start() cycle bumps the epoch: this loop is
+                // superseded and must exit, never living on next to
+                // its replacement.
+                if client.loop_epoch.load(Ordering::SeqCst) != epoch {
+                    info!("[IosTun] Reconnect loop superseded, exiting");
                     break;
                 }
 
@@ -2406,14 +2441,18 @@ impl ServerSession {
                     while tokio::time::Instant::now().duration_since(sleep_start) < sleep_duration {
                         if !client.reconnect_enabled.load(Ordering::Relaxed) {
                             info!("[IosTun] Reconnection disabled during backoff, stopping");
-                            return;
+                            break;
                         }
                         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                     }
                 }
 
-                match client.connect().await {
+                match client.connect(epoch).await {
                     Ok(()) => {
+                        if client.loop_epoch.load(Ordering::SeqCst) != epoch {
+                            info!("[IosTun] Reconnect loop superseded after connect, exiting");
+                            break;
+                        }
                         // Connection completed normally (had a successful session)
                         let rss_after_kb = rss_bytes_now() / 1024;
                         let headroom_after_kb = headroom_bytes_now() / 1024;
@@ -2461,8 +2500,12 @@ impl ServerSession {
                         // (Swift's .error handler only logs + reasserts).
                         // Skipped when reconnection was disabled mid-attempt
                         // (stopTunnel cancellation) to avoid a spurious error
-                        // during teardown.
-                        if client.reconnect_enabled.load(Ordering::Relaxed) {
+                        // during teardown — and when this loop was superseded
+                        // by a stop → start cycle: the new loop re-enabled
+                        // reconnection and owns the state now.
+                        if client.loop_epoch.load(Ordering::SeqCst) == epoch
+                            && client.reconnect_enabled.load(Ordering::Relaxed)
+                        {
                             client
                                 .notify_state(
                                     TunClientState::Error,
@@ -2482,6 +2525,14 @@ impl ServerSession {
                     info!("[IosTun] Reconnection disabled after connection end, stopping");
                     break;
                 }
+            }
+
+            // Loop exited by itself (Terminal, max attempts): clear
+            // is_started so a future start() can proceed — but only if
+            // no newer loop has been spawned since (a superseded loop
+            // must not clear the new loop's flag).
+            if client.loop_epoch.load(Ordering::SeqCst) == epoch {
+                client.is_started.store(false, Ordering::SeqCst);
             }
         });
     }
@@ -2516,6 +2567,10 @@ impl ServerSession {
 
     /// Stop the session
     pub(crate) fn stop(&self) {
+        // Supersede the running loop before clearing is_started: the
+        // old loop exits on its next epoch check and never lives on
+        // next to a loop a following start() spawns.
+        self.loop_epoch.fetch_add(1, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(());
         self.drop_pending("session stopped");
         // Reset is_started so the session can be restarted after a full stop
@@ -2554,6 +2609,57 @@ mod tests {
     /// The TUN endpoint URL must gain a /tun suffix exactly once, however
     /// the profile's path is written (Swift profiles sometimes already
     /// include it).
+    #[test]
+    fn terminal_loop_exit_clears_started_and_allows_restart() {
+        // Nothing listens on the test server address, so the loop
+        // fails to connect and reaches max attempts — a Terminal exit
+        // with NO stop() call. The guarded exit clear must free
+        // is_started so a later start() succeeds.
+        let (session, rt) = test_session();
+        session.set_reconnect_max_attempts(2);
+        session.set_reconnect_enabled(true);
+        rt.block_on(async {
+            session.start();
+            assert!(session.is_started(), "first start must take");
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                while session.is_started() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("reconnect loop did not terminate within 15s");
+            session.start();
+            assert!(
+                session.is_started(),
+                "start after a self-terminated loop must succeed"
+            );
+            session.stop();
+        });
+    }
+
+    #[test]
+    fn superseded_loop_does_not_clear_the_new_loop() {
+        // start → stop → start: the first loop's exit clear must be
+        // suppressed by the epoch guard, or it would clear is_started
+        // under the second loop.
+        let (session, rt) = test_session();
+        rt.block_on(async {
+            session.start();
+            session.stop();
+            session.set_reconnect_enabled(true);
+            session.start();
+            assert!(session.is_started(), "second start must take");
+            // Give the superseded loop ample time to exit and run its
+            // (guarded) clear.
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            assert!(
+                session.is_started(),
+                "superseded loop must not clear the new loop's flag"
+            );
+            session.stop();
+        });
+    }
+
     #[test]
     fn test_tun_url_suffix_handling() {
         assert_eq!(
@@ -2824,7 +2930,7 @@ mod tests {
         });
     }
 
-    /// #74 follow-up + M2: the session stores the push's internal
+    /// #74 follow-up +the session stores the push's internal
     /// resolvers FILTERED (only entries also advertised as dns_servers,
     /// no loopback/link-local/multicast/unspecified/reserved, no v6,
     /// deduped, capped at 4) — a hostile push can't widen the app's
@@ -2907,7 +3013,7 @@ mod tests {
         );
     }
 
-    /// M2 lows: reserved ranges are refused even when advertised, and
+    /// Reserved ranges are refused even when advertised, and
     /// the stored list caps at 4 entries.
     #[test]
     fn internal_dns_filter_refuses_reserved_and_caps_at_four() {
@@ -2941,7 +3047,7 @@ mod tests {
     /// no query in flight) passes the batch through untouched; a
     /// registered query claims exactly its reply and the batch keeps the
     /// rest. This pins the BEHAVIOUR (and kills an inverted-idle
-    /// mutant); the M5 early return itself is a pure optimisation with
+    /// mutant); the early return itself is a pure optimisation with
     /// no observable here.
     #[cfg(feature = "dns")]
     #[test]

@@ -148,6 +148,10 @@ pub(crate) struct AndroidServerSession {
     security: ServerSecurity,
     /// Start/reconnect loop running flag (prevents duplicate loops)
     is_started: AtomicBool,
+    /// Bumped on every start() and stop(): a loop spawned under an
+    /// older epoch exits instead of living on next to its
+    /// replacement.
+    loop_epoch: AtomicU64,
     /// Whether the reconnect loop should keep retrying
     reconnect_enabled: AtomicBool,
     /// Maximum reconnection attempts (0 = unlimited)
@@ -220,6 +224,7 @@ impl AndroidServerSession {
             server_bundle,
             security,
             is_started: AtomicBool::new(false),
+            loop_epoch: AtomicU64::new(0),
             reconnect_enabled: AtomicBool::new(false), // Disabled by default; FFI start enables
             reconnect_max_attempts: AtomicU32::new(0), // 0 = unlimited
             reconnect_initial_delay_ms: AtomicU64::new(1000),
@@ -310,7 +315,7 @@ impl AndroidServerSession {
     }
 
     /// Connect to the VPN server and perform X3DH handshake
-    pub(crate) async fn connect(self: &Arc<Self>) -> Result<()> {
+    pub(crate) async fn connect(self: &Arc<Self>, epoch: u64) -> Result<()> {
         // Early exit if reconnect was disabled (e.g. stopTunnel() called while
         // we were in backoff)
         if !self.reconnect_enabled.load(Ordering::Relaxed) {
@@ -415,6 +420,19 @@ impl AndroidServerSession {
             .await
             .context("Failed to receive VirtualIp")?;
 
+        // Final gate before the shared-state writes: a stop → start
+        // cycle landing during the handshake or the VirtualIp wait
+        // spawned a replacement loop — this one must not publish
+        // tunnel_ip, the process-wide DNS context or MTU, nor spawn a
+        // relay that competes with the new session for packets.
+        if self.loop_epoch.load(Ordering::SeqCst) != epoch
+            || !self.reconnect_enabled.load(Ordering::Relaxed)
+        {
+            return Err(anyhow::anyhow!(
+                "Connection superseded by a stop → start cycle"
+            ));
+        }
+
         // Extract IP address
         let ipv4_str = virtual_ip
             .ipv4
@@ -426,8 +444,7 @@ impl AndroidServerSession {
         // Store tunnel IP, DNS servers, and MTU. DNS goes FIRST:
         // effective_dns_servers treats tunnel_ip.is_some() as
         // "VirtualIp applied", so a read between the two blocks must
-        // never see Some(ip) with the push still empty
-        // (pin).
+        // never see Some(ip) with the push still empty.
         {
             let mut dns = self.dns_servers.lock().unwrap();
             *dns = virtual_ip.dns_servers.clone();
@@ -471,6 +488,15 @@ impl AndroidServerSession {
         // Set state to Connected
         self.notify_state(TunClientState::Connected, Some(&ipv4_str), "Connected")
             .await;
+
+        // The notify awaits above leave a window for a stop → start
+        // cycle to land; re-check before the relay spawns so an old
+        // relay never competes with the new session.
+        if self.loop_epoch.load(Ordering::SeqCst) != epoch {
+            return Err(anyhow::anyhow!(
+                "Connection superseded by a stop → start cycle"
+            ));
+        }
 
         // Start packet relay loop
         let (ws_write, ws_read) = (write, read);
@@ -540,7 +566,7 @@ impl AndroidServerSession {
                     .agree(&validated.bundle)
                     .context("X3DH key agreement failed")?;
 
-                // Third flight (S1): ClientAuth admission proof, then
+                // Third flight: ClientAuth admission proof, then
                 // ServerAccept (or the pending_approval refusal).
                 let wire_identity_ed25519 = validated.bundle.identity_key;
                 let wire_identity_x25519 = validated.bundle.identity_x25519_key;
@@ -1358,6 +1384,7 @@ impl AndroidServerSession {
             return;
         }
 
+        let epoch = self.loop_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let client = Arc::clone(self);
         self.shared.handle.spawn(async move {
             let mut attempts: u32 = 0;
@@ -1365,6 +1392,13 @@ impl AndroidServerSession {
             loop {
                 if !client.reconnect_enabled.load(Ordering::Relaxed) {
                     tun_log!("[AndroidTun] Reconnection disabled, exiting reconnect loop");
+                    break;
+                }
+                // A stop()/start() cycle bumps the epoch: this loop is
+                // superseded and must exit, never living on next to
+                // its replacement (the clear-then-respawn race).
+                if client.loop_epoch.load(Ordering::SeqCst) != epoch {
+                    tun_log!("[AndroidTun] Reconnect loop superseded, exiting");
                     break;
                 }
 
@@ -1413,14 +1447,20 @@ impl AndroidServerSession {
                     while tokio::time::Instant::now().duration_since(start) < dur {
                         if !client.reconnect_enabled.load(Ordering::Relaxed) {
                             tun_log!("[AndroidTun] Reconnection disabled during backoff, stopping");
-                            return;
+                            break;
                         }
                         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                     }
                 }
 
-                match client.connect().await {
+                match client.connect(epoch).await {
                     Ok(()) => {
+                        if client.loop_epoch.load(Ordering::SeqCst) != epoch {
+                            tun_log!(
+                                "[AndroidTun] Reconnect loop superseded after connect, exiting"
+                            );
+                            break;
+                        }
                         tun_log!("[AndroidTun] Connection ended, reconnecting immediately...");
                         attempts = 0;
                         had_successful_session = true;
@@ -1452,17 +1492,29 @@ impl AndroidServerSession {
                 }
             }
 
-            // Loop exited — clear is_started so a future start() can proceed.
-            client.is_started.store(false, Ordering::SeqCst);
+            // Loop exited by itself (Terminal, max attempts, backoff
+            // stop): clear is_started so a future start() can proceed
+            // — but only if no newer loop has been spawned since (a
+            // superseded loop must not clear the new loop's flag).
+            if client.loop_epoch.load(Ordering::SeqCst) == epoch {
+                client.is_started.store(false, Ordering::SeqCst);
+            }
         });
     }
 
     /// Stop the session (disables reconnection and tears down the current relay).
     pub(crate) fn stop(&self) {
         self.reconnect_enabled.store(false, Ordering::Relaxed);
+        // Supersede the running loop before clearing is_started: the
+        // old loop exits on its next epoch check and never lives on
+        // next to a loop a following start() spawns.
+        self.loop_epoch.fetch_add(1, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(());
         self.drop_pending("session stopped");
-        // Note: is_started is cleared by the reconnect loop itself when it exits.
+        // Clear is_started synchronously (as iOS does): a stop followed
+        // straight away by create must see the client as stopped, not
+        // wait for the reconnect loop to exit.
+        self.is_started.store(false, Ordering::SeqCst);
     }
 
     /// Enable / disable the reconnect loop. FFI `rvpnTunStart` calls this with
@@ -1682,6 +1734,57 @@ mod tests {
             false, // is_default
         ));
         (session, rt)
+    }
+
+    #[test]
+    fn terminal_loop_exit_clears_started_and_allows_restart() {
+        // Nothing listens on 127.0.0.1:443, so the loop fails to
+        // connect and reaches max attempts — a Terminal exit with NO
+        // stop() call. The guarded exit clear must free is_started so
+        // a later start() succeeds.
+        let (session, rt) = test_session_with_signed_state(false);
+        session.set_reconnect_max_attempts(2);
+        session.set_reconnect_enabled(true);
+        rt.block_on(async {
+            session.start();
+            assert!(session.is_started(), "first start must take");
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                while session.is_started() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("reconnect loop did not terminate within 15s");
+            session.start();
+            assert!(
+                session.is_started(),
+                "start after a self-terminated loop must succeed"
+            );
+            session.stop();
+        });
+    }
+
+    #[test]
+    fn superseded_loop_does_not_clear_the_new_loop() {
+        // start → stop → start: the first loop's exit clear must be
+        // suppressed by the epoch guard, or it would clear is_started
+        // under the second loop.
+        let (session, rt) = test_session_with_signed_state(false);
+        rt.block_on(async {
+            session.start();
+            session.stop();
+            session.set_reconnect_enabled(true);
+            session.start();
+            assert!(session.is_started(), "second start must take");
+            // Give the superseded loop ample time to exit and run its
+            // (guarded) clear.
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            assert!(
+                session.is_started(),
+                "superseded loop must not clear the new loop's flag"
+            );
+            session.stop();
+        });
     }
 
     #[test]

@@ -43,6 +43,11 @@ type TunnelFallback = Arc<
         + Sync,
 >;
 
+/// Serializes a list-change generation bump against the store-side
+/// re-check + insert: the bump and the insert both happen under this
+/// mutex, so an old-network answer can never slip between them.
+static GENERATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub struct DnsResolver {
     cache: Arc<RwLock<HashMap<String, DnsEntry>>>,
     cache_enabled: bool,
@@ -158,6 +163,11 @@ impl DnsResolver {
             .tunnel_fallback
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The lock covers the WHOLE change: the list write and the
+        // bump land atomically against the store-side re-check.
+        let _gen = GENERATION_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *slot = fallback;
         self.list_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -173,6 +183,11 @@ impl DnsResolver {
         let mut nameservers = self
             .nameservers
             .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The lock covers the WHOLE change: the list write and the
+        // bump land atomically against the store-side re-check.
+        let _gen = GENERATION_LOCK
+            .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *nameservers = resolvers;
         self.no_system_fallback
@@ -308,7 +323,7 @@ impl DnsResolver {
             let restricted_deadline = self
                 .no_system_fallback()
                 .then(|| std::time::Instant::now() + Duration::from_millis(2500));
-            for ns in &nameservers {
+            for (idx, ns) in nameservers.iter().enumerate() {
                 let timeout = match restricted_deadline {
                     Some(d) => {
                         let remaining = d.saturating_duration_since(std::time::Instant::now());
@@ -316,14 +331,22 @@ impl DnsResolver {
                             debug!("restricted DNS budget exhausted for {} (2.5s total)", host);
                             break;
                         }
-                        // The last attempt gets only the remaining
-                        // budget: 4 dead resolvers never exceed 2.5s
-                        // in total.
-                        remaining.min(timeout)
+                        // Reserve 300ms per LATER attempt, then floor
+                        // this attempt at 300ms: a healthy resolver
+                        // behind dead ones still gets a real chance (a
+                        // 150ms LAN resolver must not starve) while
+                        // 4 dead resolvers never exceed 2.5s in total.
+                        let reserve =
+                            Duration::from_millis(300 * (nameservers.len() - idx - 1) as u64);
+                        remaining
+                            .saturating_sub(reserve)
+                            .min(timeout)
+                            .max(Duration::from_millis(300))
                     }
                     None => timeout,
                 };
-                match query_nameserver_udp(*ns, host, retries, timeout).await {
+                let ns = *ns;
+                match query_nameserver_udp(ns, host, retries, timeout).await {
                     Ok((mut ips, ttl_secs)) => {
                         if !self.ipv6_enabled {
                             let before = ips.len();
@@ -430,6 +453,19 @@ impl DnsResolver {
 
         let mut cache = self.cache.write().await;
         self.evict_if_needed(&mut cache).await;
+        // Re-check under the generation lock: the bump in the setters
+        // runs under the same lock, so a list change cannot land
+        // between this check and the insert.
+        let _gen = GENERATION_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if lookup_generation
+            != self
+                .list_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         cache.insert(host.to_string(), entry);
     }
 
@@ -455,6 +491,19 @@ impl DnsResolver {
 
         let mut cache = self.cache.write().await;
         self.evict_if_needed(&mut cache).await;
+        // Re-check under the generation lock: the bump in the setters
+        // runs under the same lock, so a list change cannot land
+        // between this check and the insert.
+        let _gen = GENERATION_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if lookup_generation
+            != self
+                .list_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         cache.insert(host.to_string(), entry);
     }
 
@@ -552,6 +601,16 @@ impl DnsResolver {
 
         let mut cache = self.cache.write().await;
         self.evict_if_needed(&mut cache).await;
+        let _gen = GENERATION_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if generation
+            != self
+                .list_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         cache.insert(host.to_string(), entry);
     }
 
@@ -963,9 +1022,187 @@ mod tests {
         let result = resolver.resolve("deadcap.example.com", 443).await;
         assert!(result.is_err());
         assert!(
-            t0.elapsed() < std::time::Duration::from_millis(2800),
+            t0.elapsed() < std::time::Duration::from_millis(2600),
             "4 dead resolvers must fit the 2.5s total budget, took {:?}",
             t0.elapsed()
         );
+    }
+
+    /// A cached negative from the old list never suppresses a query
+    /// after the list changes: fail against a dead resolver, swap to
+    /// a live one, and the next resolve succeeds at once.
+    #[tokio::test]
+    async fn test_negative_cache_does_not_outlive_list_change() {
+        let dead = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        std::mem::forget(dead);
+        let resolver = DnsResolver::new(true, 300, 1000, true, true, vec![]);
+        resolver.restrict_to_dns_servers(vec![dead_addr]);
+        assert!(resolver.resolve("swap.example.com", 443).await.is_err());
+
+        // A live fake nameserver answers the next lookup.
+        let live = std::sync::Arc::new(
+            tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
+        let live_addr = live.local_addr().unwrap();
+        let responder = live.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = responder.recv_from(&mut buf).await {
+                // Minimal valid A answer: copy the header, QR|RA, one
+                // answer appended as a pointer name + fixed fields.
+                let mut resp = buf[..len].to_vec();
+                resp[2] = 0x81;
+                resp[3] = 0x80;
+                resp[6] = 0;
+                resp[7] = 1;
+                resp.extend_from_slice(&[
+                    0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 7,
+                ]);
+                let _ = responder.send_to(&resp, from).await;
+            }
+        });
+        resolver.restrict_to_dns_servers(vec![live_addr]);
+        let t0 = std::time::Instant::now();
+        let addrs = resolver.resolve("swap.example.com", 443).await;
+        assert!(
+            addrs.is_ok(),
+            "the new list answers immediately, no negative-cache wait"
+        );
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    /// A positive answer stored while a list change waits on the cache
+    /// lock is dropped: the old network's answer must not enter the
+    /// cache under the new generation.
+    #[tokio::test]
+    async fn test_old_generation_positive_store_dropped() {
+        let resolver = DnsResolver::new(true, 300, 1000, true, true, vec![]);
+        // Occupy the cache write lock so the store below waits.
+        let hold = resolver.cache.write().await;
+        let start_gen = resolver
+            .list_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // The store waits on the lock while the list changes.
+        let ((), ()) = tokio::join!(
+            async {
+                resolver
+                    .store_ips_gen(
+                        "late.example.com",
+                        vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                            198, 51, 100, 77,
+                        ))],
+                        None,
+                        start_gen,
+                    )
+                    .await;
+            },
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                resolver.restrict_to_dns_servers(vec![]);
+                drop(hold);
+            }
+        );
+        let cache = resolver.cache.read().await;
+        assert!(
+            cache.get("late.example.com").is_none(),
+            "a store that waited across a list change is dropped"
+        );
+    }
+
+    /// A healthy 150ms resolver behind two dead ones still answers,
+    /// and the whole pass stays inside the 2.5s total budget.
+    #[tokio::test]
+    async fn test_healthy_resolver_behind_dead_ones_is_not_starved() {
+        use std::net::Ipv4Addr;
+        // Two dead endpoints (bound, then forgotten: black holes).
+        let mut nameservers = Vec::new();
+        for _ in 0..2 {
+            let sock = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            nameservers.push(sock.local_addr().unwrap());
+            std::mem::forget(sock);
+        }
+        // The third answers after 150ms.
+        let live = std::sync::Arc::new(
+            tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
+        let live_addr = live.local_addr().unwrap();
+        nameservers.push(live_addr);
+        let responder = live.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = responder.recv_from(&mut buf).await {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                let mut resp = buf[..len].to_vec();
+                resp[2] = 0x81;
+                resp[3] = 0x80;
+                resp[6] = 0;
+                resp[7] = 1;
+                resp.extend_from_slice(&[
+                    0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 9,
+                ]);
+                let _ = responder.send_to(&resp, from).await;
+            }
+        });
+        let resolver = DnsResolver::new(true, 300, 1000, true, true, vec![]);
+        resolver.restrict_to_dns_servers(nameservers);
+        let t0 = std::time::Instant::now();
+        let addrs = resolver.resolve("healthy.example.com", 443).await;
+        assert!(
+            addrs.is_ok(),
+            "the healthy resolver answers within its floored budget"
+        );
+        assert!(
+            t0.elapsed() <= std::time::Duration::from_millis(2600),
+            "the total stays inside the 2.5s budget, took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    /// A resolved name is cached: the second resolve is served from
+    /// the cache and the nameserver sees exactly one query.
+    #[tokio::test]
+    async fn test_resolve_caches_positive_answer() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+        let live = std::sync::Arc::new(
+            tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
+        let live_addr = live.local_addr().unwrap();
+        let queries = std::sync::Arc::new(AtomicUsize::new(0));
+        let responder = live.clone();
+        let counter = queries.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = responder.recv_from(&mut buf).await {
+                counter.fetch_add(1, AOrd::SeqCst);
+                let mut resp = buf[..len].to_vec();
+                resp[2] = 0x81;
+                resp[3] = 0x80;
+                resp[6] = 0;
+                resp[7] = 1;
+                resp.extend_from_slice(&[
+                    0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 11,
+                ]);
+                let _ = responder.send_to(&resp, from).await;
+            }
+        });
+        let resolver = DnsResolver::new(true, 300, 1000, true, true, vec![live_addr]);
+        let first = resolver.resolve("cached.example.com", 443).await;
+        assert!(first.is_ok());
+        let second = resolver.resolve("cached.example.com", 443).await;
+        assert!(second.is_ok());
+        assert_eq!(
+            queries.load(AOrd::SeqCst),
+            1,
+            "the second resolve is a cache hit"
+        );
+        let cache = resolver.cache.read().await;
+        assert!(cache.get("cached.example.com").is_some());
     }
 }

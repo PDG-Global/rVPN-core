@@ -598,6 +598,9 @@ pub struct IosTunClient {
     /// are created eagerly (cheap — no sockets) but started lazily via
     /// `ensure_session_started`.
     sessions: HashMap<String, Arc<ServerSession>>,
+    /// Set on the first start; with `any_session_running` it tells a
+    /// create whether the reused client ran a session before.
+    ever_started: std::sync::atomic::AtomicBool,
     /// Compiled static routing rules (domain + CIDR). `None` when
     /// `extra_servers` is empty — the single-server fast path, where the
     /// uplink demux short-circuits before parsing anything.
@@ -839,6 +842,7 @@ impl IosTunClient {
             shared,
             default_session,
             sessions,
+            ever_started: std::sync::atomic::AtomicBool::new(false),
             router,
             route_map,
         })
@@ -1134,7 +1138,7 @@ impl IosTunClient {
 
     /// The named exit session, when configured (DEFAULT_SERVER_NAME
     /// resolves to the default session). Custom-mode DNS uses it to
-    /// resolve routed names through their own exit (H3, Android parity).
+    /// resolve routed names through their own exit (Android parity).
     #[cfg(feature = "dns")]
     pub(crate) fn session_for_exit(&self, name: &str) -> Option<Arc<ServerSession>> {
         if name == DEFAULT_SERVER_NAME {
@@ -1149,6 +1153,31 @@ impl IosTunClient {
     pub(crate) fn test_apply_push(&self, virtual_ip: &rvpn_core::protocol::VirtualIp) {
         self.default_session
             .apply_virtual_ip_assignment("10.200.0.2", virtual_ip);
+    }
+
+    /// Any session still running: a stopped-but-not-destroyed client
+    /// reports false, so a create reusing it gets a fresh runtime
+    /// state.
+    pub(crate) fn any_session_running(&self) -> bool {
+        self.sessions.values().any(|s| s.is_started())
+    }
+
+    /// Test-only: mark the client as having run a session that then
+    /// stopped (drives the create-path reset without a live loop).
+    #[cfg(test)]
+    pub(crate) fn test_mark_started_then_stopped(&self) {
+        self.ever_started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Consume the started-then-stopped state: true once per
+    /// stop→start cycle, so the create path resets the runtime state
+    /// exactly once and a report delivered after that reset survives
+    /// the second create rvpnStart issues.
+    pub(crate) fn take_started_then_stopped(&self) -> bool {
+        self.ever_started
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+            && !self.any_session_running()
     }
 
     /// Start the named session's connect/reconnect loop if it isn't running
@@ -1262,6 +1291,13 @@ impl IosTunClient {
     /// This method is idempotent — calling it multiple times has no effect.
     pub fn start(self: &Arc<Self>) {
         self.default_session.start();
+        // Only after the session's CAS won: a create landing between
+        // the flag set and the loop actually running must not see
+        // started-then-stopped.
+        if self.default_session.is_started() {
+            self.ever_started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// Set whether reconnection is enabled
@@ -1365,7 +1401,7 @@ pub(crate) fn choose_exit_name(
     }
 }
 
-/// The Apple DNS-mode resolution (L3 ruling): compared
+/// The Apple DNS-mode resolution: compared
 /// case-insensitively; unknown values warn and fall back to "server";
 /// a MISSING mode is "server" even with a non-empty dns_servers list
 /// (no legacy inference on Apple — the app editor sets the mode
@@ -1390,7 +1426,7 @@ mod tests {
     #[test]
     fn resolve_apple_dns_mode_cases() {
         // Case-insensitive, exact match only; unknown and missing both
-        // resolve to "server" — no legacy inference from a list (L3).
+        // resolve to "server" — no legacy inference from a list.
         assert_eq!(resolve_apple_dns_mode(Some("custom")), "custom");
         assert_eq!(resolve_apple_dns_mode(Some("CUSTOM")), "custom");
         assert_eq!(resolve_apple_dns_mode(Some("Custom")), "custom");

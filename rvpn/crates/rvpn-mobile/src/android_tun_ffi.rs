@@ -81,6 +81,11 @@ use rvpn_split_tunnel::SplitTunnel;
 // ============================================================================
 
 // Use Mutex<Option> instead of OnceCell so we can clear and recreate on reconnect.
+/// Creation in progress: two concurrent creates must not both pass
+/// the already-created check (each would reset the runtime state and
+/// build its own client).
+static TUN_CLIENT_CREATING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static TUN_CLIENT: parking_lot::Mutex<Option<Arc<AndroidTunClient>>> =
     parking_lot::Mutex::new(None);
 // The tokio Runtime is owned HERE (the FFI/lifecycle boundary), never by the
@@ -568,7 +573,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
 
     // Custom mode (public #66): Tunnel-decision queries go to the
     // user's own resolvers through the tunnel — the DoH /dns legs are
-    // NOT started at all (M4: the server must not see a live
+    // NOT started at all: the server must not see a live
     // /dns session that carries no queries). Mirrors the custom branch
     // of the Apple core's ios_tun_ffi.rs::start_dns_proxy_for_direct_tun.
     let custom_dns_client = match &plan {
@@ -709,7 +714,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
         client.config_physical_dns_servers(),
     ));
 
-    // Custom mode wiring (the plan was computed above, M2/M4): the
+    // Custom mode wiring (the plan was computed above, the
     // user's own resolvers resolve via tunnel injection — queries never
     // reach the server's /dns. Routed names go through their exit's
     // session : the hook lazily starts the exit session and returns
@@ -830,11 +835,6 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunCreate(
 }
 
 fn create_tun_client_impl(json_str: &str) -> c_int {
-    // A new session must not inherit the last session's runtime
-    // physical-DNS report or tunnel context (the process statics
-    // survive stop/start). Done at CREATE (covers rvpnStart and
-    // rvpnTunCreate) so a ConnectivityManager callback arriving
-    // between create and start survives to publish.
     logcat_info!("create_tun_client_impl() called");
 
     let config: TunConfig = match serde_json::from_str::<TunConfig>(json_str) {
@@ -897,9 +897,64 @@ fn create_tun_client_impl(json_str: &str) -> c_int {
 
     logcat_info!("Files validated, creating AndroidTunClient...");
 
-    if TUN_CLIENT.lock().clone().is_some() {
-        logcat_info!("[WARN]  TUN client already created");
+    {
+        let existing = TUN_CLIENT.lock().clone();
+        if let Some(client) = existing {
+            if client.any_session_running() {
+                logcat_info!("[WARN]  TUN client already created");
+                return SUCCESS;
+            }
+            // A started-then-stopped client is reused, but the new
+            // start must not keep the old network's report. A
+            // created-but-never-started client keeps any report
+            // delivered between create and start.
+            if client.take_started_then_stopped() {
+                crate::dns_server::reset_physical_dns_runtime();
+                logcat_info!(
+                    "[WARN]  TUN client was started and stopped; reusing with a fresh runtime state"
+                );
+            }
+            return SUCCESS;
+        }
+    }
+
+    // Claim creation: the already-created check above releases the
+    // lock before the client is built, so two concurrent creates
+    // could otherwise both pass it and both reset. The guard releases
+    // the claim on every exit path, success or error.
+    struct CreatingGuard;
+    impl Drop for CreatingGuard {
+        fn drop(&mut self) {
+            TUN_CLIENT_CREATING.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    if TUN_CLIENT_CREATING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        logcat_info!("[WARN]  TUN client creation already in progress");
         return SUCCESS;
+    }
+    let _creating = CreatingGuard;
+    {
+        let existing = TUN_CLIENT.lock().clone();
+        if let Some(client) = existing {
+            if client.any_session_running() {
+                logcat_info!("[WARN]  TUN client already created");
+                return SUCCESS;
+            }
+            // Started-then-stopped: reuse with a fresh runtime state
+            // (see the first check above).
+            if client.take_started_then_stopped() {
+                crate::dns_server::reset_physical_dns_runtime();
+            }
+            return SUCCESS;
+        }
     }
 
     // Only a client actually created below gets a fresh runtime state:
