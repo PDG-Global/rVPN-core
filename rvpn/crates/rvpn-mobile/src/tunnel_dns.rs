@@ -738,15 +738,27 @@ pub fn android_session_uplink(
         let handle = handle.clone();
         Box::pin(async move {
             let client = weak.upgrade().ok_or_else(|| anyhow!("tun client gone"))?;
-            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (mut tx, rx) = tokio::sync::oneshot::channel();
             handle.spawn(async move {
                 // The caller's deadline may have already elapsed: a closed
                 // receiver means nobody is waiting — drop the packet
-                // instead of emitting a stray late query (gate low).
+                // instead of emitting a stray late query, and cancel a
+                // send still parked on the uplink when the caller stops
+                // waiting mid-flight (gate low).
                 if tx.is_closed() {
                     return;
                 }
-                let _ = tx.send(client.send_dns_packet_to_server(packet).await);
+                let send = client.send_dns_packet_to_server(packet);
+                tokio::pin!(send);
+                let result = tokio::select! {
+                    result = send => Some(result),
+                    // Sender::closed() completes when the receiver is
+                    // dropped (caller stopped waiting).
+                    _ = tx.closed() => None,
+                };
+                if let Some(result) = result {
+                    let _ = tx.send(result);
+                }
             });
             rx.await
                 .context("uplink task dropped")?
@@ -766,13 +778,22 @@ pub fn session_uplink(
         let handle = handle.clone();
         Box::pin(async move {
             let client = weak.upgrade().ok_or_else(|| anyhow!("tun client gone"))?;
-            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (mut tx, rx) = tokio::sync::oneshot::channel();
             handle.spawn(async move {
-                // See android_session_uplink: skip a send nobody waits on.
+                // See android_session_uplink: skip a send nobody waits on,
+                // and cancel one still in flight when the caller leaves.
                 if tx.is_closed() {
                     return;
                 }
-                let _ = tx.send(client.send_packet_to_server(packet).await);
+                let send = client.send_packet_to_server(packet);
+                tokio::pin!(send);
+                let result = tokio::select! {
+                    result = send => Some(result),
+                    _ = tx.closed() => None,
+                };
+                if let Some(result) = result {
+                    let _ = tx.send(result);
+                }
             });
             rx.await
                 .context("uplink task dropped")?
@@ -1250,6 +1271,19 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(2700),
             "the floor stops the walk at the budget: {elapsed:?}"
+        );
+        // F1 pinning: r1's send completed and its RECEIVE timed out, so
+        // it is marked; r2's SEND timed out inside its remainder, and a
+        // send timeout is an Injection failure — local, never marks
+        // (kills the mutant that reclassifies a send timeout as
+        // Timeout and marks).
+        assert!(
+            c.demux.is_marked_for_test(0),
+            "r1 receive-timeout marks the resolver"
+        );
+        assert!(
+            !c.demux.is_marked_for_test(1),
+            "a send timeout never marks the resolver"
         );
     }
 

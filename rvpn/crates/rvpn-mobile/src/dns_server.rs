@@ -422,17 +422,21 @@ impl DnsServer {
                 // Learn the answer into the route map with the ANSWER's
                 // TTL (review — a fixed 60 s let long-lived flows
                 // fall back to the default exit), so the traffic follows
-                // the exit the name resolved through. The DoH path does
-                // the same in resolve_remote.
+                // the exit the name resolved through. ONE clamped
+                // minimum feeds the route map AND every record handed
+                // to the app, as the DoH paths already do: a raw minimum
+                // for the route with per-record clamps for the app let
+                // the route die while the app still held the answer
+                // (MED1 in a rarer shape).
+                let ttl =
+                    Self::clamped_route_ttl(addrs.iter().map(|(_, t)| *t).min().unwrap_or(60));
                 if let Some(exit_name) = exit {
-                    let ttl = addrs.iter().map(|(_, t)| *t).min().unwrap_or(60);
                     let plain: Vec<IpAddr> = addrs.iter().map(|(a, _)| *a).collect();
                     self.note_routed_answer(exit_name, &plain, ttl);
                 }
                 let mut response = self.make_base_response(request);
                 response.metadata.response_code = ResponseCode::NoError;
-                for (addr, ttl) in addrs {
-                    let ttl = Self::clamped_route_ttl(ttl);
+                for (addr, _ttl) in addrs {
                     match addr {
                         IpAddr::V4(v4) if query_type == RecordType::A => {
                             response.add_answer(Record::from_rdata(
@@ -2517,7 +2521,10 @@ mod tests {
             },
         );
 
-        // Case 1: mixed TTLs 300/60 -> learned with the MIN (60).
+        // Case 1: mixed TTLs 300/60 -> ONE clamped minimum (60) feeds
+        // the route map AND every record handed to the app (L1: a raw
+        // min for the route with per-record clamps for the app let the
+        // route expire while the app still held the answer).
         let client = TunnelDnsClient::new(
             vec![resolver],
             Arc::new(StdMutex::new(Some(tun_ip))),
@@ -2544,9 +2551,10 @@ mod tests {
             .resolve_custom(&request, &name, RecordType::A, Some("sg"))
             .await;
         assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-        // The response records carry their own TTLs.
+        // The response records carry the same clamped minimum the route
+        // learned — never longer than the route's lifetime.
         let resp_ttls: Vec<u32> = response.answers.iter().map(|r| r.ttl).collect();
-        assert_eq!(resp_ttls, vec![300, 60]);
+        assert_eq!(resp_ttls, vec![60, 60]);
         let ttl = route_map
             .lock()
             .unwrap()

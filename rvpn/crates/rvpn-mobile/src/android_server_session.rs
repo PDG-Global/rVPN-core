@@ -37,9 +37,7 @@ use tungstenite::handshake::client::generate_key;
 
 use rvpn_core::crypto::ratchet::RatchetMessage;
 use rvpn_core::crypto::x3dh::X3DHInitiator;
-use rvpn_core::crypto::{
-    DoubleRatchet, EphemeralKey, IdentityKey, RatchetVersion, X3DHPublicBundle,
-};
+use rvpn_core::crypto::{DoubleRatchet, EphemeralKey, IdentityKey, X3DHPublicBundle};
 use rvpn_core::protocol::padding::{pad_packet, unpad_packet};
 use rvpn_core::protocol::{
     ControlMessage, HandshakeMessage, MultiplexedFrame, PayloadType, VirtualIp,

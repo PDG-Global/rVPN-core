@@ -893,7 +893,9 @@ pub enum DnsProxyPlan {
 /// starts NONE — not even per-exit — while server mode starts one per
 /// secondary exit. Generic so the FFI passes its session-info tuples
 /// through untouched.
-#[cfg(feature = "dns")]
+// Used by android_tun_ffi (Android target only) and by unit tests; on a
+// host android-direct-tun check nothing else references them (L3).
+#[cfg(all(feature = "dns", any(target_os = "android", test)))]
 pub(crate) fn doh_legs_for_plan<T>(plan: &DnsProxyPlan, extra: Vec<T>) -> Vec<T> {
     match plan {
         DnsProxyPlan::Server => extra,
@@ -905,7 +907,8 @@ pub(crate) fn doh_legs_for_plan<T>(plan: &DnsProxyPlan, extra: Vec<T>) -> Vec<T>
 /// mode (review): the default server plus every secondary exit. A
 /// reconnecting exit resolves its own hostname while its tunnel is
 /// down; routing that through the tunnel deadlocks the reconnect.
-#[cfg(feature = "dns")]
+// Used by android_tun_ffi (Android target only) and by unit tests (L3).
+#[cfg(all(feature = "dns", any(target_os = "android", test)))]
 pub(crate) fn proxy_server_hostnames(server_host: &str, exit_hosts: Vec<String>) -> Vec<String> {
     let mut v = vec![server_host.to_string()];
     v.extend(exit_hosts);
