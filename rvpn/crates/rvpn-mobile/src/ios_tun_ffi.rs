@@ -715,6 +715,11 @@ const ERROR_IDENTITY_MISMATCH: c_int = -20;
 /// The `config_json` pointer must be a valid null-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn rvpn_tun_create(config_json: *const c_char) -> c_int {
+    // A new session must not inherit the last session's runtime
+    // physical-DNS report or tunnel context (the process statics
+    // survive stop/start). Done at CREATE so a path-monitor update
+    // arriving before start survives to publish.
+    crate::dns_server::reset_physical_dns_runtime();
     // Initialize tracing if not already done (Swift may call rvpn_tun_create directly
     // without calling rvpn_initialize first)
     init_tracing();
@@ -885,10 +890,6 @@ pub unsafe extern "C" fn rvpn_tun_create(config_json: *const c_char) -> c_int {
 #[no_mangle]
 pub extern "C" fn rvpn_tun_start() -> c_int {
     info!("[IOS_TUN_FFI] rvpn_tun_start() called");
-
-    // A new session must not inherit the last session's runtime
-    // physical-DNS report (the process static survives stop/start).
-    crate::dns_server::reset_physical_dns_runtime();
 
     // Get the client
     let client = match TUN_CLIENT.lock().unwrap().as_ref() {
@@ -2405,7 +2406,6 @@ mod apple_dns_wiring_tests {
         *TUN_CLIENT.lock().unwrap() = prev;
     }
 
-
     /// A restart with dead DNS dials the persisted last-good IP for the
     /// configured host; a working resolution wins over the file.
     #[test]
@@ -2450,18 +2450,16 @@ mod apple_dns_wiring_tests {
 
         // Dead DNS: the .invalid name never resolves — the persisted IP
         // for THIS host is the dial target.
-        let client = IosTunClient::new(&mk("dead-dns.invalid:443/tun"), test_runtime_handle())
-            .unwrap();
+        let client =
+            IosTunClient::new(&mk("dead-dns.invalid:443/tun"), test_runtime_handle()).unwrap();
         assert_eq!(client.server_ip(), Some(persisted));
 
         // A successful resolution wins over the file (and a stale entry
         // for a different host is never used).
-        let client2 =
-            IosTunClient::new(&mk("127.0.0.1:443/tun"), test_runtime_handle()).unwrap();
+        let client2 = IosTunClient::new(&mk("127.0.0.1:443/tun"), test_runtime_handle()).unwrap();
         assert_eq!(
             client2.server_ip(),
             Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
         );
     }
-
 }

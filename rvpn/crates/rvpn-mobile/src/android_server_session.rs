@@ -433,18 +433,19 @@ impl AndroidServerSession {
             *dns = virtual_ip.dns_servers.clone();
             let mut internal_dns = self.internal_dns_servers.lock().unwrap();
             *internal_dns = virtual_ip.internal_dns_servers.clone();
-            drop(internal_dns);
-            // Publish the live tunnel addressing for the physical-DNS
-            // self-loop filter.
-            crate::dns_server::set_tun_dns_context(
-                self.get_tunnel_ip()
-                    .and_then(|ip| ip.parse::<std::net::IpAddr>().ok()),
-                self.get_internal_dns_servers(),
-            );
         }
         {
             let mut tunnel_ip = self.tunnel_ip.lock().unwrap();
             *tunnel_ip = Some(ipv4_str.clone());
+        }
+        // Publish the live tunnel addressing for the physical-DNS
+        // self-loop filter — after the tunnel IP is stored, and only
+        // for the default session (an extra exit must not overwrite it).
+        if self.is_default {
+            crate::dns_server::set_tun_dns_context(
+                ipv4_str.parse::<std::net::IpAddr>().ok(),
+                self.get_internal_dns_servers(),
+            );
         }
         {
             let mut mtu = self.mtu.lock().unwrap();

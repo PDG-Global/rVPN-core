@@ -20,7 +20,10 @@ pub fn last_server_ip_path(identity_key_path: &std::path::Path) -> std::path::Pa
 /// Public Internet addresses only — a persisted private/loopback IP
 /// would dial into the local network after a restart.
 fn is_public_ip(ip: &std::net::IpAddr) -> bool {
-    match ip {
+    // Canonicalize first: a v4-mapped v6 literal (::ffff:192.168.1.1)
+    // must be judged by its v4 classes.
+    let ip = ip.to_canonical();
+    match &ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
             !(v4.is_private()
@@ -55,10 +58,7 @@ pub fn load_last_server_ip(
         let mut parts = line.split_whitespace();
         if let (Some(h), Some(ip)) = (parts.next(), parts.next()) {
             if h == host {
-                return ip
-                    .parse::<std::net::IpAddr>()
-                    .ok()
-                    .filter(is_public_ip);
+                return ip.parse::<std::net::IpAddr>().ok().filter(is_public_ip);
             }
         }
     }
@@ -83,18 +83,24 @@ pub fn store_last_server_ip(identity_key_path: &std::path::Path, host: &str, ip:
         .unwrap_or_default();
     lines.push(format!("{host} {ip}"));
     let tmp = path.with_extension("last-server-ip.tmp");
-    if let Err(e) = std::fs::write(&tmp, lines.join("\n") + "\n") {
+    // 0600 at open time, not after the write (no world-readable window).
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = opts
+        .open(&tmp)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, (lines.join("\n") + "\n").as_bytes()));
+    if let Err(e) = written {
         warn!(
             "[Tun] failed to persist the server IP to {}: {}",
             tmp.display(),
             e
         );
         return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
     if let Err(e) = std::fs::rename(&tmp, &path) {
         warn!(

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
@@ -24,6 +24,11 @@ struct DnsEntry {
     /// If true, this is a negative cache entry (lookup failed).
     /// Kept for a short TTL to prevent retry storms during outages.
     failed: bool,
+    /// The resolver-list generation when the entry was stored. A
+    /// negative entry from an older generation never hits: a list
+    /// change (physical-DNS update/clear/stale) flushes failures
+    /// without taking the cache write lock.
+    generation: u64,
 }
 
 /// DNS resolver with caching
@@ -55,6 +60,10 @@ pub struct DnsResolver {
     /// Tunnel-backed decision lookup for the stale-physical-list state
     /// (stale physical list); None normally.
     tunnel_fallback: std::sync::RwLock<Option<TunnelFallback>>,
+    /// Bumped whenever the restricted list or the tunnel fallback
+    /// changes; negative cache entries from an older generation are
+    /// treated as misses.
+    list_generation: AtomicU64,
     /// Ensures only one cleanup task is spawned even if start_cleanup_task is called multiple times
     cleanup_started: AtomicBool,
 }
@@ -125,6 +134,7 @@ impl DnsResolver {
             nameservers: std::sync::RwLock::new(with_last_resort_nameservers(&nameservers)),
             no_system_fallback: AtomicBool::new(false),
             tunnel_fallback: std::sync::RwLock::new(None),
+            list_generation: AtomicU64::new(0),
             cleanup_started: AtomicBool::new(false),
         }
     }
@@ -150,6 +160,8 @@ impl DnsResolver {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *slot = fallback;
+        self.list_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Replace the resolver list with EXACTLY these servers and
@@ -166,6 +178,8 @@ impl DnsResolver {
         *nameservers = resolvers;
         self.no_system_fallback
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.list_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The effective resolver list (tests and diagnostics).
@@ -194,12 +208,21 @@ impl DnsResolver {
             if let Some(entry) = cache.get(host) {
                 if entry.cached_at.elapsed() < entry.ttl {
                     if entry.failed {
-                        debug!("DNS negative cache hit for {} (recently failed)", host);
-                        return Err(anyhow::anyhow!(
-                            "DNS lookup failed for {}: cached failure (TTL {}s remaining)",
-                            host,
-                            entry.ttl.as_secs() - entry.cached_at.elapsed().as_secs()
-                        ));
+                        // A list change (physical-DNS update/clear/
+                        // stale) flushes failures: older-generation
+                        // negatives fall through to a fresh lookup.
+                        if entry.generation
+                            == self
+                                .list_generation
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            debug!("DNS negative cache hit for {} (recently failed)", host);
+                            return Err(anyhow::anyhow!(
+                                "DNS lookup failed for {}: cached failure (TTL {}s remaining)",
+                                host,
+                                entry.ttl.as_secs() - entry.cached_at.elapsed().as_secs()
+                            ));
+                        }
                     }
                     let addrs: Vec<SocketAddr> = entry
                         .ips
@@ -361,6 +384,9 @@ impl DnsResolver {
     /// Store IPs in cache keyed by hostname.
     /// `ttl` overrides the default cache TTL when provided (e.g. actual TTL from a DNS response).
     async fn store_ips(&self, host: &str, ips: Vec<IpAddr>, ttl: Option<Duration>) {
+        let generation = self
+            .list_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         if !self.cache_enabled {
             return;
         }
@@ -369,6 +395,7 @@ impl DnsResolver {
             cached_at: Instant::now(),
             ttl: ttl.unwrap_or(self.cache_ttl),
             failed: false,
+            generation,
         };
 
         let mut cache = self.cache.write().await;
@@ -378,6 +405,9 @@ impl DnsResolver {
 
     /// Store a negative cache entry (failed lookup) with short TTL to suppress retry storms.
     async fn store_failure(&self, host: &str) {
+        let generation = self
+            .list_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         if !self.cache_enabled {
             return;
         }
@@ -387,6 +417,7 @@ impl DnsResolver {
             cached_at: Instant::now(),
             ttl: Duration::from_secs(FAILURE_TTL_SECS),
             failed: true,
+            generation,
         };
 
         let mut cache = self.cache.write().await;
@@ -472,6 +503,9 @@ impl DnsResolver {
 
     /// Store IPs with a specific TTL.
     pub async fn store_with_ttl(&self, host: &str, ips: Vec<IpAddr>, ttl: Duration) {
+        let generation = self
+            .list_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         if !self.cache_enabled {
             return;
         }
@@ -480,6 +514,7 @@ impl DnsResolver {
             cached_at: Instant::now(),
             ttl,
             failed: false,
+            generation,
         };
 
         let mut cache = self.cache.write().await;

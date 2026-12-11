@@ -982,6 +982,9 @@ fn create_tun_client_impl(json_str: &str) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunStart() -> c_int {
+    // Direct-entry parity with rvpnStart: a new session must not
+    // inherit the last session's runtime physical-DNS report.
+    crate::dns_server::reset_physical_dns_runtime();
     logcat_info!("[Android_TUN_FFI] rvpnTunStart() called");
 
     let client = match TUN_CLIENT.lock().clone() {
