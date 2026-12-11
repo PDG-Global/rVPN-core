@@ -92,6 +92,14 @@ impl RouteMap {
         }
     }
 
+    /// Time until the entry expires (tests).
+    #[cfg(test)]
+    pub fn expires_in(&self, ip: &IpAddr) -> Option<Duration> {
+        self.inner
+            .get(ip)
+            .map(|e| e.expires.saturating_duration_since(Instant::now()))
+    }
+
     /// Number of live + not-yet-swept entries (diagnostics/tests).
     #[cfg(test)]
     pub fn len(&self) -> usize {

@@ -37,9 +37,7 @@ use tungstenite::handshake::client::generate_key;
 
 use rvpn_core::crypto::ratchet::RatchetMessage;
 use rvpn_core::crypto::x3dh::X3DHInitiator;
-use rvpn_core::crypto::{
-    DoubleRatchet, EphemeralKey, IdentityKey, RatchetVersion, X3DHPublicBundle,
-};
+use rvpn_core::crypto::{DoubleRatchet, EphemeralKey, IdentityKey, X3DHPublicBundle};
 use rvpn_core::protocol::padding::{pad_packet, unpad_packet};
 use rvpn_core::protocol::{
     ControlMessage, HandshakeMessage, MultiplexedFrame, PayloadType, VirtualIp,
@@ -94,6 +92,14 @@ pub(crate) struct AndroidSharedContext {
     /// primary address — accepts packets that arrived via a secondary exit.
     /// `None` until the default session's first VirtualIp.
     pub primary_tunnel_ip: Arc<std::sync::Mutex<Option<std::net::Ipv4Addr>>>,
+    /// Outstanding custom-mode DNS queries (public #66 app side): an
+    /// inbound UDP/53 reply whose exact 4-tuple matches a waiting query
+    /// is diverted to it instead of Android. The downlink
+    /// rewrites an exit-routed reply's destination back to the primary
+    /// tunnel IP first, so secondary-exit replies still match. Empty
+    /// unless custom mode is on.
+    #[cfg(feature = "dns")]
+    pub dns_demux: Arc<crate::tunnel_dns::DnsDemux>,
 }
 
 /// AndroidServerSession - all state and logic for ONE exit-server connection.
@@ -420,7 +426,7 @@ impl AndroidServerSession {
         // Store tunnel IP, DNS servers, and MTU. DNS goes FIRST:
         // effective_dns_servers treats tunnel_ip.is_some() as
         // "VirtualIp applied", so a read between the two blocks must
-        // never see Some(ip) with the push still empty (Thomas's review
+        // never see Some(ip) with the push still empty (review
         // low).
         {
             let mut dns = self.dns_servers.lock().unwrap();
@@ -441,9 +447,7 @@ impl AndroidServerSession {
         // carries — publish it so secondary sessions can rewrite their
         // downlink packets back to it.
         if self.is_default {
-            if let Ok(v4) = ipv4_str.parse::<std::net::Ipv4Addr>() {
-                *self.shared.primary_tunnel_ip.lock().unwrap() = Some(v4);
-            }
+            self.on_default_virtual_ip(&ipv4_str);
         }
 
         // Secondary exits start lazily, so the first routed packets may have
@@ -950,27 +954,11 @@ impl AndroidServerSession {
                                                     }
                                                 }
                                             } else {
-                                                let mut packet = frame.payload.to_vec();
-                                                if !this.is_default {
-                                                    // Secondary exit: the OS tun
-                                                    // interface carries only the primary
-                                                    // (default) session's address, so
-                                                    // rewrite dst session-IP → primary.
-                                                    let primary = *this.shared.primary_tunnel_ip.lock().unwrap();
-                                                    match primary {
-                                                        Some(primary) => {
-                                                            crate::nat_rewrite::rewrite_dst_ip(&mut packet, primary);
-                                                        }
-                                                        None => {
-                                                            // Startup race: a secondary
-                                                            // downlink packet arrived before
-                                                            // the primary session's
-                                                            // VirtualIp. Drop it.
-                                                            tun_log!("[AndroidTun] Downlink packet on secondary exit dropped: primary tunnel IP not yet assigned");
-                                                            continue;
-                                                        }
-                                                    }
-                                                }
+                                                let Some(packet) =
+                                                    this.downlink_frame_for_app(frame.payload.to_vec())
+                                                else {
+                                                    continue;
+                                                };
                                                 tun_log!("[AndroidTun] Server->Android: flow_id={} sending {} bytes to Android", frame.flow_id, packet.len());
                                                 if to_swift_sender.send(packet).await.is_err() {
                                                     tun_log!("[AndroidTun] Server->Android: Android receiver closed");
@@ -1115,6 +1103,61 @@ impl AndroidServerSession {
         encrypted
             .to_bytes()
             .context("Failed to serialize keepalive RatchetMessage")
+    }
+
+    /// The shared cross-session context.
+    // Used by the android-target FFI and tests only.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[cfg(feature = "dns")]
+    pub(crate) fn shared(&self) -> &Arc<AndroidSharedContext> {
+        &self.shared
+    }
+
+    /// Default-session VirtualIp side effects (connect AND reconnect):
+    /// publish the address for secondary sessions and clear the
+    /// custom-mode DNS resolver marks — a new session re-tries a
+    /// resolver that recovered while we were down at the user's
+    /// preferred position (the reconnect pin; marks never expire on
+    /// their own).
+    fn on_default_virtual_ip(&self, ipv4_str: &str) {
+        if let Ok(v4) = ipv4_str.parse::<std::net::Ipv4Addr>() {
+            *self.shared.primary_tunnel_ip.lock().unwrap() = Some(v4);
+        }
+        #[cfg(feature = "dns")]
+        self.shared.dns_demux.clear_marks();
+    }
+
+    /// The per-frame downlink path (extracted so the receive-path test
+    /// drives exactly what the RX loop runs): secondary-exit dst rewrite
+    /// to the primary tunnel IP, then the custom-mode DNS demux.
+    /// Returns None when the packet was consumed (startup race drop, or
+    /// claimed by a waiting query — it never reaches Android).
+    fn downlink_frame_for_app(&self, mut packet: Vec<u8>) -> Option<Vec<u8>> {
+        if !self.is_default {
+            // Secondary exit: the OS tun interface carries only the
+            // primary (default) session's address, so rewrite dst
+            // session-IP → primary.
+            let primary = *self.shared.primary_tunnel_ip.lock().unwrap();
+            match primary {
+                Some(primary) => {
+                    crate::nat_rewrite::rewrite_dst_ip(&mut packet, primary);
+                }
+                None => {
+                    // Startup race: a secondary downlink packet arrived
+                    // before the primary session's VirtualIp. Drop it.
+                    tun_log!("[AndroidTun] Downlink packet on secondary exit dropped: primary tunnel IP not yet assigned");
+                    return None;
+                }
+            }
+        }
+        // Custom-mode DNS demux (public #66 app side): a UDP/53 reply
+        // for an outstanding TunnelDnsClient query goes to the demux,
+        // not Android.
+        #[cfg(feature = "dns")]
+        if self.shared.dns_demux.try_divert(&packet) {
+            return None;
+        }
+        Some(packet)
     }
 
     /// Get the assigned tunnel IP
@@ -1470,6 +1513,97 @@ impl AndroidServerSession {
 mod tests {
     use super::*;
 
+    /// A new VirtualIp clears the custom-mode resolver marks (gate
+    /// reconnect pin): a resolver marked dead mid-session re-enters at
+    /// the user's preferred position after a reconnect.
+    #[cfg(feature = "dns")]
+    #[test]
+    fn virtual_ip_clears_dns_marks() {
+        let (session, _rt) = test_session();
+        // Size the marks vector by constructing a client on the shared
+        // demux, then mark the resolver dead.
+        let _client = crate::tunnel_dns::TunnelDnsClient::new(
+            vec![std::net::Ipv4Addr::new(9, 9, 9, 9)],
+            Arc::new(std::sync::Mutex::new(Some(PRIMARY))),
+            Arc::clone(&session.shared.dns_demux),
+            Arc::new(|_packet| Box::pin(async { Ok(()) })),
+        )
+        .unwrap();
+        session.shared.dns_demux.mark_for_test(0);
+        assert!(session.shared.dns_demux.is_marked_for_test(0));
+        session.on_default_virtual_ip("10.200.0.2");
+        assert!(
+            !session.shared.dns_demux.is_marked_for_test(0),
+            "a new VirtualIp clears the session-scoped marks"
+        );
+        assert_eq!(
+            *session.shared.primary_tunnel_ip.lock().unwrap(),
+            Some(PRIMARY),
+            "the address is published for secondary sessions"
+        );
+    }
+
+    /// H2 (review): the Android downlink diverts custom-mode DNS replies
+    /// to the demux instead of the app — driven through the session's
+    /// receive path (`downlink_frame_for_app`, the exact fn the RX loop
+    /// calls), so deleting the hook fails this test.
+    #[cfg(feature = "dns")]
+    #[test]
+    fn downlink_diverts_custom_dns_replies() {
+        use hickory_proto::op::{Message, MessageType, OpCode, Query};
+        use hickory_proto::rr::{rdata, Name, RData, Record, RecordType};
+        use std::net::Ipv4Addr;
+
+        let (session, _rt) = test_session();
+        // The shared primary IP is set (the default session's VirtualIp
+        // arrived): the secondary-session rewrite has something to map
+        // to, and the packet (already addressed to PRIMARY) passes the
+        // rewrite unchanged.
+        *session.shared.primary_tunnel_ip.lock().unwrap() = Some(PRIMARY);
+        let demux = Arc::clone(&session.shared.dns_demux);
+        let resolver = Ipv4Addr::new(9, 9, 9, 9);
+        let eph: u16 = 54321;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let fqdn = Name::from_ascii("example.com.").unwrap();
+        assert!(demux.try_register((resolver, PRIMARY, eph), tx, 7, &fqdn, RecordType::A));
+
+        let reply_wire = |id: u16, name: &Name| {
+            let mut m = Message::new(id, MessageType::Response, OpCode::Query);
+            m.add_query(Query::query(name.clone(), RecordType::A));
+            m.add_answer(Record::from_rdata(
+                name.clone(),
+                60,
+                RData::A(rdata::A(Ipv4Addr::new(93, 184, 216, 34))),
+            ));
+            m.to_vec().unwrap()
+        };
+        // A matching reply is claimed by the demux — the receive path
+        // returns None and Android never sees it.
+        let pkt =
+            crate::tunnel_dns::build_udp4_packet(resolver, PRIMARY, 53, eph, &reply_wire(7, &fqdn));
+        assert!(
+            session.downlink_frame_for_app(pkt).is_none(),
+            "a matching reply is claimed by the demux"
+        );
+        assert!(rx.try_recv().is_ok(), "the waiting query receives it");
+
+        // No in-flight query for the port: the packet flows to Android.
+        let pkt = crate::tunnel_dns::build_udp4_packet(
+            resolver,
+            PRIMARY,
+            53,
+            eph + 1,
+            &reply_wire(7, &fqdn),
+        );
+        assert!(
+            session.downlink_frame_for_app(pkt).is_some(),
+            "an unmatched packet passes through to the app"
+        );
+        // A non-DNS packet likewise passes through.
+        let pkt = crate::tunnel_dns::build_udp4_packet(resolver, PRIMARY, 5353, eph, b"\x00");
+        assert!(session.downlink_frame_for_app(pkt).is_some());
+    }
+
     /// The TUN endpoint URL must gain a /tun suffix exactly once, however
     /// the profile's path is written (Kotlin profiles sometimes already
     /// include it).
@@ -1513,6 +1647,8 @@ mod tests {
             identity_key: IdentityKey::generate(),
             to_swift_sender,
             primary_tunnel_ip: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(feature = "dns")]
+            dns_demux: Arc::new(crate::tunnel_dns::DnsDemux::default()),
         });
         let bundle = X3DHPublicBundle {
             identity_key: [0u8; 32],

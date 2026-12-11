@@ -16,15 +16,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
+use hickory_proto::rr::{rdata, Name, RData, Record, RecordType};
 use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 
 use crate::doh_client::DohClient;
 use crate::route_map::RouteMap;
-use rvpn_split_tunnel::{Router, SplitTunnel, RoutingDecision as SplitTunnelRoutingDecision};
 use rvpn_split_tunnel::DnsResolver;
+use rvpn_split_tunnel::{Router, RoutingDecision as SplitTunnelRoutingDecision, SplitTunnel};
 
 /// DNS query routing decision (matches rvpn-client RoutingDecision)
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -86,6 +86,19 @@ pub struct DnsServer {
     /// whenever the session is down (DoH fails → ServFail → connect fails →
     /// DoH still fails…). They always take the direct-UDP bypass path.
     server_hostnames: Vec<String>,
+    /// Custom DNS mode (public #66): when set, Tunnel-decision queries
+    /// go to the USER's resolvers through the tunnel itself — never the
+    /// server's /dns. Bypass/server-host/block handling is unchanged.
+    custom_dns: Option<Arc<crate::tunnel_dns::TunnelDnsClient>>,
+    /// Per-exit uplink lookup for custom mode (review): a name
+    /// routed to a secondary exit resolves through THAT exit's session,
+    /// so the answer is geo-correct for the exit its traffic will take.
+    /// Returns None for an unknown exit name (that query ServFails —
+    /// silently resolving via the default exit would defeat the routing
+    /// rules).
+    #[allow(clippy::type_complexity)]
+    custom_exit_uplink:
+        Option<Arc<dyn Fn(&str) -> Option<crate::tunnel_dns::Uplink> + Send + Sync>>,
 }
 
 impl DnsServer {
@@ -109,6 +122,8 @@ impl DnsServer {
             route_map: None,
             prewarm: None,
             server_hostnames: Vec::new(),
+            custom_dns: None,
+            custom_exit_uplink: None,
         }
     }
 
@@ -128,11 +143,17 @@ impl DnsServer {
             route_map: None,
             prewarm: None,
             server_hostnames: Vec::new(),
+            custom_dns: None,
+            custom_exit_uplink: None,
         }
     }
 
     /// Create a new DNS server with a DoH client for tunnel routing
-    pub fn with_doh(split_tunnel: SplitTunnel, doh_client: Arc<DohClient>, bind_addr: String) -> Self {
+    pub fn with_doh(
+        split_tunnel: SplitTunnel,
+        doh_client: Arc<DohClient>,
+        bind_addr: String,
+    ) -> Self {
         let dns_resolver = split_tunnel.dns_resolver();
         let nameservers = Self::parse_nameservers(Self::DEFAULT_NAMESERVERS);
         Self {
@@ -147,6 +168,8 @@ impl DnsServer {
             route_map: None,
             prewarm: None,
             server_hostnames: Vec::new(),
+            custom_dns: None,
+            custom_exit_uplink: None,
         }
     }
 
@@ -202,13 +225,24 @@ impl DnsServer {
         }
     }
 
+    /// The TTL handed to the app AND learned into the route map for a
+    /// routed answer: one clamped value (30s..=3600s), so the route-map
+    /// entry never dies while the app still holds the answer
+    /// (gate MED1 — an app TTL of hours with a 1 h route entry dropped
+    /// routed traffic back to the default exit).
+    fn clamped_route_ttl(ttl_secs: u32) -> u32 {
+        ttl_secs.clamp(30, 3600)
+    }
+
     /// Record a secondary-exit answer: every A address goes into the shared
     /// route map (so the uplink demux sends those flows via this exit), and
     /// the pre-warm hook starts the exit's session. Never called for the
     /// default exit — absence from the route map already means "default".
     fn note_routed_answer(&self, exit: &str, addrs: &[IpAddr], ttl_secs: u32) {
         if let Some(route_map) = &self.route_map {
-            let ttl = Duration::from_secs(ttl_secs.max(30) as u64);
+            // Clamp 30s..=3600s (review): a resolver-handed TTL of
+            // hours would pin a stale exit long past the route's truth.
+            let ttl = Duration::from_secs(ttl_secs.clamp(30, 3600) as u64);
             let mut map = route_map.lock().unwrap();
             for addr in addrs {
                 if let IpAddr::V4(v4) = addr {
@@ -226,21 +260,31 @@ impl DnsServer {
         self.filter_aaaa = enabled;
     }
 
+    /// Enable custom DNS mode: Tunnel-decision queries go to the user's
+    /// own resolvers through the tunnel (public #66).
+    pub fn set_custom_dns(&mut self, client: Arc<crate::tunnel_dns::TunnelDnsClient>) {
+        self.custom_dns = Some(client);
+    }
+
+    /// Wire the per-exit uplink lookup for custom mode (H3).
+    pub fn set_custom_exit_uplink(
+        &mut self,
+        hook: Arc<dyn Fn(&str) -> Option<crate::tunnel_dns::Uplink> + Send + Sync>,
+    ) {
+        self.custom_exit_uplink = Some(hook);
+    }
+
     /// Set custom upstream nameservers for bypass domain resolution.
     /// Accepts strings like "8.8.8.8:53" or "1.1.1.1:53".
     pub fn set_nameservers(&mut self, addrs: &[String]) {
-        let parsed: Vec<SocketAddr> = addrs.iter()
-            .filter_map(|s| s.parse().ok())
-            .collect();
+        let parsed: Vec<SocketAddr> = addrs.iter().filter_map(|s| s.parse().ok()).collect();
         if !parsed.is_empty() {
             self.nameservers = parsed;
         }
     }
 
     fn parse_nameservers(addrs: &[&str]) -> Vec<SocketAddr> {
-        addrs.iter()
-            .filter_map(|s| s.parse().ok())
-            .collect()
+        addrs.iter().filter_map(|s| s.parse().ok()).collect()
     }
 
     /// Get the actual bound address (for port fallback)
@@ -253,8 +297,7 @@ impl DnsServer {
     /// This is the synchronous FFI entry point — the NEDNSProxyProvider extension
     /// calls this directly instead of going through a local UDP server.
     pub async fn resolve_raw(&self, query_bytes: &[u8]) -> Result<Vec<u8>> {
-        let request = Message::from_vec(query_bytes)
-            .context("Failed to parse DNS query")?;
+        let request = Message::from_vec(query_bytes).context("Failed to parse DNS query")?;
 
         // Check routing decision
         let queries: Vec<&Query> = request.queries.iter().collect();
@@ -270,7 +313,9 @@ impl DnsServer {
         // Filter AAAA
         if self.filter_aaaa && query_type == RecordType::AAAA {
             let response = self.make_base_response(&request);
-            return response.to_vec().context("Failed to serialize AAAA filter response");
+            return response
+                .to_vec()
+                .context("Failed to serialize AAAA filter response");
         }
 
         // Route decision
@@ -283,7 +328,9 @@ impl DnsServer {
             SplitTunnelRoutingDecision::Block => {
                 let mut response = self.make_base_response(&request);
                 response.metadata.response_code = ResponseCode::NXDomain;
-                response.to_vec().context("Failed to serialize block response")
+                response
+                    .to_vec()
+                    .context("Failed to serialize block response")
             }
             SplitTunnelRoutingDecision::Bypass => {
                 // Forward raw query bytes to upstream DNS and return raw response
@@ -291,11 +338,25 @@ impl DnsServer {
                     .await
             }
             SplitTunnelRoutingDecision::Tunnel => {
+                if self.custom_dns.is_some() {
+                    // L2 guard: this path (dns_proxy_ffi) is unused on
+                    // Android today, but if Apple's DNS proxy provider
+                    // ever takes custom mode it must honour it here too
+                    // rather than silently falling to DoH.
+                    let exit = self.choose_exit(domain);
+                    let response = self
+                        .resolve_custom(&request, name, query_type, exit.as_deref())
+                        .await;
+                    return response
+                        .to_vec()
+                        .context("Failed to serialize custom response");
+                }
                 // Multi-server: a router may steer this domain to a
                 // secondary exit; resolve via that exit's DoH client.
                 let exit = self.choose_exit(domain);
                 // Resolve via DoH and build minimal response
-                self.resolve_tunnel_minimal(&request, name, query_type, domain, exit.as_deref()).await
+                self.resolve_tunnel_minimal(&request, name, query_type, domain, exit.as_deref())
+                    .await
             }
         }
     }
@@ -318,9 +379,103 @@ impl DnsServer {
         Err(anyhow::anyhow!("All upstream DNS servers failed"))
     }
 
+    /// Custom dns_mode (public #66): Tunnel-decision queries resolve
+    /// through the USER's resolvers via the tunnel itself. NODATA and
+    /// NXDOMAIN are definitive; a total failure is ServFail.
+    async fn resolve_custom(
+        &self,
+        request: &Message,
+        name: &Name,
+        query_type: RecordType,
+        exit: Option<&str>,
+    ) -> Message {
+        let Some(client) = &self.custom_dns else {
+            let mut response = self.make_base_response(request);
+            response.metadata.response_code = ResponseCode::ServFail;
+            return response;
+        };
+        if !matches!(query_type, RecordType::A | RecordType::AAAA) {
+            // Not representable from an address lookup — NODATA.
+            return self.make_base_response(request);
+        }
+        let domain = name.to_ascii().trim_end_matches('.').to_lowercase();
+        // A routed name resolves through its exit's tunnel (H3), so the
+        // answer is geo-correct for where the traffic will leave. An
+        // unknown exit ServFails rather than silently resolving via the
+        // default exit (which would also poison the route map).
+        let looked_up = match exit {
+            Some(exit_name) => match self.custom_exit_uplink.as_ref().and_then(|h| h(exit_name)) {
+                Some(uplink) => client.lookup_via(&domain, query_type, &uplink).await,
+                None => {
+                    warn!(
+                        "custom DNS: no session for routed exit {exit_name}; ServFail for {domain}"
+                    );
+                    let mut response = self.make_base_response(request);
+                    response.metadata.response_code = ResponseCode::ServFail;
+                    return response;
+                }
+            },
+            None => client.lookup(&domain, query_type).await,
+        };
+        match looked_up {
+            Ok(addrs) => {
+                // Learn the answer into the route map with the ANSWER's
+                // TTL (review — a fixed 60 s let long-lived flows
+                // fall back to the default exit), so the traffic follows
+                // the exit the name resolved through. ONE clamped
+                // minimum feeds the route map AND every record handed
+                // to the app, as the DoH paths already do: a raw minimum
+                // for the route with per-record clamps for the app let
+                // the route die while the app still held the answer
+                // (MED1 in a rarer shape).
+                let ttl =
+                    Self::clamped_route_ttl(addrs.iter().map(|(_, t)| *t).min().unwrap_or(60));
+                if let Some(exit_name) = exit {
+                    let plain: Vec<IpAddr> = addrs.iter().map(|(a, _)| *a).collect();
+                    self.note_routed_answer(exit_name, &plain, ttl);
+                }
+                let mut response = self.make_base_response(request);
+                response.metadata.response_code = ResponseCode::NoError;
+                for (addr, _ttl) in addrs {
+                    match addr {
+                        IpAddr::V4(v4) if query_type == RecordType::A => {
+                            response.add_answer(Record::from_rdata(
+                                name.clone(),
+                                ttl,
+                                RData::A(rdata::A(v4)),
+                            ));
+                        }
+                        IpAddr::V6(v6) if query_type == RecordType::AAAA => {
+                            response.add_answer(Record::from_rdata(
+                                name.clone(),
+                                ttl,
+                                RData::AAAA(rdata::AAAA(v6)),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                response
+            }
+            Err(e) => {
+                warn!("custom DNS resolution failed for {}: {}", domain, e);
+                let mut response = self.make_base_response(request);
+                response.metadata.response_code = ResponseCode::ServFail;
+                response
+            }
+        }
+    }
+
     /// Resolve a tunnel domain via DoH, returning a minimal response.
     /// `exit` is the chosen secondary exit name (`None` = default exit).
-    async fn resolve_tunnel_minimal(&self, request: &Message, name: &Name, query_type: RecordType, domain: &str, exit: Option<&str>) -> Result<Vec<u8>> {
+    async fn resolve_tunnel_minimal(
+        &self,
+        request: &Message,
+        name: &Name,
+        query_type: RecordType,
+        domain: &str,
+        exit: Option<&str>,
+    ) -> Result<Vec<u8>> {
         let qtype_num: u16 = match query_type {
             RecordType::A => 1,
             RecordType::AAAA => 28,
@@ -344,7 +499,12 @@ impl DnsServer {
 
         // Try cache first
         if let Some(cached) = client.lookup_cached(domain, qtype_num).await {
-            let ttl = client.get_cached_ttl(domain, qtype_num).await.unwrap_or(14400);
+            let ttl = Self::clamped_route_ttl(
+                client
+                    .get_cached_ttl(domain, qtype_num)
+                    .await
+                    .unwrap_or(14400),
+            );
             if let Some(exit) = exit {
                 self.note_routed_answer(exit, &cached, ttl);
             }
@@ -354,23 +514,38 @@ impl DnsServer {
             for addr in &cached {
                 match addr {
                     IpAddr::V4(v4) if query_type == RecordType::A => {
-                        response.add_answer(Record::from_rdata(name.clone(), ttl, RData::A(rdata::A(*v4))));
+                        response.add_answer(Record::from_rdata(
+                            name.clone(),
+                            ttl,
+                            RData::A(rdata::A(*v4)),
+                        ));
                         break;
                     }
                     IpAddr::V6(v6) if query_type == RecordType::AAAA => {
-                        response.add_answer(Record::from_rdata(name.clone(), ttl, RData::AAAA(rdata::AAAA(*v6))));
+                        response.add_answer(Record::from_rdata(
+                            name.clone(),
+                            ttl,
+                            RData::AAAA(rdata::AAAA(*v6)),
+                        ));
                         break;
                     }
                     _ => {}
                 }
             }
-            return response.to_vec().context("Failed to serialize cached response");
+            return response
+                .to_vec()
+                .context("Failed to serialize cached response");
         }
 
         // Cache miss — resolve via DoH
         match client.resolve(domain, qtype_num).await {
             Ok(addrs) => {
-                let ttl = client.get_cached_ttl(domain, qtype_num).await.unwrap_or(14400);
+                let ttl = Self::clamped_route_ttl(
+                    client
+                        .get_cached_ttl(domain, qtype_num)
+                        .await
+                        .unwrap_or(14400),
+                );
                 if let Some(exit) = exit {
                     self.note_routed_answer(exit, &addrs, ttl);
                 }
@@ -379,17 +554,27 @@ impl DnsServer {
                 for addr in &addrs {
                     match addr {
                         IpAddr::V4(v4) if query_type == RecordType::A => {
-                            response.add_answer(Record::from_rdata(name.clone(), ttl, RData::A(rdata::A(*v4))));
+                            response.add_answer(Record::from_rdata(
+                                name.clone(),
+                                ttl,
+                                RData::A(rdata::A(*v4)),
+                            ));
                             break;
                         }
                         IpAddr::V6(v6) if query_type == RecordType::AAAA => {
-                            response.add_answer(Record::from_rdata(name.clone(), ttl, RData::AAAA(rdata::AAAA(*v6))));
+                            response.add_answer(Record::from_rdata(
+                                name.clone(),
+                                ttl,
+                                RData::AAAA(rdata::AAAA(*v6)),
+                            ));
                             break;
                         }
                         _ => {}
                     }
                 }
-                response.to_vec().context("Failed to serialize DoH response")
+                response
+                    .to_vec()
+                    .context("Failed to serialize DoH response")
             }
             Err(e) => {
                 warn!("DoH resolution failed for {}: {}", domain, e);
@@ -399,7 +584,6 @@ impl DnsServer {
             }
         }
     }
-
 
     /// Try to bind with fallback ports (5453, 5353, 1053, etc.). Port zero
     /// requests one OS-assigned port and never falls back to a fixed port.
@@ -441,15 +625,19 @@ impl DnsServer {
     where
         F: FnOnce(SocketAddr) + Send,
     {
-        let bind_addr: SocketAddr = self.bind_addr.parse()
-            .context("Invalid bind address")?;
+        let bind_addr: SocketAddr = self.bind_addr.parse().context("Invalid bind address")?;
 
         // Try to bind to the address - if primary port fails, try fallback ports
         let socket = Arc::new(
-            Self::try_bind_with_fallback(bind_addr).await
-                .context("Failed to bind DNS UDP socket on any port")?
+            Self::try_bind_with_fallback(bind_addr)
+                .await
+                .context("Failed to bind DNS UDP socket on any port")?,
         );
-        ready(socket.local_addr().context("Failed to read DNS bound address")?);
+        ready(
+            socket
+                .local_addr()
+                .context("Failed to read DNS bound address")?,
+        );
 
         // Use a larger buffer to handle EDNS/larger responses
         let mut buf = [0u8; 4096];
@@ -518,9 +706,12 @@ impl DnsServer {
         // it upstream would make discovery depend on DoH health.
         if name.is_root() {
             let response = self.make_base_response(&request);
-            let response_bytes = response.to_vec()
+            let response_bytes = response
+                .to_vec()
                 .context("Failed to serialize root probe response")?;
-            socket.send_to(&response_bytes, client_addr).await
+            socket
+                .send_to(&response_bytes, client_addr)
+                .await
                 .context("Failed to send root probe response")?;
             return Ok(());
         }
@@ -531,9 +722,12 @@ impl DnsServer {
         if self.filter_aaaa && query_type == RecordType::AAAA {
             debug!("Filtering AAAA query for {} (IPv4-only upstream)", name);
             let response = self.make_base_response(&request);
-            let response_bytes = response.to_vec()
+            let response_bytes = response
+                .to_vec()
                 .context("Failed to serialize AAAA filter response")?;
-            socket.send_to(&response_bytes, client_addr).await
+            socket
+                .send_to(&response_bytes, client_addr)
+                .await
                 .context("Failed to send AAAA filter response")?;
             return Ok(());
         }
@@ -543,17 +737,30 @@ impl DnsServer {
         // returning NXDOMAIN forces it to fall back to the system DNS resolver.
         let domain_lower = name.to_ascii().trim_end_matches('.').to_lowercase();
         const DOH_PROVIDERS: &[&str] = &[
-            "dns.google", "dns.google.com",
-            "cloudflare-dns.com", "one.one.one.one", "1.1.1.1",
-            "dns.quad9.net", "doh.opendns.com",
+            "dns.google",
+            "dns.google.com",
+            "cloudflare-dns.com",
+            "one.one.one.one",
+            "1.1.1.1",
+            "dns.quad9.net",
+            "doh.opendns.com",
             "mozilla.cloudflare-dns.com",
         ];
-        if DOH_PROVIDERS.iter().any(|d| domain_lower == *d || domain_lower.ends_with(&format!(".{}", d))) {
-            info!("Blocking DoH provider lookup for {} (forcing system DNS)", name);
+        if DOH_PROVIDERS
+            .iter()
+            .any(|d| domain_lower == *d || domain_lower.ends_with(&format!(".{}", d)))
+        {
+            info!(
+                "Blocking DoH provider lookup for {} (forcing system DNS)",
+                name
+            );
             let response = self.make_error_response(&request, ResponseCode::NXDomain);
-            let response_bytes = response.to_vec()
+            let response_bytes = response
+                .to_vec()
                 .context("Failed to serialize DNS response")?;
-            socket.send_to(&response_bytes, client_addr).await
+            socket
+                .send_to(&response_bytes, client_addr)
+                .await
                 .context("Failed to send DNS response")?;
             return Ok(());
         }
@@ -564,11 +771,17 @@ impl DnsServer {
         // system resolver); sending that query through DoH deadlocks
         // reconnection.
         if self.server_hostnames.iter().any(|h| *h == domain_lower) {
-            info!("Routing {} to local resolver (VPN server hostname, never tunneled)", name);
+            info!(
+                "Routing {} to local resolver (VPN server hostname, never tunneled)",
+                name
+            );
             let response = self.resolve_local(&request, &name, query_type).await;
-            let response_bytes = response.to_vec()
+            let response_bytes = response
+                .to_vec()
                 .context("Failed to serialize DNS response")?;
-            socket.send_to(&response_bytes, client_addr).await
+            socket
+                .send_to(&response_bytes, client_addr)
+                .await
                 .context("Failed to send DNS response")?;
             return Ok(());
         }
@@ -582,7 +795,10 @@ impl DnsServer {
             None
         };
 
-        info!("DNS query: {} {:?} from {} → {:?} (exit={:?})", name, query_type, client_addr, decision, exit);
+        info!(
+            "DNS query: {} {:?} from {} → {:?} (exit={:?})",
+            name, query_type, client_addr, decision, exit
+        );
 
         let response = match decision {
             RoutingDecision::Bypass => {
@@ -590,8 +806,18 @@ impl DnsServer {
                 self.resolve_local(&request, &name, query_type).await
             }
             RoutingDecision::Tunnel => {
-                info!("Routing {} to remote DoH (tunnel, exit={:?})", name, exit);
-                self.resolve_remote(&request, &name, query_type, exit.as_deref()).await
+                if self.custom_dns.is_some() {
+                    info!(
+                        "Routing {} to the user's resolvers (custom dns_mode, exit={:?})",
+                        name, exit
+                    );
+                    self.resolve_custom(&request, &name, query_type, exit.as_deref())
+                        .await
+                } else {
+                    info!("Routing {} to remote DoH (tunnel, exit={:?})", name, exit);
+                    self.resolve_remote(&request, &name, query_type, exit.as_deref())
+                        .await
+                }
             }
             RoutingDecision::Block => {
                 info!("Blocking {} (ad/tracker)", name);
@@ -600,16 +826,25 @@ impl DnsServer {
         };
 
         // Send response back to client
-        let response_bytes = response.to_vec()
+        let response_bytes = response
+            .to_vec()
             .context("Failed to serialize DNS response")?;
 
         let answer_count = response.answers.len();
         let rcode = response.metadata.response_code;
         if answer_count == 0 && decision == RoutingDecision::Tunnel {
-            warn!("DNS tunnel query for {} returned 0 answers (rcode={:?}), possible DoH issue", name, rcode);
+            warn!(
+                "DNS tunnel query for {} returned 0 answers (rcode={:?}), possible DoH issue",
+                name, rcode
+            );
         }
-        info!("DNS response: {} bytes, {} answers, rcode={:?} for {}",
-              response_bytes.len(), answer_count, rcode, name);
+        info!(
+            "DNS response: {} bytes, {} answers, rcode={:?} for {}",
+            response_bytes.len(),
+            answer_count,
+            rcode,
+            name
+        );
 
         match socket.send_to(&response_bytes, client_addr).await {
             Ok(_) => {}
@@ -642,7 +877,10 @@ impl DnsServer {
                 // NoError response instead of NOTIMPL. Chrome on Android sends
                 // HTTPS (type 65) queries and treats NOTIMPL as a fatal error,
                 // resulting in DNS_PROBE_FINISHED_BAD_CONFIG.
-                debug!("Unsupported DNS query type {:?} for {} — returning empty NoError", query_type, domain);
+                debug!(
+                    "Unsupported DNS query type {:?} for {} — returning empty NoError",
+                    query_type, domain
+                );
                 return self.make_base_response(request);
             }
         };
@@ -670,7 +908,12 @@ impl DnsServer {
                 let mut response = self.make_base_response(request);
                 response.metadata.response_code = ResponseCode::NoError;
                 // Use DoH client's TTL (capped to reasonable max)
-                let ttl = client.get_cached_ttl(domain, qtype_num).await.unwrap_or(14400);
+                let ttl = Self::clamped_route_ttl(
+                    client
+                        .get_cached_ttl(domain, qtype_num)
+                        .await
+                        .unwrap_or(14400),
+                );
 
                 if let Some(exit) = exit {
                     // Refresh the route map from the cached answer — the map's
@@ -709,7 +952,12 @@ impl DnsServer {
                         let mut response = self.make_base_response(request);
                         response.metadata.response_code = ResponseCode::NoError;
                         // Use the actual TTL from the DoH response (cached by the client)
-                        let ttl = client.get_cached_ttl(domain, qtype_num).await.unwrap_or(14400);
+                        let ttl = Self::clamped_route_ttl(
+                            client
+                                .get_cached_ttl(domain, qtype_num)
+                                .await
+                                .unwrap_or(14400),
+                        );
 
                         if let Some(exit) = exit {
                             self.note_routed_answer(exit, &addrs, ttl);
@@ -780,17 +1028,29 @@ impl DnsServer {
                     match (addr, query_type) {
                         (IpAddr::V4(v4), RecordType::A) => {
                             let rdata = RData::A(rdata::A(v4));
-                            let _ = response.add_answer(Record::from_rdata(name.clone(), remaining_ttl, rdata));
+                            let _ = response.add_answer(Record::from_rdata(
+                                name.clone(),
+                                remaining_ttl,
+                                rdata,
+                            ));
                         }
                         (IpAddr::V6(v6), RecordType::AAAA) => {
                             let rdata = RData::AAAA(rdata::AAAA(v6));
-                            let _ = response.add_answer(Record::from_rdata(name.clone(), remaining_ttl, rdata));
+                            let _ = response.add_answer(Record::from_rdata(
+                                name.clone(),
+                                remaining_ttl,
+                                rdata,
+                            ));
                         }
                         _ => {}
                     }
                 }
                 if !response.answers.is_empty() {
-                    debug!("DNS cache hit for bypass domain {} ({} answers)", domain, response.answers.len());
+                    debug!(
+                        "DNS cache hit for bypass domain {} ({} answers)",
+                        domain,
+                        response.answers.len()
+                    );
                     return response;
                 }
             }
@@ -823,7 +1083,10 @@ impl DnsServer {
                 response
             }
             Err(e) => {
-                warn!("UDP forward failed for bypass domain {}: {}, falling back to system resolver", name, e);
+                warn!(
+                    "UDP forward failed for bypass domain {}: {}, falling back to system resolver",
+                    name, e
+                );
                 self.resolve_via_system(request, name, query_type).await
             }
         }
@@ -831,11 +1094,9 @@ impl DnsServer {
 
     /// Forward a raw DNS query to public nameservers via UDP.
     /// Returns the raw DNS response message.
-    async fn resolve_via_udp_forward(
-        &self,
-        request: &Message,
-    ) -> Result<Message> {
-        let query_bytes = request.to_vec()
+    async fn resolve_via_udp_forward(&self, request: &Message) -> Result<Message> {
+        let query_bytes = request
+            .to_vec()
             .context("Failed to serialize DNS query for UDP forward")?;
         let expected_id = request.metadata.id;
         let expected_query = request.queries.first();
@@ -845,25 +1106,33 @@ impl DnsServer {
             match Self::query_nameserver_udp_raw(*ns, &query_bytes, expected_id, expected_query)
                 .await
             {
-                Ok(response_bytes) => {
-                    match Message::from_vec(&response_bytes) {
-                        Ok(response) => {
-                            debug!("UDP forward received {} answers from {} for {}",
-                                   response.answers.len(), ns, response.queries.first().map(|q| q.name().to_ascii()).unwrap_or_default());
-                            return Ok(response);
-                        }
-                        Err(e) => {
-                            warn!("Failed to parse UDP DNS response from {}: {}", ns, e);
-                        }
+                Ok(response_bytes) => match Message::from_vec(&response_bytes) {
+                    Ok(response) => {
+                        debug!(
+                            "UDP forward received {} answers from {} for {}",
+                            response.answers.len(),
+                            ns,
+                            response
+                                .queries
+                                .first()
+                                .map(|q| q.name().to_ascii())
+                                .unwrap_or_default()
+                        );
+                        return Ok(response);
                     }
-                }
+                    Err(e) => {
+                        warn!("Failed to parse UDP DNS response from {}: {}", ns, e);
+                    }
+                },
                 Err(e) => {
                     debug!("Nameserver {} query failed: {}", ns, e);
                 }
             }
         }
 
-        Err(anyhow::anyhow!("All public nameservers failed for UDP forward"))
+        Err(anyhow::anyhow!(
+            "All public nameservers failed for UDP forward"
+        ))
     }
 
     /// Send a raw DNS query to a nameserver and return the raw response.
@@ -892,7 +1161,8 @@ impl DnsServer {
                 tokio::time::sleep(std::time::Duration::from_millis(200 * attempt as u64)).await;
             }
 
-            let socket = UdpSocket::bind("0.0.0.0:0").await
+            let socket = UdpSocket::bind("0.0.0.0:0")
+                .await
                 .context("Failed to bind UDP socket for DNS forward")?;
 
             if let Err(e) = socket.connect(nameserver).await {
@@ -972,7 +1242,11 @@ impl DnsServer {
             Ok(addrs) => {
                 let mut response = self.make_base_response(request);
                 response.metadata.response_code = ResponseCode::NoError;
-                let ttl = self.dns_resolver.get_remaining_ttl(domain).await.unwrap_or(14400);
+                let ttl = self
+                    .dns_resolver
+                    .get_remaining_ttl(domain)
+                    .await
+                    .unwrap_or(14400);
 
                 for addr in &addrs {
                     match addr.ip() {
@@ -993,7 +1267,10 @@ impl DnsServer {
                 response
             }
             Err(e) => {
-                warn!("System DNS resolution failed for bypass domain {}: {}", domain, e);
+                warn!(
+                    "System DNS resolution failed for bypass domain {}: {}",
+                    domain, e
+                );
                 self.make_error_response(request, ResponseCode::ServFail)
             }
         }
@@ -1111,21 +1388,58 @@ mod tests {
 
         // Builtin China domain whose resolved IPs are in China: bypass.
         let ns = spawn_fake_nameserver(HashMap::from([("www.baidu.com".to_string(), cn_ip)])).await;
-        let split_tunnel = SplitTunnel::new(config.clone(), std::sync::Arc::new(rvpn_split_tunnel::DnsResolver::new(true, 14400, 1000, false, true, vec![ns]))).await.unwrap();
+        let split_tunnel = SplitTunnel::new(
+            config.clone(),
+            std::sync::Arc::new(rvpn_split_tunnel::DnsResolver::new(
+                true,
+                14400,
+                1000,
+                false,
+                true,
+                vec![ns],
+            )),
+        )
+        .await
+        .unwrap();
         let server = DnsServer::new(split_tunnel);
         let name = Name::from_ascii("www.baidu.com").unwrap();
         assert_eq!(server.route_query(&name).await, RoutingDecision::Bypass);
 
         // DNS-rebinding guard: the same domain, but the resolved IPs are
         // outside China — it must go through the tunnel, not bypass.
-        let ns = spawn_fake_nameserver(HashMap::from([("www.baidu.com".to_string(), edge_ip)])).await;
-        let split_tunnel = SplitTunnel::new(config.clone(), std::sync::Arc::new(rvpn_split_tunnel::DnsResolver::new(true, 14400, 1000, false, true, vec![ns]))).await.unwrap();
+        let ns =
+            spawn_fake_nameserver(HashMap::from([("www.baidu.com".to_string(), edge_ip)])).await;
+        let split_tunnel = SplitTunnel::new(
+            config.clone(),
+            std::sync::Arc::new(rvpn_split_tunnel::DnsResolver::new(
+                true,
+                14400,
+                1000,
+                false,
+                true,
+                vec![ns],
+            )),
+        )
+        .await
+        .unwrap();
         let server = DnsServer::new(split_tunnel);
         assert_eq!(server.route_query(&name).await, RoutingDecision::Tunnel);
 
         // Non-China domain stays in the tunnel.
         let ns = spawn_fake_nameserver(HashMap::new()).await;
-        let split_tunnel = SplitTunnel::new(config, std::sync::Arc::new(rvpn_split_tunnel::DnsResolver::new(true, 14400, 1000, false, true, vec![ns]))).await.unwrap();
+        let split_tunnel = SplitTunnel::new(
+            config,
+            std::sync::Arc::new(rvpn_split_tunnel::DnsResolver::new(
+                true,
+                14400,
+                1000,
+                false,
+                true,
+                vec![ns],
+            )),
+        )
+        .await
+        .unwrap();
         let server = DnsServer::new(split_tunnel);
         let name = Name::from_ascii("www.google.com").unwrap();
         assert_eq!(server.route_query(&name).await, RoutingDecision::Tunnel);
@@ -1141,8 +1455,17 @@ mod tests {
         };
         let split_tunnel = SplitTunnel::new(
             config,
-            Arc::new(rvpn_split_tunnel::DnsResolver::new(true, 14400, 1000, false, true, vec![])),
-        ).await.unwrap();
+            Arc::new(rvpn_split_tunnel::DnsResolver::new(
+                true,
+                14400,
+                1000,
+                false,
+                true,
+                vec![],
+            )),
+        )
+        .await
+        .unwrap();
         let server = DnsServer::new(split_tunnel);
 
         let name = Name::from_ascii("www.baidu.com").unwrap();
@@ -1157,9 +1480,11 @@ mod tests {
         ));
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            server.run_with_ready(move |addr| {
-                let _ = ready_tx.send(addr);
-            }).await
+            server
+                .run_with_ready(move |addr| {
+                    let _ = ready_tx.send(addr);
+                })
+                .await
         });
 
         let addr = tokio::time::timeout(Duration::from_secs(1), ready_rx)
@@ -1176,9 +1501,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_root_query_answered_locally() {
-        use std::time::Duration;
         use hickory_proto::op::{Message, MessageType, OpCode, Query};
         use rvpn_split_tunnel::SplitTunnelConfig;
+        use std::time::Duration;
 
         let config = SplitTunnelConfig {
             enabled: true,
@@ -1189,8 +1514,17 @@ mod tests {
 
         let split_tunnel = SplitTunnel::new(
             config,
-            std::sync::Arc::new(rvpn_split_tunnel::DnsResolver::new(true, 14400, 1000, false, true, vec![])),
-        ).await.unwrap();
+            std::sync::Arc::new(rvpn_split_tunnel::DnsResolver::new(
+                true,
+                14400,
+                1000,
+                false,
+                true,
+                vec![],
+            )),
+        )
+        .await
+        .unwrap();
         let server = Arc::new(DnsServer::new(split_tunnel));
 
         let server_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -1201,13 +1535,19 @@ mod tests {
         let mut request = Message::new(0x1234, MessageType::Query, OpCode::Query);
         request.add_query(Query::query(Name::root(), RecordType::A));
 
-        server.handle_query(request, client_addr, &server_socket).await.unwrap();
+        server
+            .handle_query(request, client_addr, &server_socket)
+            .await
+            .unwrap();
 
         let mut buf = [0u8; 4096];
         let (len, _) = tokio::time::timeout(
             Duration::from_millis(500),
             client_socket.recv_from(&mut buf),
-        ).await.unwrap().unwrap();
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let response = Message::from_vec(&buf[..len]).unwrap();
 
         assert_eq!(response.metadata.id, 0x1234);
@@ -1216,9 +1556,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_aaaa_filtering() {
-        use std::time::Duration;
         use hickory_proto::op::{Message, MessageType, OpCode, Query};
         use rvpn_split_tunnel::SplitTunnelConfig;
+        use std::time::Duration;
 
         let config = SplitTunnelConfig {
             enabled: true,
@@ -1229,8 +1569,17 @@ mod tests {
 
         let split_tunnel = SplitTunnel::new(
             config,
-            std::sync::Arc::new(rvpn_split_tunnel::DnsResolver::new(true, 14400, 1000, false, true, vec![])),
-        ).await.unwrap();
+            std::sync::Arc::new(rvpn_split_tunnel::DnsResolver::new(
+                true,
+                14400,
+                1000,
+                false,
+                true,
+                vec![],
+            )),
+        )
+        .await
+        .unwrap();
         let server = Arc::new(DnsServer::new(split_tunnel));
 
         // Bind a server-side socket and a client socket so handle_query can reply.
@@ -1242,13 +1591,17 @@ mod tests {
         let name = Name::from_ascii("www.google.com").unwrap();
         request.add_query(Query::query(name, RecordType::AAAA));
 
-        server.handle_query(request, client_addr, &server_socket).await.unwrap();
+        server
+            .handle_query(request, client_addr, &server_socket)
+            .await
+            .unwrap();
 
         let mut buf = [0u8; 4096];
-        let (len, _) = tokio::time::timeout(
-            Duration::from_secs(1),
-            client_socket.recv_from(&mut buf),
-        ).await.unwrap().unwrap();
+        let (len, _) =
+            tokio::time::timeout(Duration::from_secs(1), client_socket.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
         let response = Message::from_vec(&buf[..len]).unwrap();
 
         assert_eq!(response.metadata.response_code, ResponseCode::NoError);
@@ -1265,8 +1618,17 @@ mod tests {
         };
         SplitTunnel::new(
             config,
-            std::sync::Arc::new(rvpn_split_tunnel::DnsResolver::new(true, 14400, 1000, false, true, vec![])),
-        ).await.unwrap()
+            std::sync::Arc::new(rvpn_split_tunnel::DnsResolver::new(
+                true,
+                14400,
+                1000,
+                false,
+                true,
+                vec![],
+            )),
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -1279,11 +1641,15 @@ mod tests {
     async fn test_choose_exit_with_router() {
         use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
 
-        let mut routing: std::collections::HashMap<String, RoutingRule> = std::collections::HashMap::new();
-        routing.insert("sg".to_string(), RoutingRule {
-            domains: vec!["routed.example.com".to_string()],
-            ips: vec![],
-        });
+        let mut routing: std::collections::HashMap<String, RoutingRule> =
+            std::collections::HashMap::new();
+        routing.insert(
+            "sg".to_string(),
+            RoutingRule {
+                domains: vec!["routed.example.com".to_string()],
+                ips: vec![],
+            },
+        );
         let router = Arc::new(Router::build(&[DEFAULT_SERVER_NAME, "sg"], &routing).unwrap());
         let route_map = Arc::new(std::sync::Mutex::new(crate::route_map::RouteMap::new()));
         let prewarm: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
@@ -1304,11 +1670,175 @@ mod tests {
         assert_eq!(server.choose_exit("other.example.org"), None);
     }
 
+    /// H3 (review): in custom mode a name routed to a secondary exit
+    /// resolves through THAT exit's tunnel uplink (geo-correct answer),
+    /// the default-exit uplink is never touched, and the answer is
+    /// learned into the route map so the traffic follows.
+    #[tokio::test]
+    async fn test_custom_mode_routed_name_resolves_via_its_exit() {
+        // Serialise with the port-draw override tests in tunnel_dns:
+        // every custom-client lookup draws from the shared queue.
+        let _port_hold = crate::tunnel_dns::TEST_PORT_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
+        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+
+        let resolver = Ipv4Addr::new(9, 9, 9, 9);
+        let tun_ip = Ipv4Addr::new(10, 200, 0, 5);
+        let answer_default = Ipv4Addr::new(203, 0, 113, 10);
+        let answer_sg = Ipv4Addr::new(203, 0, 113, 99);
+
+        let demux = Arc::new(DnsDemux::default());
+        let default_calls = Arc::new(AtomicUsize::new(0));
+        let sg_calls = Arc::new(AtomicUsize::new(0));
+
+        // Stub uplink factory: count the call, echo the query back as a
+        // reply carrying this leg's answer, divert it. The reply is
+        // addressed to the PRIMARY tunnel IP — the shape the demux sees
+        // after the downlink's dst rewrite.
+        let stub_uplink =
+            |answer: Ipv4Addr, counter: Arc<AtomicUsize>| -> crate::tunnel_dns::Uplink {
+                let demux = Arc::clone(&demux);
+                Arc::new(move |packet: Vec<u8>| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let demux = Arc::clone(&demux);
+                    Box::pin(async move {
+                        let (src, src_port, dst, _) =
+                            crate::tunnel_dns::parse_udp4_tuple(&packet).unwrap();
+                        assert_eq!(
+                            src, tun_ip,
+                            "the client builds the query from the primary IP"
+                        );
+                        assert_eq!(dst, resolver);
+                        use hickory_proto::serialize::binary::BinDecodable;
+                        let payload = crate::tunnel_dns::udp4_payload(&packet).unwrap().to_vec();
+                        let query = Message::from_bytes(&payload).unwrap();
+                        let mut reply =
+                            Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+                        for q in &query.queries {
+                            reply.add_query(q.clone());
+                        }
+                        reply.add_answer(Record::from_rdata(
+                            query.queries[0].name().clone(),
+                            60,
+                            RData::A(rdata::A(answer)),
+                        ));
+                        let reply_packet = crate::tunnel_dns::build_udp4_packet(
+                            resolver,
+                            tun_ip,
+                            53,
+                            src_port,
+                            &reply.to_vec().unwrap(),
+                        );
+                        assert!(demux.try_divert(&reply_packet));
+                        Ok(())
+                    })
+                })
+            };
+
+        let client = TunnelDnsClient::new(
+            vec![resolver],
+            Arc::new(StdMutex::new(Some(tun_ip))),
+            Arc::clone(&demux),
+            stub_uplink(answer_default, Arc::clone(&default_calls)),
+        )
+        .unwrap();
+
+        // Router: routed.example.com -> exit "sg".
+        let mut routing: std::collections::HashMap<String, RoutingRule> =
+            std::collections::HashMap::new();
+        routing.insert(
+            "sg".to_string(),
+            RoutingRule {
+                domains: vec!["routed.example.com".to_string()],
+                ips: vec![],
+            },
+        );
+        let router = Arc::new(Router::build(&[DEFAULT_SERVER_NAME, "sg"], &routing).unwrap());
+        let route_map = Arc::new(StdMutex::new(crate::route_map::RouteMap::new()));
+        let prewarm: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
+
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_multi_exit(router, HashMap::new(), Arc::clone(&route_map), prewarm);
+        server.set_custom_dns(Arc::new(client));
+        // The exit-uplink hook the FFI installs: name -> that exit's
+        // uplink (here: the stub's "sg" leg).
+        let sg_uplink = stub_uplink(answer_sg, Arc::clone(&sg_calls));
+        server.set_custom_exit_uplink(Arc::new(move |exit: &str| {
+            if exit == "sg" {
+                Some(sg_uplink.clone())
+            } else {
+                None
+            }
+        }));
+        let server = Arc::new(server);
+
+        let server_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_socket.local_addr().unwrap();
+
+        let mut request = Message::new(0x8888, MessageType::Query, OpCode::Query);
+        request.add_query(Query::query(
+            Name::from_ascii("www.routed.example.com").unwrap(),
+            RecordType::A,
+        ));
+        server
+            .handle_query(request, client_addr, &server_socket)
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client_socket.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let response = Message::from_vec(&buf[..len]).unwrap();
+
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        let ips: Vec<Ipv4Addr> = response
+            .answers
+            .iter()
+            .filter_map(|r| match &r.data {
+                RData::A(a) => Some(a.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ips,
+            vec![answer_sg],
+            "the answer came from the exit the name is routed to"
+        );
+        assert_eq!(sg_calls.load(Ordering::SeqCst), 1, "the sg uplink was used");
+        assert_eq!(
+            default_calls.load(Ordering::SeqCst),
+            0,
+            "the default exit was never touched"
+        );
+        // Learned into the route map: the answer IP now routes to sg.
+        let learned = route_map
+            .lock()
+            .unwrap()
+            .lookup(&std::net::IpAddr::V4(answer_sg));
+        assert_eq!(
+            learned.as_deref(),
+            Some("sg"),
+            "the answer was learned for sg"
+        );
+    }
+
     #[tokio::test]
     async fn test_note_routed_answer_records_a_only_and_prewarms() {
         use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
 
-        let mut routing: std::collections::HashMap<String, RoutingRule> = std::collections::HashMap::new();
+        let mut routing: std::collections::HashMap<String, RoutingRule> =
+            std::collections::HashMap::new();
         routing.insert("sg".to_string(), RoutingRule::default());
         let router = Arc::new(Router::build(&[DEFAULT_SERVER_NAME, "sg"], &routing).unwrap());
         let route_map = Arc::new(std::sync::Mutex::new(crate::route_map::RouteMap::new()));
@@ -1326,12 +1856,12 @@ mod tests {
 
         // A address recorded with the exit; AAAA is not (the uplink demux is
         // IPv4-only). Absence = default, so default answers are never here.
-        assert_eq!(
-            route_map.lock().unwrap().lookup(&v4).as_deref(),
-            Some("sg")
-        );
+        assert_eq!(route_map.lock().unwrap().lookup(&v4).as_deref(), Some("sg"));
         assert_eq!(route_map.lock().unwrap().lookup(&v6), None);
-        assert_eq!(prewarm_calls.lock().unwrap().as_slice(), &["sg".to_string()]);
+        assert_eq!(
+            prewarm_calls.lock().unwrap().as_slice(),
+            &["sg".to_string()]
+        );
     }
 
     /// Fake nameserver for the spoof test: on each query it sends, in order,
@@ -1518,5 +2048,728 @@ mod tests {
             .await;
         assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
         assert_eq!(response.metadata.id, 0x4321);
+    }
+
+    /// dns_mode = custom (public #66, review pin): a Tunnel-decision
+    /// query resolves through the USER's resolvers via the tunnel, and
+    /// the DoH client — deliberately never started — is never touched.
+    /// Without the custom path this exact setup is ServFail (the
+    /// test_doh_failure arm), so a real answer proves the routing.
+    #[tokio::test]
+    async fn test_custom_mode_uses_tunnel_not_doh() {
+        // Serialise with the port-draw override tests in tunnel_dns:
+        // every custom-client lookup draws from the shared queue.
+        let _port_hold = crate::tunnel_dns::TEST_PORT_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
+        use rvpn_core::crypto::{IdentityKey, X3DHResponder};
+        use std::net::Ipv4Addr;
+
+        // DoH client deliberately never started: any DoH reach fails
+        // immediately ("DNS client not started").
+        let server_bundle = X3DHResponder::new().get_public_bundle();
+        let security =
+            crate::server_hello::ServerSecurity::new(None, false, &server_bundle).unwrap();
+        let flow_config = crate::flow_connector::FlowConnectorConfig {
+            server_host: "127.0.0.1".to_string(),
+            server_port: 1,
+            server_path: "/dns".to_string(),
+            tls_fingerprint: rvpn_tls::TlsFingerprint::Chrome,
+            identity_key: Arc::new(IdentityKey::generate()),
+            server_bundle,
+            security,
+            #[cfg(any(feature = "ios-direct-tun", feature = "macos-direct-tun"))]
+            resumption: None,
+        };
+        let doh_client = Arc::new(DohClient::new(flow_config, "/dns".to_string()));
+
+        let resolver = Ipv4Addr::new(9, 9, 9, 9);
+        let tun_ip = Ipv4Addr::new(10, 200, 0, 5);
+        let primary = Arc::new(std::sync::Mutex::new(Some(tun_ip)));
+        let demux = Arc::new(DnsDemux::default());
+        let answer = Ipv4Addr::new(203, 0, 113, 9);
+
+        // Stub uplink: the "server forwards the packet" leg. Reads the
+        // injected query, echoes it back as a reply carrying the stub
+        // answer, and diverts it to the demux.
+        let demux_stub = Arc::clone(&demux);
+        let uplink: crate::tunnel_dns::Uplink = Arc::new(move |packet: Vec<u8>| {
+            let demux = Arc::clone(&demux_stub);
+            Box::pin(async move {
+                let (src_ip, src_port, dst_ip, dst_port) =
+                    crate::tunnel_dns::parse_udp4_tuple(&packet).expect("query packet is IPv4/UDP");
+                assert_eq!(src_ip, tun_ip, "query leaves from the tunnel IP");
+                assert_eq!(dst_ip, resolver, "query goes to the user's resolver");
+                assert_eq!(dst_port, 53);
+                let payload = crate::tunnel_dns::udp4_payload(&packet)
+                    .expect("udp payload")
+                    .to_vec();
+                use hickory_proto::serialize::binary::BinDecodable;
+                let query = Message::from_bytes(&payload).unwrap();
+                let mut reply =
+                    Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+                reply.metadata.recursion_available = true;
+                for q in &query.queries {
+                    reply.add_query(q.clone());
+                }
+                reply.add_answer(Record::from_rdata(
+                    query.queries[0].name().clone(),
+                    60,
+                    RData::A(rdata::A(answer)),
+                ));
+                let reply_packet = crate::tunnel_dns::build_udp4_packet(
+                    resolver,
+                    tun_ip,
+                    53,
+                    src_port,
+                    &reply.to_vec().unwrap(),
+                );
+                assert!(
+                    demux.try_divert(&reply_packet),
+                    "demux claims the stub reply"
+                );
+                Ok(())
+            })
+        });
+
+        let client = TunnelDnsClient::new(vec![resolver], primary, demux, uplink).unwrap();
+        let mut server = DnsServer::with_doh(
+            test_split_tunnel().await,
+            doh_client,
+            "127.0.0.1:0".to_string(),
+        );
+        server.set_custom_dns(Arc::new(client));
+        let server = Arc::new(server);
+
+        let server_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_socket.local_addr().unwrap();
+
+        let mut request = Message::new(0x7777, MessageType::Query, OpCode::Query);
+        request.add_query(Query::query(
+            Name::from_ascii("www.google.com").unwrap(),
+            RecordType::A,
+        ));
+
+        server
+            .handle_query(request, client_addr, &server_socket)
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client_socket.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let response = Message::from_vec(&buf[..len]).unwrap();
+
+        assert_eq!(response.metadata.id, 0x7777);
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        let ips: Vec<Ipv4Addr> = response
+            .answers
+            .iter()
+            .filter_map(|r| match &r.data {
+                RData::A(a) => Some(a.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ips,
+            vec![answer],
+            "the answer came from the stub resolver, not DoH"
+        );
+    }
+
+    /// The server-hostname branch runs BEFORE the custom-mode dispatch:
+    /// a VPN exit's own hostname resolves on the direct path even in
+    /// custom mode (the reconnect path depends on it while the tunnel
+    /// is down — the review's server-hostname rule + the gate row).
+    #[tokio::test]
+    async fn test_custom_mode_server_hostname_stays_direct() {
+        // Serialise with the port-draw override tests in tunnel_dns:
+        // every custom-client lookup draws from the shared queue.
+        let _port_hold = crate::tunnel_dns::TEST_PORT_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+
+        // The custom client PANICS the test if it is ever consulted for
+        // the server hostname: an uplink counter is enough (the lookup
+        // would also hang 2.5s, which no assertion should wait on).
+        let custom_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&custom_calls);
+        let uplink: crate::tunnel_dns::Uplink = Arc::new(move |_packet| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(()) })
+        });
+        let client = TunnelDnsClient::new(
+            vec![Ipv4Addr::new(9, 9, 9, 9)],
+            Arc::new(StdMutex::new(Some(Ipv4Addr::new(10, 200, 0, 5)))),
+            Arc::new(DnsDemux::default()),
+            uplink,
+        )
+        .unwrap();
+
+        // The direct path: a fake nameserver answers the server
+        // hostname (the bypass path's upstream).
+        let mut answers: std::collections::HashMap<String, Ipv4Addr> =
+            std::collections::HashMap::new();
+        answers.insert(
+            "vpn.example.com".to_string(),
+            Ipv4Addr::new(198, 51, 100, 7),
+        );
+        let ns = spawn_fake_nameserver(answers).await;
+
+        // The direct path resolves through the split tunnel's resolver —
+        // point it at the fake nameserver.
+        let split_tunnel = SplitTunnel::new(
+            rvpn_split_tunnel::SplitTunnelConfig {
+                enabled: true,
+                builtin_bypass_countries: vec![],
+                block_ads: false,
+                ..Default::default()
+            },
+            std::sync::Arc::new(rvpn_split_tunnel::DnsResolver::new(
+                true,
+                14400,
+                1000,
+                false,
+                true,
+                vec![ns],
+            )),
+        )
+        .await
+        .unwrap();
+        let mut server = DnsServer::new(split_tunnel);
+        server.set_custom_dns(Arc::new(client));
+        server.set_server_hostnames(vec!["vpn.example.com".to_string()]);
+        let server = Arc::new(server);
+
+        let server_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_socket.local_addr().unwrap();
+
+        let mut request = Message::new(0x9100, MessageType::Query, OpCode::Query);
+        request.add_query(Query::query(
+            Name::from_ascii("vpn.example.com").unwrap(),
+            RecordType::A,
+        ));
+        server
+            .handle_query(request, client_addr, &server_socket)
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client_socket.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let response = Message::from_vec(&buf[..len]).unwrap();
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert!(
+            response
+                .answers
+                .iter()
+                .any(|r| matches!(&r.data, RData::A(a) if a.0 == Ipv4Addr::new(198, 51, 100, 7))),
+            "the direct path answered with the fake nameserver's address"
+        );
+        assert_eq!(
+            custom_calls.load(Ordering::SeqCst),
+            0,
+            "the custom client was never consulted for a server hostname"
+        );
+    }
+
+    /// Mutant i: resolve_raw must route a Tunnel-decision query through
+    /// the custom client too (the dns_proxy_ffi path) — `if
+    /// self.custom_dns.is_some()` flipped off must fail a test.
+    #[tokio::test]
+    async fn test_resolve_raw_honours_custom_mode() {
+        use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+
+        let resolver = Ipv4Addr::new(9, 9, 9, 9);
+        let demux = Arc::new(DnsDemux::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let demux2 = Arc::clone(&demux);
+        let calls2 = Arc::clone(&calls);
+        let uplink: crate::tunnel_dns::Uplink = Arc::new(move |packet: Vec<u8>| {
+            let demux = Arc::clone(&demux2);
+            calls2.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let (src, src_port, dst, _) = crate::tunnel_dns::parse_udp4_tuple(&packet).unwrap();
+                use hickory_proto::serialize::binary::BinDecodable;
+                let payload = crate::tunnel_dns::udp4_payload(&packet).unwrap().to_vec();
+                let query = Message::from_bytes(&payload).unwrap();
+                let mut reply =
+                    Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+                for q in &query.queries {
+                    reply.add_query(q.clone());
+                }
+                reply.add_answer(Record::from_rdata(
+                    query.queries[0].name().clone(),
+                    60,
+                    RData::A(rdata::A(Ipv4Addr::new(203, 0, 113, 99))),
+                ));
+                let pkt = crate::tunnel_dns::build_udp4_packet(
+                    dst,
+                    src,
+                    53,
+                    src_port,
+                    &reply.to_vec().unwrap(),
+                );
+                assert!(demux.try_divert(&pkt));
+                Ok(())
+            })
+        });
+        let client = TunnelDnsClient::new(
+            vec![resolver],
+            Arc::new(StdMutex::new(Some(Ipv4Addr::new(10, 200, 0, 5)))),
+            demux,
+            uplink,
+        )
+        .unwrap();
+        let _port_hold = crate::tunnel_dns::TEST_PORT_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(Arc::new(client));
+
+        // A tunnel-routed name (the default routing in the test config).
+        let mut request = Message::new(0x9200, MessageType::Query, OpCode::Query);
+        request.add_query(Query::query(
+            Name::from_ascii("tunneled.example.com").unwrap(),
+            RecordType::A,
+        ));
+        let response = server
+            .resolve_raw(&request.to_vec().unwrap())
+            .await
+            .unwrap();
+        let response = Message::from_vec(&response).unwrap();
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert!(
+            response
+                .answers
+                .iter()
+                .any(|r| matches!(&r.data, RData::A(a) if a.0 == Ipv4Addr::new(203, 0, 113, 99))),
+            "the answer came through the custom client"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the tunnel uplink was used"
+        );
+    }
+
+    /// Mutant x16: a name with NO exit (default route) must NOT be
+    /// learned into the route map — absence already means default, and
+    /// a learned default entry would pin flows to a name that never
+    /// resolved through it.
+    #[tokio::test]
+    async fn test_custom_mode_default_exit_learns_nothing() {
+        use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
+        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex as StdMutex;
+
+        let resolver = Ipv4Addr::new(9, 9, 9, 9);
+        let demux = Arc::new(DnsDemux::default());
+        let demux2 = Arc::clone(&demux);
+        let uplink: crate::tunnel_dns::Uplink = Arc::new(move |packet: Vec<u8>| {
+            let demux = Arc::clone(&demux2);
+            Box::pin(async move {
+                let (src, src_port, dst, _) = crate::tunnel_dns::parse_udp4_tuple(&packet).unwrap();
+                use hickory_proto::serialize::binary::BinDecodable;
+                let payload = crate::tunnel_dns::udp4_payload(&packet).unwrap().to_vec();
+                let query = Message::from_bytes(&payload).unwrap();
+                let mut reply =
+                    Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+                for q in &query.queries {
+                    reply.add_query(q.clone());
+                }
+                reply.add_answer(Record::from_rdata(
+                    query.queries[0].name().clone(),
+                    60,
+                    RData::A(rdata::A(Ipv4Addr::new(203, 0, 113, 42))),
+                ));
+                let pkt = crate::tunnel_dns::build_udp4_packet(
+                    dst,
+                    src,
+                    53,
+                    src_port,
+                    &reply.to_vec().unwrap(),
+                );
+                assert!(demux.try_divert(&pkt));
+                Ok(())
+            })
+        });
+        let _port_hold = crate::tunnel_dns::TEST_PORT_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let client = TunnelDnsClient::new(
+            vec![resolver],
+            Arc::new(StdMutex::new(Some(Ipv4Addr::new(10, 200, 0, 5)))),
+            demux,
+            uplink,
+        )
+        .unwrap();
+        let mut routing: std::collections::HashMap<String, RoutingRule> =
+            std::collections::HashMap::new();
+        routing.insert(
+            "sg".to_string(),
+            RoutingRule {
+                domains: vec!["routed.example.com".to_string()],
+                ips: vec![],
+            },
+        );
+        let router = Arc::new(Router::build(&[DEFAULT_SERVER_NAME, "sg"], &routing).unwrap());
+        let route_map = Arc::new(StdMutex::new(crate::route_map::RouteMap::new()));
+        let prewarm: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_multi_exit(router, HashMap::new(), Arc::clone(&route_map), prewarm);
+        server.set_custom_dns(Arc::new(client));
+
+        let name = Name::from_ascii("plain.example.com").unwrap();
+        let mut request = Message::new(0x9201, MessageType::Query, OpCode::Query);
+        request.add_query(Query::query(name.clone(), RecordType::A));
+        let response = server
+            .resolve_custom(&request, &name, RecordType::A, None)
+            .await;
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(
+            route_map.lock().unwrap().len(),
+            0,
+            "a default-exit answer is never learned into the route map"
+        );
+    }
+
+    /// gate N3 pin: the route map learns the ANSWER's TTL (min across
+    /// the answers), clamped to 3600 — a fixed 60 s and a max-TTL bug
+    /// both fail here.
+    #[tokio::test]
+    async fn test_custom_mode_learns_answer_ttl() {
+        // Serialise with the port-draw override tests in tunnel_dns:
+        // every custom-client lookup draws from the shared queue.
+        let _port_hold = crate::tunnel_dns::TEST_PORT_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
+        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex as StdMutex;
+
+        let resolver = Ipv4Addr::new(9, 9, 9, 9);
+        let tun_ip = Ipv4Addr::new(10, 200, 0, 5);
+        let demux = Arc::new(DnsDemux::default());
+
+        // Stub: answer with TWO A records, TTLs 300 and 60.
+        let mk_uplink = |ttls: Vec<u32>| -> crate::tunnel_dns::Uplink {
+            let demux = Arc::clone(&demux);
+            Arc::new(move |packet: Vec<u8>| {
+                let demux = Arc::clone(&demux);
+                let ttls = ttls.clone();
+                Box::pin(async move {
+                    let (src, src_port, _, _) =
+                        crate::tunnel_dns::parse_udp4_tuple(&packet).unwrap();
+                    use hickory_proto::serialize::binary::BinDecodable;
+                    let payload = crate::tunnel_dns::udp4_payload(&packet).unwrap().to_vec();
+                    let query = Message::from_bytes(&payload).unwrap();
+                    let mut reply =
+                        Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+                    for q in &query.queries {
+                        reply.add_query(q.clone());
+                    }
+                    for (i, ttl) in ttls.iter().enumerate() {
+                        reply.add_answer(Record::from_rdata(
+                            query.queries[0].name().clone(),
+                            *ttl,
+                            RData::A(rdata::A(Ipv4Addr::new(203, 0, 113, 10 + i as u8))),
+                        ));
+                    }
+                    let reply_packet = crate::tunnel_dns::build_udp4_packet(
+                        resolver,
+                        src,
+                        53,
+                        src_port,
+                        &reply.to_vec().unwrap(),
+                    );
+                    assert!(demux.try_divert(&reply_packet));
+                    Ok(())
+                })
+            })
+        };
+
+        let mut routing: std::collections::HashMap<String, RoutingRule> =
+            std::collections::HashMap::new();
+        routing.insert(
+            "sg".to_string(),
+            RoutingRule {
+                domains: vec!["routed.example.com".to_string()],
+                ips: vec![],
+            },
+        );
+
+        // Case 1: mixed TTLs 300/60 -> ONE clamped minimum (60) feeds
+        // the route map AND every record handed to the app (L1: a raw
+        // min for the route with per-record clamps for the app let the
+        // route expire while the app still held the answer).
+        let client = TunnelDnsClient::new(
+            vec![resolver],
+            Arc::new(StdMutex::new(Some(tun_ip))),
+            Arc::clone(&demux),
+            mk_uplink(vec![300, 60]),
+        )
+        .unwrap();
+        let router = Arc::new(Router::build(&[DEFAULT_SERVER_NAME, "sg"], &routing).unwrap());
+        let route_map = Arc::new(StdMutex::new(crate::route_map::RouteMap::new()));
+        let prewarm: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_multi_exit(router, HashMap::new(), Arc::clone(&route_map), prewarm);
+        server.set_custom_dns(Arc::new(client));
+        let exit_uplink = mk_uplink(vec![300, 60]);
+        server.set_custom_exit_uplink(Arc::new(move |exit: &str| {
+            (exit == "sg").then(|| exit_uplink.clone())
+        }));
+        let server = Arc::new(server);
+
+        let name = Name::from_ascii("www.routed.example.com").unwrap();
+        let mut request = Message::new(0x9001, MessageType::Query, OpCode::Query);
+        request.add_query(Query::query(name.clone(), RecordType::A));
+        let response = server
+            .resolve_custom(&request, &name, RecordType::A, Some("sg"))
+            .await;
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        // The response records carry the same clamped minimum the route
+        // learned — never longer than the route's lifetime.
+        let resp_ttls: Vec<u32> = response.answers.iter().map(|r| r.ttl).collect();
+        assert_eq!(resp_ttls, vec![60, 60]);
+        let ttl = route_map
+            .lock()
+            .unwrap()
+            .expires_in(&std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)))
+            .expect("learned");
+        assert!(
+            ttl <= std::time::Duration::from_secs(60) && ttl > std::time::Duration::from_secs(55),
+            "learned with the min answer TTL, not a fixed one: {ttl:?}"
+        );
+
+        // Case 2: an answer TTL of 86400 is clamped to the 3600 cap.
+        let client2 = TunnelDnsClient::new(
+            vec![resolver],
+            Arc::new(StdMutex::new(Some(tun_ip))),
+            Arc::clone(&demux),
+            mk_uplink(vec![86400]),
+        )
+        .unwrap();
+        let router2 = Arc::new(Router::build(&[DEFAULT_SERVER_NAME, "sg"], &routing).unwrap());
+        let route_map2 = Arc::new(StdMutex::new(crate::route_map::RouteMap::new()));
+        let prewarm2: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
+        let mut server2 = DnsServer::new(test_split_tunnel().await);
+        server2.set_multi_exit(router2, HashMap::new(), Arc::clone(&route_map2), prewarm2);
+        server2.set_custom_dns(Arc::new(client2));
+        let exit_uplink2 = mk_uplink(vec![86400]);
+        server2.set_custom_exit_uplink(Arc::new(move |exit: &str| {
+            (exit == "sg").then(|| exit_uplink2.clone())
+        }));
+        let response = server2
+            .resolve_custom(&request, &name, RecordType::A, Some("sg"))
+            .await;
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        let ttl = route_map2
+            .lock()
+            .unwrap()
+            .expires_in(&std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)))
+            .expect("learned");
+        assert!(
+            ttl <= std::time::Duration::from_secs(3600)
+                && ttl > std::time::Duration::from_secs(3590),
+            "huge TTLs clamp to the 3600 cap: {ttl:?}"
+        );
+        // The APP is handed the same clamped value (MED1): response
+        // record TTL 3600, not the answer's raw 86400.
+        let resp_ttl = response.answers[0].ttl;
+        assert_eq!(resp_ttl, 3600, "app-facing TTL matches the learned cap");
+
+        // Case 3 (n2): a tiny TTL (5s) is floored to 30s — the floor
+        // keeps a flap-prone resolver from churning the route map.
+        let client3 = TunnelDnsClient::new(
+            vec![resolver],
+            Arc::new(StdMutex::new(Some(tun_ip))),
+            Arc::clone(&demux),
+            mk_uplink(vec![5]),
+        )
+        .unwrap();
+        let router3 = Arc::new(Router::build(&[DEFAULT_SERVER_NAME, "sg"], &routing).unwrap());
+        let route_map3 = Arc::new(StdMutex::new(crate::route_map::RouteMap::new()));
+        let prewarm3: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
+        let mut server3 = DnsServer::new(test_split_tunnel().await);
+        server3.set_multi_exit(router3, HashMap::new(), Arc::clone(&route_map3), prewarm3);
+        server3.set_custom_dns(Arc::new(client3));
+        let exit_uplink3 = mk_uplink(vec![5]);
+        server3.set_custom_exit_uplink(Arc::new(move |exit: &str| {
+            (exit == "sg").then(|| exit_uplink3.clone())
+        }));
+        let response = server3
+            .resolve_custom(&request, &name, RecordType::A, Some("sg"))
+            .await;
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(response.answers[0].ttl, 30, "app-facing TTL floored too");
+        let ttl = route_map3
+            .lock()
+            .unwrap()
+            .expires_in(&std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)))
+            .expect("learned");
+        assert!(
+            ttl <= std::time::Duration::from_secs(30) && ttl > std::time::Duration::from_secs(25),
+            "tiny TTLs floor at 30s: {ttl:?}"
+        );
+    }
+
+    /// gate unknown-exit pin: a routed name whose exit has no session
+    /// ServFails and learns NOTHING — silently resolving via the default
+    /// exit would poison the route map.
+    #[tokio::test]
+    async fn test_custom_mode_unknown_exit_servfails_without_learning() {
+        // Serialise with the port-draw override tests in tunnel_dns:
+        // every custom-client lookup draws from the shared queue.
+        let _port_hold = crate::tunnel_dns::TEST_PORT_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
+        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+
+        let resolver = Ipv4Addr::new(9, 9, 9, 9);
+        let tun_ip = Ipv4Addr::new(10, 200, 0, 5);
+        let demux = Arc::new(DnsDemux::default());
+        let default_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&default_calls);
+        let uplink: crate::tunnel_dns::Uplink = Arc::new(move |_packet| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(()) })
+        });
+        let client = TunnelDnsClient::new(
+            vec![resolver],
+            Arc::new(StdMutex::new(Some(tun_ip))),
+            demux,
+            uplink,
+        )
+        .unwrap();
+
+        let mut routing: std::collections::HashMap<String, RoutingRule> =
+            std::collections::HashMap::new();
+        routing.insert(
+            "sg".to_string(),
+            RoutingRule {
+                domains: vec!["routed.example.com".to_string()],
+                ips: vec![],
+            },
+        );
+        let router = Arc::new(Router::build(&[DEFAULT_SERVER_NAME, "sg"], &routing).unwrap());
+        let route_map = Arc::new(StdMutex::new(crate::route_map::RouteMap::new()));
+        let prewarm: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_multi_exit(router, HashMap::new(), Arc::clone(&route_map), prewarm);
+        server.set_custom_dns(Arc::new(client));
+        // The hook knows no exits (sessions not started / unknown name).
+        server.set_custom_exit_uplink(Arc::new(|_| None));
+
+        let name = Name::from_ascii("www.routed.example.com").unwrap();
+        let mut request = Message::new(0x9002, MessageType::Query, OpCode::Query);
+        request.add_query(Query::query(name.clone(), RecordType::A));
+        let response = server
+            .resolve_custom(&request, &name, RecordType::A, Some("sg"))
+            .await;
+        assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+        assert!(response.answers.is_empty());
+        assert_eq!(
+            default_calls.load(Ordering::SeqCst),
+            0,
+            "the default exit was never touched"
+        );
+        assert_eq!(
+            route_map.lock().unwrap().len(),
+            0,
+            "nothing learned on the failure path"
+        );
+    }
+
+    /// dns_mode = server (the default): no custom client is wired, so a
+    /// Tunnel-decision query takes the DoH path — unchanged behaviour.
+    /// With a never-started DoH client that is ServFail, proving the
+    /// custom path did NOT sneak in.
+    #[tokio::test]
+    async fn test_server_mode_stays_on_doh() {
+        use rvpn_core::crypto::{IdentityKey, X3DHResponder};
+
+        let server_bundle = X3DHResponder::new().get_public_bundle();
+        let security =
+            crate::server_hello::ServerSecurity::new(None, false, &server_bundle).unwrap();
+        let flow_config = crate::flow_connector::FlowConnectorConfig {
+            server_host: "127.0.0.1".to_string(),
+            server_port: 1,
+            server_path: "/dns".to_string(),
+            tls_fingerprint: rvpn_tls::TlsFingerprint::Chrome,
+            identity_key: Arc::new(IdentityKey::generate()),
+            server_bundle,
+            security,
+            #[cfg(any(feature = "ios-direct-tun", feature = "macos-direct-tun"))]
+            resumption: None,
+        };
+        let doh_client = Arc::new(DohClient::new(flow_config, "/dns".to_string()));
+
+        let server = Arc::new(DnsServer::with_doh(
+            test_split_tunnel().await,
+            doh_client,
+            "127.0.0.1:0".to_string(),
+        ));
+        assert!(server.custom_dns.is_none());
+
+        let server_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_socket.local_addr().unwrap();
+
+        let mut request = Message::new(0x7778, MessageType::Query, OpCode::Query);
+        request.add_query(Query::query(
+            Name::from_ascii("www.google.com").unwrap(),
+            RecordType::A,
+        ));
+
+        server
+            .handle_query(request, client_addr, &server_socket)
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client_socket.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let response = Message::from_vec(&buf[..len]).unwrap();
+
+        assert_eq!(response.metadata.id, 0x7778);
+        assert_eq!(
+            response.metadata.response_code,
+            ResponseCode::ServFail,
+            "server mode still takes DoH; a dead DoH client is ServFail"
+        );
+        assert!(response.answers.is_empty());
     }
 }

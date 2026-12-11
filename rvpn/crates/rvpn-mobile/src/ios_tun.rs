@@ -699,6 +699,8 @@ impl IosTunClient {
             packet_pool: Arc::new(Mutex::new(VecPool::new(32))),
             state_callback: Arc::new(RwLock::new(None)),
             primary_tunnel_ip: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(feature = "dns")]
+            dns_demux: Arc::new(crate::tunnel_dns::DnsDemux::default()),
         });
 
         let default_session = Arc::new(ServerSession::new(

@@ -231,6 +231,8 @@ impl AndroidTunClient {
             identity_key,
             to_swift_sender,
             primary_tunnel_ip: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(feature = "dns")]
+            dns_demux: Arc::new(crate::tunnel_dns::DnsDemux::default()),
         });
 
         let default_session = Arc::new(AndroidServerSession::new(
@@ -451,13 +453,10 @@ impl AndroidTunClient {
     /// returns ([], false): "not connected yet" is distinguishable
     /// from "the server pushed nothing" — a pre-connect answer of the
     /// built-in defaults would let the app hand queries to a resolver
-    /// the profile never chose (Thomas's review Medium). Callers read
+    /// the profile never chose (review Medium). Callers read
     /// the list only after the connected callback.
     pub fn effective_dns_servers(&self) -> (Vec<std::net::IpAddr>, bool) {
-        let mode = resolve_dns_mode(
-            self.config.dns_mode.as_deref(),
-            &self.config.dns_servers,
-        );
+        let mode = resolve_dns_mode(self.config.dns_mode.as_deref(), &self.config.dns_servers);
         // VirtualIp applied ⟺ tunnel_ip set — the session assigns the
         // DNS lists BEFORE tunnel_ip, so Some(ip) implies the push is
         // in place.
@@ -466,12 +465,7 @@ impl AndroidTunClient {
             .get_tunnel_ip()
             .map(|_| self.default_session.get_dns_servers());
         let internal = self.default_session.get_internal_dns_servers();
-        effective_dns_servers(
-            &self.config.dns_servers,
-            pushed.as_deref(),
-            &internal,
-            mode,
-        )
+        effective_dns_servers(&self.config.dns_servers, pushed.as_deref(), &internal, mode)
     }
 
     /// Whether the profile's custom DNS choice fell back to the
@@ -504,6 +498,52 @@ impl AndroidTunClient {
     /// Check whether split tunnel routing is enabled for this profile.
     pub fn is_split_tunnel_enabled(&self) -> bool {
         self.config.split_tunnel_enabled
+    }
+
+    /// Shared demux for custom-mode DNS replies (empty unless custom).
+    // Used by the android-target FFI only (host builds see it dead).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[cfg(feature = "dns")]
+    pub(crate) fn dns_demux(&self) -> Arc<crate::tunnel_dns::DnsDemux> {
+        Arc::clone(&self.default_session.shared().dns_demux)
+    }
+
+    /// The shared cell carrying the assigned tunnel IPv4.
+    // Used by the android-target FFI only (host builds see it dead).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[cfg(feature = "dns")]
+    pub(crate) fn primary_tunnel_ip(&self) -> Arc<std::sync::Mutex<Option<std::net::Ipv4Addr>>> {
+        Arc::clone(&self.default_session.shared().primary_tunnel_ip)
+    }
+
+    /// The proxy plan, derived from the SAME source of truth as the FFI
+    /// getter — `effective_dns_servers()` (review M2: the proxy must
+    /// not re-parse raw config with its own rules). Legacy profiles (no
+    /// dnsMode, non-empty list), mixed case and whitespace-padded
+    /// entries therefore behave identically in the proxy, the FFI
+    /// getter and the app notice.
+    ///
+    /// A custom mode whose list fell back (or that has not connected
+    /// yet) plans `Server` — matching what `rvpnTunDnsCustomFellBack`
+    /// reports to the app.
+    #[cfg(feature = "dns")]
+    pub fn dns_proxy_plan(&self) -> DnsProxyPlan {
+        let pushed = self.current_pushed_dns();
+        dns_proxy_plan_fn(
+            self.config.dns_mode.as_deref(),
+            &self.config.dns_servers,
+            pushed.as_deref(),
+        )
+    }
+
+    /// The server-pushed resolver list once the session has applied a
+    /// VirtualIp (None before) — the same source `effective_dns_servers`
+    /// reads.
+    #[cfg(feature = "dns")]
+    fn current_pushed_dns(&self) -> Option<Vec<std::net::IpAddr>> {
+        self.default_session
+            .get_tunnel_ip()
+            .map(|_| self.default_session.get_dns_servers())
     }
 
     /// Get builtin bypass countries from config
@@ -632,6 +672,35 @@ impl AndroidTunClient {
         }
     }
 
+    /// DNS-uplink variant of send_packet_to_server: a custom-mode query
+    /// must FAIL FAST (NotReady, which never marks the resolver) instead
+    /// of stashing behind a session whose tunnel isn't up — a stashed
+    /// query times out and demotes the resolver (gate low: the default
+    /// uplink could stash when a resolver IP matched an exit IP rule).
+    #[cfg(feature = "dns")]
+    // Used by the android-target FFI only (host builds see it dead).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub async fn send_dns_packet_to_server(&self, packet: Vec<u8>) -> Result<()> {
+        let not_ready = || anyhow::Error::new(crate::tunnel_dns::QueryFailure::NotReady);
+        match self.choose_exit(&packet) {
+            None => {
+                if self.default_session.get_tunnel_ip().is_none() {
+                    return Err(not_ready());
+                }
+                self.default_session.send_packet_to_server(packet).await
+            }
+            Some(name) => {
+                self.ensure_session_started(&name);
+                match self.sessions.get(&name) {
+                    Some(session) if session.get_tunnel_ip().is_some() => session
+                        .enqueue_uplink(packet)
+                        .map_err(|e| anyhow::anyhow!("Failed to send packet: {}", e)),
+                    _ => Err(not_ready()),
+                }
+            }
+        }
+    }
+
     /// Non-blocking send for FFI hot path (avoids block_on deadlock)
     pub fn try_send_packet(
         &self,
@@ -656,6 +725,15 @@ impl AndroidTunClient {
     /// or unparseable packets, and anything no rule matches).
     fn choose_exit(&self, packet: &[u8]) -> Option<String> {
         choose_exit_name(self.router.as_deref(), self.route_map.as_deref(), packet)
+    }
+
+    /// The named (secondary) exit session, when configured. Custom-mode
+    /// DNS uses it to resolve routed names through their own exit (H3).
+    #[cfg(feature = "dns")]
+    // Used by the android-target FFI only (host builds see it dead).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn session_for_exit(&self, name: &str) -> Option<Arc<AndroidServerSession>> {
+        self.sessions.get(name).cloned()
     }
 
     /// Start the named session's connect/reconnect loop if it isn't running
@@ -800,6 +878,75 @@ pub(crate) fn choose_exit_name(
 /// server advertises, "custom" = the user's own list. An explicit
 /// unknown value falls back to "server" with a warning; a missing
 /// value plus a non-empty list keeps the legacy custom behaviour.
+/// What the DNS proxy should do (public #66): `Server` runs the DoH
+/// /dns legs (default and per-exit); `Custom` answers Tunnel-decision
+/// queries through the user's resolvers via the tunnel and never opens
+/// /dns at all (review M4).
+#[cfg(feature = "dns")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DnsProxyPlan {
+    Server,
+    Custom(Vec<std::net::Ipv4Addr>),
+}
+
+/// The /dns legs a proxy plan starts (review M4 + N1): custom mode
+/// starts NONE — not even per-exit — while server mode starts one per
+/// secondary exit. Generic so the FFI passes its session-info tuples
+/// through untouched.
+// Used by android_tun_ffi (Android target only) and by unit tests; on a
+// host android-direct-tun check nothing else references them (L3).
+#[cfg(all(feature = "dns", any(target_os = "android", test)))]
+pub(crate) fn doh_legs_for_plan<T>(plan: &DnsProxyPlan, extra: Vec<T>) -> Vec<T> {
+    match plan {
+        DnsProxyPlan::Server => extra,
+        DnsProxyPlan::Custom(_) => Vec::new(),
+    }
+}
+
+/// The hostnames that must always resolve on the DIRECT path, in every
+/// mode (review): the default server plus every secondary exit. A
+/// reconnecting exit resolves its own hostname while its tunnel is
+/// down; routing that through the tunnel deadlocks the reconnect.
+// Used by android_tun_ffi (Android target only) and by unit tests (L3).
+#[cfg(all(feature = "dns", any(target_os = "android", test)))]
+pub(crate) fn proxy_server_hostnames(server_host: &str, exit_hosts: Vec<String>) -> Vec<String> {
+    let mut v = vec![server_host.to_string()];
+    v.extend(exit_hosts);
+    v
+}
+
+/// Plan computation (host-testable): the proxy consumes
+/// `effective_dns_servers`, never raw config (review M2).
+#[cfg(feature = "dns")]
+fn dns_proxy_plan_fn(
+    dns_mode: Option<&str>,
+    client_list: &[String],
+    pushed: Option<&[std::net::IpAddr]>,
+) -> DnsProxyPlan {
+    let mode = resolve_dns_mode(dns_mode, client_list);
+    if mode != DnsMode::Custom {
+        return DnsProxyPlan::Server;
+    }
+    // `internal` only matters for the server-push filter; the custom
+    // arm never consults it and a fell-back plan is Server either way.
+    let (list, fell_back) = effective_dns_servers(client_list, pushed, &[], mode);
+    if fell_back {
+        return DnsProxyPlan::Server;
+    }
+    let resolvers: Vec<std::net::Ipv4Addr> = list
+        .iter()
+        .filter_map(|ip| match ip {
+            std::net::IpAddr::V4(v4) => Some(*v4),
+            std::net::IpAddr::V6(_) => None,
+        })
+        .collect();
+    if resolvers.is_empty() {
+        DnsProxyPlan::Server
+    } else {
+        DnsProxyPlan::Custom(resolvers)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DnsMode {
     Server,
@@ -887,7 +1034,7 @@ fn filter_pushed_dns(
             std::net::IpAddr::V6(_) => false,
         };
         if usable && !out.contains(ip) {
-            out.push(*ip); // dedupe before the cap (Maya's low, desktop parity)
+            out.push(*ip); // dedupe before the cap (gate low, desktop parity)
         }
         if out.len() >= MAX_PUSHED_DNS {
             break;
@@ -904,12 +1051,12 @@ fn filter_pushed_dns(
 /// answer is then ([], false) so "not connected yet" never masquerades
 /// as "server pushed nothing" and the app keeps waiting for the push
 /// instead of setting built-in resolvers the profile did not choose
-/// (Thomas's review Medium).
+/// (review Medium).
 ///
 /// Custom mode note: a refused entry next to usable ones is DROPPED
 /// silently here — the desktop client refuses to start instead, but
 /// the app editor already refuses bad entries at save time (#179), so
-/// this arm only re-derives a list the editor passed (Thomas's review
+/// this arm only re-derives a list the editor passed (review
 /// low).
 fn effective_dns_servers(
     client: &[String],
@@ -921,7 +1068,7 @@ fn effective_dns_servers(
         DnsMode::Custom => {
             let client_parsed: Vec<std::net::IpAddr> = client
                 .iter()
-                .filter_map(|s| s.parse().ok())
+                .filter_map(|s| s.trim().parse().ok())
                 .filter(|ip: &std::net::IpAddr| {
                     ip.is_ipv4() && custom_dns_entry_refused(ip).is_none()
                 })
@@ -935,10 +1082,27 @@ fn effective_dns_servers(
                 log::info!("DNS source: custom list ({} servers)", client_parsed.len());
                 return (client_parsed, false);
             }
+            // Apple-consistent fallback (review M1): a custom list
+            // with no usable entries falls back to the SERVER leg, and
+            // the reported list is what the server advertised — not the
+            // built-in defaults (the proxy's DoH path is what actually
+            // serves DNS then; naming 1.1.1.1/8.8.8.8 would be a false
+            // notice).
             log::warn!(
-                "dnsMode = \"custom\" but dnsServers has no usable entries; using built-in defaults"
+                "dnsMode = \"custom\" but dnsServers has no usable entries; using the server-advertised resolvers"
             );
-            (BUILTIN_DNS.to_vec(), true)
+            let Some(pushed) = pushed else {
+                return (Vec::new(), false);
+            };
+            let filtered = filter_pushed_dns(pushed, internal);
+            if filtered.is_empty() {
+                // The push filtered to nothing: the server-mode answer
+                // is the built-in defaults — say the same here so the
+                // notice never reads "server DNS" with an empty list
+                // (review).
+                return (BUILTIN_DNS.to_vec(), true);
+            }
+            (filtered, true)
         }
         DnsMode::Server => {
             let Some(pushed) = pushed else {
@@ -1173,7 +1337,7 @@ mod tests {
 
     #[test]
     fn resolve_dns_mode_explicit_and_legacy() {
-        use super::{DnsMode, resolve_dns_mode};
+        use super::{resolve_dns_mode, DnsMode};
         assert_eq!(resolve_dns_mode(Some("server"), &[]), DnsMode::Server);
         assert_eq!(resolve_dns_mode(Some("custom"), &[]), DnsMode::Custom);
         // Case-insensitive, desktop parity.
@@ -1191,9 +1355,129 @@ mod tests {
         assert_eq!(resolve_dns_mode(None, &[]), DnsMode::Server);
     }
 
+    /// review M2/M4 pins: the proxy plan derives from
+    /// effective_dns_servers, so legacy profiles, mixed case and
+    /// whitespace match the FFI getter and the app notice exactly.
+    #[test]
+    fn dns_proxy_plan_matches_effective_dns_servers() {
+        use super::{dns_proxy_plan_fn, DnsProxyPlan};
+        use std::net::{IpAddr, Ipv4Addr};
+        let pushed: &[IpAddr] = &[
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 10)),
+            IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4)),
+        ];
+        // Server mode, explicit: DoH legs, whatever the list says.
+        assert_eq!(
+            dns_proxy_plan_fn(Some("server"), &["9.9.9.9".to_string()], Some(pushed)),
+            DnsProxyPlan::Server
+        );
+        // Explicit custom with a usable list: the tunnel plan.
+        assert_eq!(
+            dns_proxy_plan_fn(Some("custom"), &["9.9.9.9".to_string()], Some(pushed)),
+            DnsProxyPlan::Custom(vec![Ipv4Addr::new(9, 9, 9, 9)])
+        );
+        // Legacy profile (no mode, non-empty list) — the M2 hole:
+        // the proxy must take the SAME list the app is told about.
+        assert_eq!(
+            dns_proxy_plan_fn(None, &["9.9.9.9".to_string()], Some(pushed)),
+            DnsProxyPlan::Custom(vec![Ipv4Addr::new(9, 9, 9, 9)])
+        );
+        // Mixed case.
+        assert_eq!(
+            dns_proxy_plan_fn(Some("Custom"), &["9.9.9.9".to_string()], Some(pushed)),
+            DnsProxyPlan::Custom(vec![Ipv4Addr::new(9, 9, 9, 9)])
+        );
+        // Whitespace-padded entry parses (M2: the old arm didn't trim).
+        assert_eq!(
+            dns_proxy_plan_fn(Some("custom"), &["  9.9.9.9 ".to_string()], Some(pushed)),
+            DnsProxyPlan::Custom(vec![Ipv4Addr::new(9, 9, 9, 9)])
+        );
+        // All-refused list: fell back, so the plan is Server (DoH) —
+        // agreeing with rvpnTunDnsCustomFellBack.
+        assert_eq!(
+            dns_proxy_plan_fn(Some("custom"), &["10.0.0.1".to_string()], Some(pushed)),
+            DnsProxyPlan::Server
+        );
+        // Not connected yet (no push): the custom arm doesn't need the
+        // push — the user's own list stands on its own, so Custom (the
+        // proxy only starts after VirtualIp anyway).
+        assert_eq!(
+            dns_proxy_plan_fn(Some("custom"), &["9.9.9.9".to_string()], None),
+            DnsProxyPlan::Custom(vec![Ipv4Addr::new(9, 9, 9, 9)])
+        );
+    }
+
+    /// review N1 + M4: custom mode starts NO /dns legs (default or
+    /// per-exit), but the exit hostnames stay on the direct path in
+    /// every mode — a reconnecting exit resolves its own name while its
+    /// tunnel is down.
+    #[test]
+    fn custom_mode_starts_no_doh_legs_but_keeps_exit_hostnames() {
+        use super::{doh_legs_for_plan, proxy_server_hostnames, DnsProxyPlan};
+        use std::net::Ipv4Addr;
+        let legs = vec!["sg".to_string(), "jp".to_string()];
+        assert_eq!(
+            doh_legs_for_plan(&DnsProxyPlan::Server, legs.clone()),
+            legs,
+            "server mode starts a /dns leg per exit"
+        );
+        assert!(
+            doh_legs_for_plan(
+                &DnsProxyPlan::Custom(vec![Ipv4Addr::new(9, 9, 9, 9)]),
+                legs.clone()
+            )
+            .is_empty(),
+            "custom mode starts no /dns legs at all"
+        );
+        assert_eq!(
+            proxy_server_hostnames("s.example.com", vec!["sg.example.com".to_string()]),
+            vec!["s.example.com".to_string(), "sg.example.com".to_string()],
+            "exit hostnames bypass the tunnel in every mode"
+        );
+    }
+
+    /// review M1 pins: a custom list with no usable entries falls
+    /// back to the SERVER-ADVERTISED resolvers (Apple parity), flagged
+    /// — not to the built-in defaults.
+    #[test]
+    fn custom_fallback_reports_server_advertised_not_builtin() {
+        use super::{effective_dns_servers, DnsMode};
+        use std::net::{IpAddr, Ipv4Addr};
+        let pushed: &[IpAddr] = &[IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4))];
+        let (list, fell_back) = effective_dns_servers(
+            &["10.0.0.1".to_string()],
+            Some(pushed),
+            &[],
+            DnsMode::Custom,
+        );
+        assert!(fell_back, "unusable custom list flags the fallback");
+        assert_eq!(
+            list,
+            vec![IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4))],
+            "the notice names the server-advertised resolvers, not 1.1.1.1/8.8.8.8"
+        );
+        // No push yet: not a fallback verdict, just "wait".
+        let (list, fell_back) =
+            effective_dns_servers(&["10.0.0.1".to_string()], None, &[], DnsMode::Custom);
+        assert!(list.is_empty() && !fell_back);
+        // N4 (review): fell back AND the push filters to nothing (all
+        // private/off-tunnel) -> the server-mode answer (built-in
+        // defaults), still flagged — never "server DNS" with an empty
+        // list.
+        let pushed_priv = ["10.200.0.53".parse().unwrap()];
+        let (list, fell_back) = effective_dns_servers(
+            &["10.0.0.1".to_string()],
+            Some(&pushed_priv),
+            &[],
+            DnsMode::Custom,
+        );
+        assert!(fell_back);
+        assert_eq!(list, BUILTIN_DNS.to_vec());
+    }
+
     #[test]
     fn effective_dns_custom_falls_back_only_when_nothing_usable() {
-        use super::{DnsMode, effective_dns_servers, BUILTIN_DNS};
+        use super::{effective_dns_servers, DnsMode};
         let v4 = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
         // Usable custom list: returned as-is, no fallback.
         let (got, fell) = effective_dns_servers(
@@ -1205,15 +1489,23 @@ mod tests {
         assert_eq!(got, vec![v4("9.9.9.9"), v4("1.1.1.1")]);
         assert!(!fell);
         // Custom list with only refused entries (private, loopback):
-        // built-in defaults and the fallback flag set.
+        // the SERVER-ADVERTISED list and the fallback flag set
+        // (Apple-consistent, review M1 — not the built-in defaults).
+        let pushed = [v4("8.8.4.4")];
         let (got, fell) = effective_dns_servers(
             &["192.168.1.1".to_string(), "127.0.0.1".to_string()],
-            None,
+            Some(&pushed),
             &[],
             DnsMode::Custom,
         );
-        assert_eq!(got, BUILTIN_DNS.to_vec());
+        assert_eq!(got, vec![v4("8.8.4.4")]);
         assert!(fell);
+        // Same shape but not connected yet: no verdict, no fallback
+        // flag (the app keeps waiting for the push).
+        let (got, fell) =
+            effective_dns_servers(&["192.168.1.1".to_string()], None, &[], DnsMode::Custom);
+        assert!(got.is_empty());
+        assert!(!fell);
         // Unparseable and IPv6 entries are dropped as unusable; a refused
         // private entry must never leak into the result.
         let (got, fell) = effective_dns_servers(
@@ -1233,11 +1525,11 @@ mod tests {
 
     #[test]
     fn effective_dns_server_mode_waits_for_the_push() {
-        use super::{DnsMode, effective_dns_servers, BUILTIN_DNS};
+        use super::{effective_dns_servers, DnsMode, BUILTIN_DNS};
         let v4 = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
         // No VirtualIp yet (None push): empty answer, no fallback flag —
         // the app waits instead of building resolvers from the built-in
-        // defaults (Thomas's review Medium).
+        // defaults (review Medium).
         let (got, fell) = effective_dns_servers(&[], None, &[], DnsMode::Server);
         assert!(got.is_empty());
         assert!(!fell);
@@ -1245,26 +1537,15 @@ mod tests {
         // the server advertised it as internal; loopback never passes.
         let pushed = vec![v4("1.0.0.1"), v4("10.0.0.5"), v4("127.0.0.1")];
         let internal = vec![v4("10.0.0.5")];
-        let (got, fell) = effective_dns_servers(
-            &[],
-            Some(&pushed),
-            &internal,
-            DnsMode::Server,
-        );
+        let (got, fell) = effective_dns_servers(&[], Some(&pushed), &internal, DnsMode::Server);
         assert_eq!(got, vec![v4("1.0.0.1"), v4("10.0.0.5")]);
         assert!(!fell);
         // Empty / all-unusable push: built-in defaults WITHOUT the
         // custom-fallback flag (server-mode builtin is the norm).
-        let (got, fell) =
-            effective_dns_servers(&[], Some(&[]), &[], DnsMode::Server);
+        let (got, fell) = effective_dns_servers(&[], Some(&[]), &[], DnsMode::Server);
         assert_eq!(got, BUILTIN_DNS.to_vec());
         assert!(!fell);
-        let (got, _) = effective_dns_servers(
-            &[],
-            Some(&[v4("192.168.1.1")]),
-            &[],
-            DnsMode::Server,
-        );
+        let (got, _) = effective_dns_servers(&[], Some(&[v4("192.168.1.1")]), &[], DnsMode::Server);
         assert_eq!(got, BUILTIN_DNS.to_vec());
     }
 
