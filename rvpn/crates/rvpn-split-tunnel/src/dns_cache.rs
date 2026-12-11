@@ -27,7 +27,6 @@ struct DnsEntry {
 }
 
 /// DNS resolver with caching
-#[derive(Debug)]
 pub struct DnsResolver {
     cache: Arc<RwLock<HashMap<String, DnsEntry>>>,
     cache_enabled: bool,
@@ -41,8 +40,36 @@ pub struct DnsResolver {
     /// fallback — bypass-decision lookups must use the user's own
     /// resolvers only, never silently substitute built-in ones.
     no_system_fallback: AtomicBool,
+    /// Tunnel-backed decision lookup for the stale-physical-list state
+    /// (option B ruling (c)); None normally.
+    tunnel_fallback: std::sync::RwLock<
+        Option<
+            Arc<
+                dyn Fn(
+                        &str,
+                    )
+                        -> std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<Output = Result<Vec<IpAddr>, String>>
+                                    + Send,
+                            >,
+                        > + Send
+                    + Sync,
+            >,
+        >,
+    >,
     /// Ensures only one cleanup task is spawned even if start_cleanup_task is called multiple times
     cleanup_started: AtomicBool,
+}
+
+impl std::fmt::Debug for DnsResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DnsResolver")
+            .field("nameservers", &self.nameservers())
+            .field("no_system_fallback", &self.no_system_fallback)
+            .field("tunnel_fallback", &self.tunnel_fallback.read().map(|g| g.is_some()))
+            .finish_non_exhaustive()
+    }
 }
 
 /// Global atomic counter for DNS query transaction IDs
@@ -94,8 +121,37 @@ impl DnsResolver {
             prefer_ipv4,
             nameservers: std::sync::RwLock::new(with_last_resort_nameservers(&nameservers)),
             no_system_fallback: AtomicBool::new(false),
+            tunnel_fallback: std::sync::RwLock::new(None),
             cleanup_started: AtomicBool::new(false),
         }
+    }
+
+    /// A tunnel-backed lookup used in custom mode when the physical
+    /// list is stale (option B ruling (c): iOS path change with no
+    /// re-discovery API). Set: decision lookups go through the tunnel
+    /// instead of the stale physical list.
+    pub fn set_tunnel_fallback(
+        &self,
+        fallback: Option<
+            Arc<
+                dyn Fn(
+                        &str,
+                    )
+                        -> std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<Output = Result<Vec<IpAddr>, String>>
+                                    + Send,
+                            >,
+                        > + Send
+                    + Sync,
+            >,
+        >,
+    ) {
+        let mut slot = self
+            .tunnel_fallback
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = fallback;
     }
 
     /// Replace the resolver list with EXACTLY these servers and
@@ -166,12 +222,47 @@ impl DnsResolver {
         // with an EMPTY list — "no physical DNS reported" means fail,
         // not getaddrinfo (which loops back into our own proxy while
         // capture is live on Apple).
-        if nameservers.is_empty() && self.no_system_fallback() {
-            self.store_failure(host).await;
-            return Err(anyhow::anyhow!(
-                "DNS lookup failed for {}: no DNS servers and no fallback allowed",
-                host
-            ));
+        if self.no_system_fallback() {
+            let fallback = self
+                .tunnel_fallback
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(fallback) = fallback {
+                // Stale physical list (ruling (c)): the tunnel client
+                // answers decision lookups.
+                return match fallback(host).await {
+                    Ok(ips) if !ips.is_empty() => {
+                        let ttl = Duration::from_secs(60);
+                        let addrs: Vec<SocketAddr> =
+                            ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
+                        self.store_ips(host, ips, Some(ttl)).await;
+                        Ok(self.order_addresses(addrs))
+                    }
+                    Ok(_) => {
+                        self.store_failure(host).await;
+                        Err(anyhow::anyhow!(
+                            "DNS lookup failed for {}: tunnel fallback returned no addresses",
+                            host
+                        ))
+                    }
+                    Err(e) => {
+                        self.store_failure(host).await;
+                        Err(anyhow::anyhow!(
+                            "DNS lookup failed for {}: tunnel fallback: {}",
+                            host,
+                            e
+                        ))
+                    }
+                };
+            }
+            if nameservers.is_empty() {
+                self.store_failure(host).await;
+                return Err(anyhow::anyhow!(
+                    "DNS lookup failed for {}: no DNS servers and no fallback allowed",
+                    host
+                ));
+            }
         }
         if !nameservers.is_empty() {
             // Restricted (custom dnsMode) mode: one tightly-capped

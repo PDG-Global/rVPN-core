@@ -705,7 +705,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
     // app from the underlying network's link properties (never the VPN
     // network's). In custom mode, bypass lookups go to exactly these
     // over the physical interface.
-    dns_server.set_physical_dns(crate::ios_tun_ffi::filter_physical_dns(
+    dns_server.set_physical_dns(crate::ffi::filter_physical_dns(
         crate::dns_server::DnsServer::parse_physical_dns_servers(
             client.config_physical_dns_servers(),
         ),

@@ -106,6 +106,13 @@ pub struct DnsServer {
     /// Locked so the platform can update it at runtime (a Wi-Fi to
     /// cellular handover changes the physical DNS) — MED (review).
     physical_dns: std::sync::RwLock<Option<Vec<SocketAddr>>>,
+    /// Option B ruling (c): on iOS a path change marks the physical
+    /// list STALE — it must not be used (the old router's address can
+    /// be a different host on the new network), but instead of failing
+    /// closed, decision and bypass lookups go through the user's
+    /// custom resolvers over the tunnel until the platform reports the
+    /// new network's list. Cleared by set_physical_dns / an update.
+    physical_stale: std::sync::atomic::AtomicBool,
 }
 
 /// Weak handle to the running DNS server, so the FFI's
@@ -169,6 +176,21 @@ pub fn update_physical_dns_runtime(servers: Vec<SocketAddr>) {
     apply_physical_dns_to_running(servers);
 }
 
+/// Mark the physical list stale on the running server (ruling (c)):
+/// iOS calls this on a path change — bypass lookups fall back to the
+/// tunnel client instead of failing closed.
+pub fn mark_physical_dns_stale_runtime() {
+    let server = RUNNING_DNS_SERVER
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .and_then(|weak| weak.upgrade());
+    if let Some(server) = server {
+        info!("physical DNS marked stale; bypass lookups ride the tunnel until the platform reports the new network");
+        server.mark_physical_dns_stale();
+    }
+}
+
 /// Clear the physical network's DNS servers on a network change (fail
 /// closed): bypass lookups SERVFAIL until the platform reports the new
 /// network's servers. Sequence-numbered with the updates, so a clear
@@ -214,6 +236,7 @@ impl DnsServer {
             custom_dns: None,
             custom_exit_uplink: None,
             physical_dns: std::sync::RwLock::new(None),
+            physical_stale: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -236,6 +259,7 @@ impl DnsServer {
             custom_dns: None,
             custom_exit_uplink: None,
             physical_dns: std::sync::RwLock::new(None),
+            physical_stale: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -274,6 +298,7 @@ impl DnsServer {
             custom_dns: None,
             custom_exit_uplink: None,
             physical_dns: std::sync::RwLock::new(None),
+            physical_stale: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -331,8 +356,11 @@ impl DnsServer {
                 }
             });
         }
+        self.physical_stale
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         if self.custom_dns.is_some() {
             self.dns_resolver.restrict_to_dns_servers(servers.clone());
+            self.dns_resolver.set_tunnel_fallback(None);
         }
         let mut physical = self
             .physical_dns
@@ -341,12 +369,48 @@ impl DnsServer {
         *physical = Some(servers);
     }
 
+    /// Mark the physical list stale (ruling (c), iOS path change with
+    /// no re-discovery API): decision and bypass lookups then go
+    /// through the user's custom resolvers over the tunnel — nothing
+    /// leaves the physical interface for DNS until a fresh list
+    /// arrives. No-op outside custom mode.
+    pub fn mark_physical_dns_stale(&self) {
+        if self.custom_dns.is_none() {
+            return;
+        }
+        self.physical_stale
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // The stale list must not be queried; the tunnel fallback
+        // carries decision lookups.
+        self.dns_resolver.restrict_to_dns_servers(Vec::new());
+        if let Some(client) = &self.custom_dns {
+            let client = Arc::clone(client);
+            self.dns_resolver.set_tunnel_fallback(Some(Arc::new(move |name: &str| {
+                let client = Arc::clone(&client);
+                let name = name.to_string();
+                Box::pin(async move {
+                    client
+                        .lookup(&name, RecordType::A)
+                        .await
+                        .map(|answers| answers.into_iter().map(|(ip, _ttl)| ip).collect::<Vec<_>>())
+                        .map_err(|e| e.to_string())
+                })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<Vec<IpAddr>, String>> + Send>,
+                    >
+            })));
+        }
+    }
+
     /// The nameserver list for the bypass forward path: the physical
     /// list in custom mode (empty when the platform reported none —
     /// every bypass lookup then fails and the caller SERVFAILs), the
     /// configured defaults in server mode.
     fn bypass_nameservers(&self) -> Vec<SocketAddr> {
         if self.custom_dns.is_some() {
+            if self.physical_stale.load(std::sync::atomic::Ordering::SeqCst) {
+                return Vec::new(); // stale: never queried
+            }
             return self
                 .physical_dns
                 .read()
@@ -1341,6 +1405,15 @@ impl DnsServer {
                 response
             }
             Err(e) => {
+                if self.custom_dns.is_some()
+                    && self.physical_stale.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    // Ruling (c): the physical list is stale (iOS path
+                    // change) — bypass lookups go through the tunnel
+                    // client instead of SERVFAILing until the platform
+                    // reports the new network's DNS.
+                    return self.resolve_custom(request, name, query_type, None).await;
+                }
                 if self.custom_dns.is_some() {
                     // M2/option B (#79 review): in custom mode the
                     // physical network's resolvers are the whole
@@ -3642,6 +3715,123 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(5),
             "a black-holed resolver must not cost the old ~9.6s: {elapsed:?}"
+        );
+    }
+
+
+
+
+    /// #79 ruling (c): with the physical list marked stale (iOS path
+    /// change, no re-discovery), decision lookups go ONLY through the
+    /// tunnel client — no packet to the stale physical resolver — until
+    /// a fresh list arrives.
+    #[tokio::test]
+    async fn custom_mode_stale_physical_list_uses_tunnel_fallback() {
+        use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
+        use hickory_proto::serialize::binary::BinDecodable;
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // The stale physical resolver (counting).
+        let mut answers: std::collections::HashMap<String, Ipv4Addr> =
+            std::collections::HashMap::new();
+        answers.insert("decision.example.com".to_string(), Ipv4Addr::new(198, 51, 100, 7));
+        let (ns, ns_queries) = spawn_counting_fake_nameserver(answers).await;
+
+        // The tunnel client answers through its uplink.
+        let demux = Arc::new(DnsDemux::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let demux2 = Arc::clone(&demux);
+        let calls2 = Arc::clone(&calls);
+        let uplink: crate::tunnel_dns::Uplink = Arc::new(move |packet: Vec<u8>| {
+            let demux = Arc::clone(&demux2);
+            calls2.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let (src, src_port, dst, _) = crate::tunnel_dns::parse_udp4_tuple(&packet).unwrap();
+                let payload = crate::tunnel_dns::udp4_payload(&packet).unwrap().to_vec();
+                let query = Message::from_bytes(&payload).unwrap();
+                let mut reply =
+                    Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+                for q in &query.queries {
+                    reply.add_query(q.clone());
+                }
+                reply.add_answer(Record::from_rdata(
+                    query.queries[0].name().clone(),
+                    60,
+                    RData::A(rdata::A(Ipv4Addr::new(203, 0, 113, 55))),
+                ));
+                let pkt = crate::tunnel_dns::build_udp4_packet(
+                    dst,
+                    src,
+                    53,
+                    src_port,
+                    &reply.to_vec().unwrap(),
+                );
+                assert!(demux.try_divert(&pkt));
+                Ok(())
+            })
+        });
+        let client = TunnelDnsClient::new(
+            vec![Ipv4Addr::new(9, 9, 9, 9)],
+            Arc::new(StdMutex::new(Some(Ipv4Addr::new(10, 200, 0, 5)))),
+            demux,
+            uplink,
+        )
+        .unwrap();
+        let _port_hold = crate::tunnel_dns::TEST_PORT_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(Arc::new(client));
+        server.set_physical_dns(vec![ns]);
+        server.mark_physical_dns_stale();
+
+        let ips = server
+            .split_tunnel
+            .read()
+            .await
+            .resolve_host_to_ips("decision.example.com")
+            .await;
+        assert_eq!(
+            ips,
+            Some(vec![std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55))]),
+            "the decision lookup went through the tunnel client"
+        );
+        assert_eq!(
+            ns_queries.load(Ordering::SeqCst),
+            0,
+            "no packet to the stale physical resolver"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the tunnel uplink answered");
+
+        // A bypass-name client query also rides the tunnel (not SERVFAIL).
+        let name = Name::from_ascii("bypass-stale.example.com").unwrap();
+        let mut request = Message::new(0x9501, MessageType::Query, OpCode::Query);
+        request.add_query(Query::query(name.clone(), RecordType::A));
+        let response = server.resolve_local(&request, &name, RecordType::A).await;
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert!(
+            response
+                .answers
+                .iter()
+                .any(|r| matches!(&r.data, RData::A(a) if a.0 == Ipv4Addr::new(203, 0, 113, 55))),
+            "the bypass name resolved through the tunnel"
+        );
+
+        // A fresh list clears the stale state: the next lookup hits the
+        // physical resolver again.
+        server.set_physical_dns(vec![ns]);
+        let ips = server
+            .split_tunnel
+            .read()
+            .await
+            .resolve_host_to_ips("decision-fresh.example.com")
+            .await;
+        assert!(ips.is_none(), "the fresh fake resolver has no answer for this name");
+        assert!(
+            ns_queries.load(Ordering::SeqCst) >= 1,
+            "the physical resolver is queried again after the update"
         );
     }
 

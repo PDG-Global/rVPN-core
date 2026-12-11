@@ -459,6 +459,12 @@ impl AndroidTunClient {
         self.default_session.get_dns_servers()
     }
 
+    /// The TUN's internal DNS servers (self-loop guard input).
+    #[cfg(feature = "dns")]
+    pub fn get_internal_dns_servers(&self) -> Vec<std::net::IpAddr> {
+        self.default_session.get_internal_dns_servers()
+    }
+
     /// The physical network's DNS servers as reported by the app
     /// (raw strings; parsed by the DNS server). Option B (#79).
     #[cfg(feature = "dns")]

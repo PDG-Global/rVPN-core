@@ -34,6 +34,32 @@ pub fn store_last_server_ip(identity_key_path: &std::path::Path, ip: std::net::I
 
 
 
+/// Drop the tunnel's own addresses from the physical-DNS list
+/// (review MED): the tunnel IP and the TUN's internal DNS servers can
+/// never be the physical network's resolvers — a list containing them
+/// would loop bypass lookups into the tunnel.
+pub fn filter_physical_dns(
+    servers: Vec<std::net::SocketAddr>,
+    tunnel_ip: Option<&str>,
+    internal_dns: &[std::net::IpAddr],
+) -> Vec<std::net::SocketAddr> {
+    let tunnel_ip = tunnel_ip.and_then(|s| s.parse::<std::net::IpAddr>().ok());
+    servers
+        .into_iter()
+        .filter(|addr| {
+            let ip = addr.ip().to_canonical();
+            if Some(ip) == tunnel_ip || internal_dns.iter().any(|d| d.to_canonical() == ip) {
+                warn!("physical DNS entry {addr} is a tunnel address; ignoring it (self-loop guard)");
+                false
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunConfig {
