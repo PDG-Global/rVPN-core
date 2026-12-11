@@ -509,6 +509,43 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
         base_path.trim_end_matches("/tun").trim_end_matches('/')
     );
 
+    // The proxy plan comes from the client's effective_dns_servers
+    // (review M2): legacy profiles, mixed case and whitespace behave
+    // identically here, in the FFI getter and in the app notice.
+    let plan = client.dns_proxy_plan();
+
+    // Custom mode (public #66): Tunnel-decision queries go to the
+    // user's own resolvers through the tunnel — the DoH /dns legs are
+    // NOT started at all (review M4: the server must not see a live
+    // /dns session that carries no queries). Mirrors the custom branch
+    // of the Apple core's ios_tun_ffi.rs::start_dns_proxy_for_direct_tun.
+    let custom_dns_client = match &plan {
+        crate::android_tun::DnsProxyPlan::Custom(resolvers) => {
+            match crate::tunnel_dns::TunnelDnsClient::new(
+                resolvers.clone(),
+                client.primary_tunnel_ip(),
+                client.dns_demux(),
+                crate::tunnel_dns::android_session_uplink(client, client.runtime_handle()),
+            ) {
+                Ok(client) => {
+                    logcat_info!(
+                        "[Android_TUN_FFI] DNS proxy: custom mode, user resolvers {resolvers:?}"
+                    );
+                    Some(Arc::new(client))
+                }
+                Err(e) => {
+                    // effective_dns_servers already filtered the list;
+                    // unreachable — treat like the fell-back case.
+                    logcat_error!(
+                        "[Android_TUN_FFI] custom resolver list refused by the client: {e}; using the server leg"
+                    );
+                    None
+                }
+            }
+        }
+        crate::android_tun::DnsProxyPlan::Server => None,
+    };
+
     let flow_config = FlowConnectorConfig {
         server_host: server_host.clone(),
         server_port,
@@ -520,13 +557,15 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
     };
 
     let doh_client = Arc::new(DohClient::new(flow_config, dns_path));
-    doh_client.clone().start_cleanup_task();
-    doh_client.start().await?;
+    if custom_dns_client.is_none() {
+        doh_client.clone().start_cleanup_task();
+        doh_client.start().await?;
 
-    logcat_info!(
-        "[Android_TUN_FFI] DoH client started, connecting to {}/dns",
-        base_path
-    );
+        logcat_info!(
+            "[Android_TUN_FFI] DoH client started, connecting to {}/dns",
+            base_path
+        );
+    }
 
     // Multi-server: one extra DoH client per secondary exit, each with its
     // own persistent /dns WebSocket to that exit (same X3DH + ratchet
@@ -536,14 +575,18 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
     let mut extra_doh_clients: std::collections::HashMap<String, Arc<DohClient>> =
         std::collections::HashMap::new();
     let extra_dns_info = client.extra_session_dns_info();
-    // The exit servers' own hostnames must always bypass the tunnel in the
-    // DNS layer — the reconnect path resolves them while the tunnel is down.
-    let mut server_hostnames: Vec<String> = vec![client.server_host().to_string()];
-    server_hostnames.extend(
+    // N1: the exit servers' own hostnames must always bypass the tunnel
+    // in the DNS layer, in EVERY mode — the reconnect path resolves them
+    // while the tunnel is down. Independent of the DoH-leg decision.
+    let server_hostnames: Vec<String> = crate::android_tun::proxy_server_hostnames(
+        client.server_host(),
         extra_dns_info
             .iter()
-            .map(|(_, host, _, _, _, _)| host.clone()),
+            .map(|(_, host, _, _, _, _)| host.clone())
+            .collect(),
     );
+    // M4: custom mode starts no /dns legs at all, not even per-exit.
+    let extra_dns_info = crate::android_tun::doh_legs_for_plan(&plan, extra_dns_info);
     for (name, host, port, base_path, bundle, security) in extra_dns_info {
         let dns_path = format!(
             "{}/dns",
@@ -601,6 +644,42 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
         client.get_dns_bind_addr().to_string(),
     );
     dns_server.set_server_hostnames(server_hostnames);
+
+    // Custom mode wiring (the plan was computed above, M2/M4): the
+    // user's own resolvers resolve via tunnel injection — queries never
+    // reach the server's /dns. Routed names go through their exit's
+    // session (H3): the hook lazily starts the exit session and returns
+    // an uplink bound to it.
+    if let Some(custom_client) = custom_dns_client {
+        let weak = Arc::downgrade(client);
+        let exit_uplink: Arc<dyn Fn(&str) -> Option<crate::tunnel_dns::Uplink> + Send + Sync> =
+            Arc::new(move |exit: &str| {
+                let client = weak.upgrade()?;
+                client.ensure_session_started(exit);
+                let session = client.session_for_exit(exit)?;
+                let uplink: crate::tunnel_dns::Uplink = Arc::new(move |packet: Vec<u8>| {
+                    let session = Arc::clone(&session);
+                    Box::pin(async move {
+                        // F2 (gate): no tunnel IP yet — fail fast as
+                        // NotReady (never marks the resolver) instead of
+                        // stashing into pending_uplink, where the query
+                        // would time out (demoting the resolver for
+                        // EVERY exit) and then go out late as a stray.
+                        if session.get_tunnel_ip().is_none() {
+                            return Err(anyhow::Error::new(
+                                crate::tunnel_dns::QueryFailure::NotReady,
+                            ));
+                        }
+                        session
+                            .enqueue_uplink(packet)
+                            .map_err(|e| anyhow::anyhow!("exit uplink closed: {e}"))
+                    })
+                });
+                Some(uplink)
+            });
+        dns_server.set_custom_dns(custom_client);
+        dns_server.set_custom_exit_uplink(exit_uplink);
+    }
 
     // Wire multi-server routing into the DNS layer. The pre-warm hook holds
     // a Weak<AndroidTunClient> so the DNS proxy task never keeps the client

@@ -208,6 +208,14 @@ pub(crate) struct SharedContext {
     /// primary address — accepts packets that arrived via a secondary exit.
     /// `None` until the default session's first VirtualIp.
     pub primary_tunnel_ip: Arc<std::sync::Mutex<Option<std::net::Ipv4Addr>>>,
+    /// Outstanding custom-mode DNS queries (public #66 app side): an
+    /// inbound UDP/53 reply whose exact 4-tuple matches a waiting query
+    /// is diverted to it instead of the OS. The downlink
+    /// rewrites an exit-routed reply's destination back to the primary
+    /// tunnel IP first, so secondary-exit replies still match. Empty
+    /// unless custom mode is on.
+    #[cfg(feature = "dns")]
+    pub dns_demux: Arc<crate::tunnel_dns::DnsDemux>,
 }
 
 /// ServerSession - all state and logic for ONE exit-server connection.
@@ -322,7 +330,87 @@ pub(crate) struct ServerSession {
     mem_log_path: Option<std::path::PathBuf>,
 }
 
+/// Walk the u16-LE length-prefixed packet batch and lift out any packet
+/// the DNS demux claims. Rewrites the batch in place.
+#[cfg(feature = "dns")]
+fn divert_dns_replies(batch: &mut bytes::BytesMut, demux: &crate::tunnel_dns::DnsDemux) -> bool {
+    if demux.is_idle() {
+        // Server mode (and custom mode with no query in flight): no
+        // allocation, no walk — the Network Extension's hot path stays
+        // free.
+        return false;
+    }
+    let mut out = bytes::BytesMut::with_capacity(batch.len());
+    let mut offset = 0usize;
+    let mut diverted_any = false;
+    while offset + 2 <= batch.len() {
+        let len = u16::from_le_bytes([batch[offset], batch[offset + 1]]) as usize;
+        if offset + 2 + len > batch.len() {
+            // Corrupt tail: keep it verbatim rather than dropping.
+            out.extend_from_slice(&batch[offset..]);
+            break;
+        }
+        let pkt = &batch[offset + 2..offset + 2 + len];
+        if demux.try_divert(pkt) {
+            diverted_any = true;
+        } else {
+            out.extend_from_slice(&batch[offset..offset + 2 + len]);
+        }
+        offset += 2 + len;
+    }
+    if diverted_any {
+        batch.clear();
+        batch.extend_from_slice(&out);
+    }
+    diverted_any
+}
+
 impl ServerSession {
+    /// Apply a received VirtualIp to the session state: tunnel/gateway/DNS
+    /// MTU, publish the default session's address for secondary sessions,
+    /// and — on the default session — clear the custom-DNS resolver marks
+    /// (a new VirtualIp is a new session; a resolver that recovered while
+    /// we were down re-enters at the user's preferred position).
+    fn apply_virtual_ip_assignment(&self, ipv4_str: &str, virtual_ip: &VirtualIp) {
+        // Store tunnel IP, gateway IP, DNS servers, and MTU
+        {
+            let mut tunnel_ip = self.tunnel_ip.lock().unwrap();
+            *tunnel_ip = Some(ipv4_str.to_string());
+        }
+        {
+            let mut gateway_ip = self.gateway_ip.lock().unwrap();
+            *gateway_ip = virtual_ip.gateway_ip.map(|v4| v4.to_string());
+        }
+        {
+            let mut dns = self.dns_servers.lock().unwrap();
+            *dns = virtual_ip.dns_servers.clone();
+        }
+        {
+            let mut mtu = self.mtu.lock().unwrap();
+            *mtu = virtual_ip.mtu;
+        }
+
+        // The default session's tunnel IP is the address the OS utun
+        // interface carries — publish it so secondary sessions can rewrite
+        // their downlink packets back to it.
+        if self.is_default {
+            if let Ok(v4) = ipv4_str.parse::<std::net::Ipv4Addr>() {
+                *self.shared.primary_tunnel_ip.lock().unwrap() = Some(v4);
+            }
+            // A new VirtualIp = a new session (first connect or
+            // reconnect): custom-mode DNS marks are session-scoped, so
+            // a resolver that recovered while we were down re-enters at
+            // the user's preferred position (the reconnect pin).
+            #[cfg(feature = "dns")]
+            self.shared.dns_demux.clear_marks();
+        }
+    }
+    /// The shared cross-session context.
+    #[cfg(feature = "dns")]
+    pub(crate) fn shared(&self) -> &Arc<SharedContext> {
+        &self.shared
+    }
+
     /// Create a new session for one exit server.
     ///
     /// All fallible setup (URL parsing, DNS pre-resolution, identity/bundle
@@ -774,32 +862,7 @@ impl ServerSession {
 
         info!("[IosTun] Assigned IP: {}", ipv4_str);
 
-        // Store tunnel IP, gateway IP, DNS servers, and MTU
-        {
-            let mut tunnel_ip = self.tunnel_ip.lock().unwrap();
-            *tunnel_ip = Some(ipv4_str.clone());
-        }
-        {
-            let mut gateway_ip = self.gateway_ip.lock().unwrap();
-            *gateway_ip = virtual_ip.gateway_ip.map(|v4| v4.to_string());
-        }
-        {
-            let mut dns = self.dns_servers.lock().unwrap();
-            *dns = virtual_ip.dns_servers.clone();
-        }
-        {
-            let mut mtu = self.mtu.lock().unwrap();
-            *mtu = virtual_ip.mtu;
-        }
-
-        // The default session's tunnel IP is the address the OS utun
-        // interface carries — publish it so secondary sessions can rewrite
-        // their downlink packets back to it.
-        if self.is_default {
-            if let Ok(v4) = ipv4_str.parse::<std::net::Ipv4Addr>() {
-                *self.shared.primary_tunnel_ip.lock().unwrap() = Some(v4);
-            }
-        }
+        self.apply_virtual_ip_assignment(&ipv4_str, &virtual_ip);
 
         // Secondary exits start lazily, so the first routed packets may have
         // been stashed while this session connected. Now that the tunnel IP
@@ -1546,6 +1609,20 @@ impl ServerSession {
                                                 }
                                             }
                                             offset += 6 + payload_len;
+                                        }
+                                        // Custom-mode DNS demux (public
+                                        // #66 app side): lift UDP/53
+                                        // replies for outstanding
+                                        // TunnelDnsClient queries out of
+                                        // the batch before Swift sees it.
+                                        #[cfg(feature = "dns")]
+                                        {
+                                            if divert_dns_replies(
+                                                &mut decrypt_bufs.batch_buf,
+                                                &this.shared.dns_demux,
+                                            ) && decrypt_bufs.batch_buf.is_empty() {
+                                                has_data = false;
+                                            }
                                         }
                                         if has_data {
                                             if BISECT_DROP_INBOUND {
@@ -2393,8 +2470,19 @@ mod tests {
         test_session_with_signed_state(false)
     }
 
+    fn test_default_session() -> (Arc<ServerSession>, tokio::runtime::Runtime) {
+        test_session_full(false, true)
+    }
+
     fn test_session_with_signed_state(
         signed_x25519_seen: bool,
+    ) -> (Arc<ServerSession>, tokio::runtime::Runtime) {
+        test_session_full(signed_x25519_seen, false)
+    }
+
+    fn test_session_full(
+        signed_x25519_seen: bool,
+        is_default: bool,
     ) -> (Arc<ServerSession>, tokio::runtime::Runtime) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2410,6 +2498,8 @@ mod tests {
             packet_pool: Arc::new(Mutex::new(VecPool::new(4))),
             state_callback: Arc::new(RwLock::new(None)),
             primary_tunnel_ip: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(feature = "dns")]
+            dns_demux: Arc::new(crate::tunnel_dns::DnsDemux::default()),
         });
         let bundle = X3DHPublicBundle {
             identity_key: [0u8; 32],
@@ -2430,9 +2520,9 @@ mod tests {
             "/connect".to_string(),
             bundle.clone(),
             ServerSecurity::new(None, signed_x25519_seen, &bundle).unwrap(),
-            64,    // chan_cap
-            false, // is_default
-            None,  // server_sni
+            64, // chan_cap
+            is_default,
+            None, // server_sni
             #[cfg(feature = "diagnostics")]
             None,
         ));
@@ -2541,5 +2631,93 @@ mod tests {
         assert_eq!(session.pending_uplink.lock().unwrap().len(), 1);
         session.drop_pending("test");
         assert!(session.pending_uplink.lock().unwrap().is_empty());
+    }
+
+    /// n8: a new VirtualIp on the Apple session clears the custom-mode
+    /// resolver marks, same as Android (the marks are session-scoped).
+    #[cfg(feature = "dns")]
+    #[test]
+    fn apply_virtual_ip_clears_dns_marks() {
+        // Marks clearing is a default-session behaviour (the is_default
+        // block), so the test session must be the default one.
+        let (session, _rt) = test_default_session();
+        let _client = crate::tunnel_dns::TunnelDnsClient::new(
+            vec![std::net::Ipv4Addr::new(9, 9, 9, 9)],
+            Arc::new(std::sync::Mutex::new(Some(std::net::Ipv4Addr::new(
+                10, 200, 0, 2,
+            )))),
+            Arc::clone(&session.shared().dns_demux),
+            Arc::new(|_packet| Box::pin(async { Ok(()) })),
+        )
+        .unwrap();
+        session.shared().dns_demux.mark_for_test(0);
+        assert!(session.shared().dns_demux.is_marked_for_test(0));
+        let virtual_ip = VirtualIp {
+            ipv4: Some(std::net::Ipv4Addr::new(10, 200, 0, 2)),
+            ipv6: None,
+            gateway_ip: None,
+            dns_servers: vec![],
+            internal_dns_servers: vec![],
+            mtu: 1500,
+        };
+        session.apply_virtual_ip_assignment("10.200.0.2", &virtual_ip);
+        assert!(
+            !session.shared().dns_demux.is_marked_for_test(0),
+            "a new VirtualIp clears the session-scoped marks"
+        );
+    }
+
+    /// The divert hot path: an IDLE demux (server mode, or custom with
+    /// no query in flight) passes the batch through untouched; a
+    /// registered query claims exactly its reply and the batch keeps the
+    /// rest. This pins the BEHAVIOUR (and kills an inverted-idle
+    /// mutant); the M5 early return itself is a pure optimisation with
+    /// no observable here (review).
+    #[cfg(feature = "dns")]
+    #[test]
+    fn divert_dns_replies_idle_is_free_and_busy_claims() {
+        use crate::tunnel_dns::{build_udp4_packet, DnsDemux};
+        use hickory_proto::op::{Message, MessageType, OpCode, Query};
+        use hickory_proto::rr::{rdata, Name, RData, Record, RecordType};
+        use std::net::Ipv4Addr;
+
+        let resolver = Ipv4Addr::new(9, 9, 9, 9);
+        let tun = Ipv4Addr::new(10, 200, 0, 5);
+        let ordinary = build_udp4_packet(Ipv4Addr::new(203, 0, 113, 1), tun, 443, 5000, b"payload");
+
+        // Idle demux: the batch is returned untouched.
+        let demux = DnsDemux::default();
+        let mut batch = bytes::BytesMut::new();
+        batch.extend_from_slice(&(ordinary.len() as u16).to_le_bytes());
+        batch.extend_from_slice(&ordinary);
+        let before = batch.clone();
+        assert!(!divert_dns_replies(&mut batch, &demux));
+        assert_eq!(batch, before, "an idle demux never touches the batch");
+
+        // Busy demux: the matching reply is claimed, the ordinary
+        // packet stays.
+        let fqdn = Name::from_ascii("example.com.").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        assert!(demux.try_register((resolver, tun, 54321), tx, 7, &fqdn, RecordType::A));
+        let mut reply = Message::new(7, MessageType::Response, OpCode::Query);
+        reply.add_query(Query::query(fqdn.clone(), RecordType::A));
+        reply.add_answer(Record::from_rdata(
+            fqdn,
+            60,
+            RData::A(rdata::A(Ipv4Addr::new(93, 184, 216, 34))),
+        ));
+        let reply_pkt = build_udp4_packet(resolver, tun, 53, 54321, &reply.to_vec().unwrap());
+        let mut batch = bytes::BytesMut::new();
+        for pkt in [&ordinary, &reply_pkt] {
+            batch.extend_from_slice(&(pkt.len() as u16).to_le_bytes());
+            batch.extend_from_slice(pkt);
+        }
+        assert!(divert_dns_replies(&mut batch, &demux));
+        assert!(rx.try_recv().is_ok(), "the reply reached the query");
+        // The ordinary packet survives, reframed.
+        let len = u16::from_le_bytes([batch[0], batch[1]]) as usize;
+        assert_eq!(len, ordinary.len());
+        assert_eq!(&batch[2..2 + len], &ordinary[..]);
+        assert_eq!(batch.len(), 2 + len, "only the reply was lifted out");
     }
 }

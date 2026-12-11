@@ -73,6 +73,8 @@ pub mod harmony_tun_ffi;
 pub mod dns_server;
 #[cfg(feature = "dns")]
 pub mod doh_client;
+#[cfg(feature = "dns")]
+pub mod tunnel_dns;
 
 // DNS proxy FFI for NEDNSProxyProvider extension
 #[cfg(all(
