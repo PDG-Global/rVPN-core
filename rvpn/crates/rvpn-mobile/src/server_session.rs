@@ -201,6 +201,10 @@ pub(crate) struct SharedContext {
     pub packet_pool: Arc<Mutex<VecPool>>,
     /// State callback for Swift notifications
     pub state_callback: Arc<RwLock<StateCallback>>,
+    /// Path of the identity key's last-server-ip sidecar (None when the
+    /// identity key has no parent directory): try_resolve_server_ip
+    /// persists a successful resolution here.
+    pub last_server_ip_path: Option<std::path::PathBuf>,
     /// The primary (default) session's assigned tunnel IPv4 address. Set by
     /// the default session when its VirtualIp arrives. Secondary sessions'
     /// downlink (`run_rx`) rewrites each packet's destination to this address
@@ -758,6 +762,9 @@ impl ServerSession {
                         self.server_host, ip
                     );
                     *self.server_ip.lock().unwrap() = Some(ip);
+                    if let Some(path) = &self.shared.last_server_ip_path {
+                        crate::ffi::store_last_server_ip(path, ip);
+                    }
                 }
                 None => warn!(
                     "[IosTun] Deferred resolution of {} returned no addresses",
@@ -2591,6 +2598,7 @@ mod tests {
         let shared = Arc::new(SharedContext {
             handle: rt.handle().clone(),
             identity_key: IdentityKey::generate(),
+            last_server_ip_path: None,
             to_swift_sender,
             packet_notify_tx,
             packet_pool: Arc::new(Mutex::new(VecPool::new(4))),

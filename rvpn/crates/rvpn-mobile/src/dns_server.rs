@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::{rdata, Name, RData, Record, RecordType};
+use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
@@ -114,29 +114,77 @@ pub struct DnsServer {
 static RUNNING_DNS_SERVER: std::sync::RwLock<Option<std::sync::Weak<DnsServer>>> =
     std::sync::RwLock::new(None);
 
+/// The latest physical-DNS report, sequence-numbered (review, the
+/// clear/update race): an update that arrives before the server
+/// publishes, or while no server runs, is NOT lost — publish applies
+/// it. A clear (network change) carries the next sequence, so an
+/// update that already landed for the new network can never be
+/// overridden by a late clear, and vice versa.
+static PHYSICAL_DNS_LATEST: std::sync::RwLock<(u64, Option<Vec<SocketAddr>>)> =
+    std::sync::RwLock::new((0, None));
+
 fn publish_dns_server(server: &Arc<DnsServer>) {
-    let mut slot = RUNNING_DNS_SERVER
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *slot = Some(Arc::downgrade(server));
+    let latest = PHYSICAL_DNS_LATEST
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .1
+        .clone();
+    {
+        let mut slot = RUNNING_DNS_SERVER
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(Arc::downgrade(server));
+    }
+    // A report newer than the config value wins (the app's path
+    // monitor may have run while the tunnel was down).
+    if let Some(servers) = latest {
+        server.set_physical_dns(servers);
+    }
 }
 
-/// Update the physical network's DNS servers on the running server
-/// (option B, MED review): called from the FFI when the platform's
-/// network changes (Android onLinkPropertiesChanged of the underlying
-/// network; Apple's path/network monitor). No running server, or one
-/// already destroyed, is a no-op success — the next start takes the
-/// config value.
-pub fn update_physical_dns_runtime(servers: Vec<SocketAddr>) {
+fn apply_physical_dns_to_running(servers: Vec<SocketAddr>) {
     let server = RUNNING_DNS_SERVER
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .as_ref()
         .and_then(|weak| weak.upgrade());
     if let Some(server) = server {
-        info!("physical DNS updated at runtime: {servers:?}");
         server.set_physical_dns(servers);
     }
+}
+
+/// Update the physical network's DNS servers (option B): called from
+/// the FFI when the platform reports them — at start via config, and
+/// at runtime from the path monitor / onLinkPropertiesChanged of the
+/// underlying network. Recorded even with no server running.
+pub fn update_physical_dns_runtime(servers: Vec<SocketAddr>) {
+    {
+        let mut latest = PHYSICAL_DNS_LATEST
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        latest.0 += 1;
+        latest.1 = Some(servers.clone());
+    }
+    info!("physical DNS updated at runtime: {servers:?}");
+    apply_physical_dns_to_running(servers);
+}
+
+/// Clear the physical network's DNS servers on a network change (fail
+/// closed): bypass lookups SERVFAIL until the platform reports the new
+/// network's servers. Sequence-numbered with the updates, so a clear
+/// never overrides an update that already landed for the new network.
+pub fn clear_physical_dns_runtime() {
+    {
+        let mut latest = PHYSICAL_DNS_LATEST
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        latest.0 += 1;
+        latest.1 = Some(Vec::new());
+    }
+    info!(
+        "physical DNS cleared (network changed); bypass lookups fail closed until the platform reports"
+    );
+    apply_physical_dns_to_running(Vec::new());
 }
 
 impl DnsServer {
@@ -268,10 +316,15 @@ impl DnsServer {
     /// network-change call (rvpn_tun_update_physical_dns) can replace
     /// the list while the server is running.
     pub fn set_physical_dns(&self, mut servers: Vec<SocketAddr>) {
+        // Canonical IP + port: the self-loop needs OUR listening
+        // socket, so same-host on another port stays valid (a local
+        // dnsmasq is a legitimate physical resolver), while a
+        // v4-mapped v6 literal of our bind is still caught.
         if let Ok(bind) = self.bind_addr.parse::<SocketAddr>() {
+            let bind_ip = bind.ip().to_canonical();
             servers.retain(|addr| {
-                if *addr == bind {
-                    warn!("physical DNS entry {addr} is our own proxy bind address; ignoring it (self-loop guard)");
+                if addr.ip().to_canonical() == bind_ip && addr.port() == bind.port() {
+                    warn!("physical DNS entry {addr} is our own proxy address; ignoring it (self-loop guard)");
                     false
                 } else {
                     true
@@ -315,17 +368,20 @@ impl DnsServer {
             if entry.is_empty() {
                 continue;
             }
-            // Self-loop guard (Maya's amplification probe: a physical
-            // "resolver" pointing back at our own proxy re-entered
-            // 8,877 times in 4s, each hop spawning a task). The proxy
-            // binds loopback; connect() treats the unspecified address
-            // as localhost; broadcast/multicast can never be a DNS
-            // server. All refused here.
+            // Self-loop guard: a physical "resolver" pointing back at
+            // our own proxy re-enters the proxy (measured: thousands
+            // of re-entries per second, each hop spawning a task). The
+            // proxy binds loopback; connect() treats the unspecified
+            // address as localhost; broadcast/multicast can never be a
+            // DNS server. All refused here.
             let self_loop = |addr: &SocketAddr| {
-                addr.ip().is_loopback()
-                    || addr.ip().is_unspecified()
-                    || addr.ip().is_multicast()
-                    || addr.ip() == IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
+                // to_canonical: an IPv4-mapped IPv6 literal
+                // (::ffff:127.0.0.1) must not slip past the v4 checks.
+                let ip = addr.ip().to_canonical();
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip == IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
             };
             let parsed = if let Ok(addr) = entry.parse::<SocketAddr>() {
                 // A scoped link-local literal (fe80::1%en0) does not
@@ -439,9 +495,11 @@ impl DnsServer {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        if let Some(physical) = physical {
-            self.dns_resolver.restrict_to_dns_servers(physical);
-        }
+        // Fail closed until the platform reports (review low): with no
+        // list at all the shared resolver would keep its defaults,
+        // which are exactly the built-in servers option B forbids.
+        self.dns_resolver
+            .restrict_to_dns_servers(physical.unwrap_or_default());
         self.custom_dns = Some(client);
     }
 
@@ -548,12 +606,12 @@ impl DnsServer {
         expected_query: Option<&Query>,
     ) -> Result<Vec<u8>> {
         let nameservers = self.bypass_nameservers();
-        // Maya's timing probe (review): a dead resolver costs 3x3s plus
-        // backoff (~9.6s) per attempt chain — over the 5s connect
-        // budget and, with up to 4 servers, minutes in total. Custom
-        // mode therefore makes ONE tightly-capped attempt per resolver
-        // (well under 5s for the worst-case 4-server list); server
-        // mode keeps the loss-tolerant 3x3s retries.
+        // A dead resolver costs 3x3s plus backoff (~9.6s measured) per
+        // attempt chain — over the 5s connect budget and, with up to 4
+        // servers, minutes in total. Custom mode therefore makes ONE
+        // tightly-capped attempt per resolver (well under 5s for the
+        // worst-case 4-server list); server mode keeps the
+        // loss-tolerant 3x3s retries.
         let custom = self.custom_dns.is_some();
         let (retries, timeout) = if custom {
             (0, std::time::Duration::from_millis(1200))
@@ -1373,7 +1431,7 @@ impl DnsServer {
     /// a racing off-path spoof, are dropped and the wait continues within the
     /// same per-attempt timeout.
     /// One capped attempt against one nameserver (the retry loop in
-    /// `query_nameserver_udp_raw` calls this with its 3 s window).
+    /// `query_nameserver_udp_raw` passes the per-attempt window).
     async fn query_nameserver_udp_once(
         nameserver: SocketAddr,
         query: &[u8],
@@ -1422,8 +1480,7 @@ impl DnsServer {
                                     // Compare case-insensitively with
                                     // the trailing dot stripped, or a
                                     // well-formed reply to a built query
-                                    // never matches (the fake-NS bug
-                                    // Maya flagged).
+                                    // never matches.
                                     let question_matches = response.queries.first()
                                         .map(|q| {
                                             let got = q.name().to_ascii();
@@ -1903,7 +1960,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_choose_exit_with_router() {
-        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
+        use rvpn_split_tunnel::{DEFAULT_SERVER_NAME, Router, RoutingRule};
 
         let mut routing: std::collections::HashMap<String, RoutingRule> =
             std::collections::HashMap::new();
@@ -1946,10 +2003,10 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
-        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
+        use rvpn_split_tunnel::{DEFAULT_SERVER_NAME, Router, RoutingRule};
         use std::net::Ipv4Addr;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let resolver = Ipv4Addr::new(9, 9, 9, 9);
         let tun_ip = Ipv4Addr::new(10, 200, 0, 5);
@@ -2099,7 +2156,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_note_routed_answer_records_a_only_and_prewarms() {
-        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
+        use rvpn_split_tunnel::{DEFAULT_SERVER_NAME, Router, RoutingRule};
 
         let mut routing: std::collections::HashMap<String, RoutingRule> =
             std::collections::HashMap::new();
@@ -2210,17 +2267,16 @@ mod tests {
         let parsed = Message::from_vec(&query_bytes).unwrap();
         let expected_query = parsed.queries[0].clone();
 
-        let response_bytes =
-            DnsServer::query_nameserver_udp_raw(
-                ns,
-                &query_bytes,
-                0x4242,
-                Some(&expected_query),
-                2,
-                std::time::Duration::from_secs(3),
-            )
-                .await
-                .unwrap();
+        let response_bytes = DnsServer::query_nameserver_udp_raw(
+            ns,
+            &query_bytes,
+            0x4242,
+            Some(&expected_query),
+            2,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
         let response = Message::from_vec(&response_bytes).unwrap();
 
         // The wrong-source-port, wrong-TXID, and wrong-question replies must
@@ -2468,8 +2524,8 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
         use std::net::Ipv4Addr;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         // The custom client PANICS the test if it is ever consulted for
         // the server hostname: an uplink counter is enough (the lookup
@@ -2573,8 +2629,8 @@ mod tests {
     async fn test_resolve_raw_honours_custom_mode() {
         use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
         use std::net::Ipv4Addr;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let resolver = Ipv4Addr::new(9, 9, 9, 9);
         let demux = Arc::new(DnsDemux::default());
@@ -2656,7 +2712,7 @@ mod tests {
     #[tokio::test]
     async fn test_custom_mode_default_exit_learns_nothing() {
         use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
-        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
+        use rvpn_split_tunnel::{DEFAULT_SERVER_NAME, Router, RoutingRule};
         use std::net::Ipv4Addr;
         use std::sync::Mutex as StdMutex;
 
@@ -2742,7 +2798,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
-        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
+        use rvpn_split_tunnel::{DEFAULT_SERVER_NAME, Router, RoutingRule};
         use std::net::Ipv4Addr;
         use std::sync::Mutex as StdMutex;
 
@@ -2924,10 +2980,10 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         use crate::tunnel_dns::{DnsDemux, TunnelDnsClient};
-        use rvpn_split_tunnel::{Router, RoutingRule, DEFAULT_SERVER_NAME};
+        use rvpn_split_tunnel::{DEFAULT_SERVER_NAME, Router, RoutingRule};
         use std::net::Ipv4Addr;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let resolver = Ipv4Addr::new(9, 9, 9, 9);
         let tun_ip = Ipv4Addr::new(10, 200, 0, 5);
@@ -3193,9 +3249,12 @@ mod tests {
         let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
         let mut server = DnsServer::new(test_split_tunnel().await);
         server.set_custom_dns(std::sync::Arc::new(client));
-        // Point the bypass nameserver list at a dead loopback endpoint:
-        // the forward fails instantly and deterministically.
-        server.set_nameservers(&["127.0.0.1:1".to_owned()]);
+        // Point the physical DNS list at a dead loopback endpoint: the
+        // forward fails instantly and deterministically.
+        server.set_physical_dns(vec![SocketAddr::new(
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+            1,
+        )]);
         let name = Name::from_ascii("bypass-failure.invalid").unwrap();
         let mut request = Message::new(0x9301, MessageType::Query, OpCode::Query);
         request.add_query(Query::query(name.clone(), RecordType::A));
@@ -3399,8 +3458,6 @@ mod tests {
         );
     }
 
-
-
     /// #79 High (review): an empty physical list in custom mode must
     /// fail with NO system lookup — "none reported" is not a license
     /// for getaddrinfo (which loops back into our own proxy on Apple).
@@ -3413,15 +3470,21 @@ mod tests {
         assert!(server.dns_resolver.no_system_fallback());
         assert!(server.dns_resolver.nameservers().is_empty());
 
-        // Decision lookup: fails, fast (no resolver to wait on).
+        // Decision lookup on "localhost": getaddrinfo would RESOLVE it
+        // ([127.0.0.1, ::1]), so a mutant that drops the no-fallback
+        // guard turns this test red — a random name would fail through
+        // getaddrinfo too and prove nothing.
         let t0 = std::time::Instant::now();
         let ips = server
             .split_tunnel
             .read()
             .await
-            .resolve_host_to_ips("decision.example.com")
+            .resolve_host_to_ips("localhost")
             .await;
-        assert!(ips.is_none(), "an empty physical list must fail");
+        assert!(
+            ips.is_none(),
+            "an empty physical list must fail, not reach getaddrinfo"
+        );
         assert!(t0.elapsed() < std::time::Duration::from_secs(5));
 
         // Bypass-name query: SERVFAIL, no system fallback.
@@ -3440,11 +3503,17 @@ mod tests {
     async fn physical_dns_runtime_update_takes_effect() {
         let mut answers_a: std::collections::HashMap<String, Ipv4Addr> =
             std::collections::HashMap::new();
-        answers_a.insert("move-a.example.com".to_string(), Ipv4Addr::new(198, 51, 100, 7));
+        answers_a.insert(
+            "move-a.example.com".to_string(),
+            Ipv4Addr::new(198, 51, 100, 7),
+        );
         let (ns_a, queries_a) = spawn_counting_fake_nameserver(answers_a).await;
         let mut answers_b: std::collections::HashMap<String, Ipv4Addr> =
             std::collections::HashMap::new();
-        answers_b.insert("move-b.example.com".to_string(), Ipv4Addr::new(203, 0, 113, 9));
+        answers_b.insert(
+            "move-b.example.com".to_string(),
+            Ipv4Addr::new(203, 0, 113, 9),
+        );
         let (ns_b, queries_b) = spawn_counting_fake_nameserver(answers_b).await;
 
         let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
@@ -3485,7 +3554,7 @@ mod tests {
         );
     }
 
-    /// #79 MED (Maya's timing probe): a dead physical resolver must
+    /// #79 MED: a dead physical resolver must
     /// cost well under the 5s connect budget in custom mode — one
     /// tightly-capped attempt per resolver, no 3x3s retry chain.
     #[tokio::test]
@@ -3510,27 +3579,27 @@ mod tests {
         );
     }
 
-    /// #79 (Maya's self-loop probe): the physical-DNS parser refuses
+    /// #79: the physical-DNS parser refuses
     /// loopback (our own proxy), unspecified, broadcast, multicast,
     /// port 0 and garbage; it dedups and caps at 4.
     #[test]
     fn physical_dns_parser_refuses_self_loop_and_bad_entries() {
         let parsed = DnsServer::parse_physical_dns_servers(&[
-            "127.0.0.1:15353".to_owned(),       // our own proxy (iOS)
-            "127.0.0.1".to_owned(),             // loopback
-            "0.0.0.0".to_owned(),               // unspecified (connect treats as localhost)
-            "255.255.255.255".to_owned(),       // broadcast
-            "224.0.0.251".to_owned(),           // multicast
-            "::1".to_owned(),                   // v6 loopback
-            "192.168.1.1:0".to_owned(),         // port 0
-            "not-an-ip".to_owned(),             // garbage
-            "fe80::1%en0".to_owned(),           // scoped link-local (unparseable)
-            "192.168.1.1".to_owned(),           // good
-            "192.168.1.1".to_owned(),           // dupe
-            "10.0.0.1".to_owned(),              // good
-            "10.0.0.2".to_owned(),              // good
-            "10.0.0.3".to_owned(),              // good (4th)
-            "10.0.0.4".to_owned(),              // over the cap
+            "127.0.0.1:15353".to_owned(), // our own proxy (iOS)
+            "127.0.0.1".to_owned(),       // loopback
+            "0.0.0.0".to_owned(),         // unspecified (connect treats as localhost)
+            "255.255.255.255".to_owned(), // broadcast
+            "224.0.0.251".to_owned(),     // multicast
+            "::1".to_owned(),             // v6 loopback
+            "192.168.1.1:0".to_owned(),   // port 0
+            "not-an-ip".to_owned(),       // garbage
+            "fe80::1%en0".to_owned(),     // scoped link-local (unparseable)
+            "192.168.1.1".to_owned(),     // good
+            "192.168.1.1".to_owned(),     // dupe
+            "10.0.0.1".to_owned(),        // good
+            "10.0.0.2".to_owned(),        // good
+            "10.0.0.3".to_owned(),        // good (4th)
+            "10.0.0.4".to_owned(),        // over the cap
         ]);
         assert_eq!(
             parsed,
@@ -3541,6 +3610,38 @@ mod tests {
                 SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)), 53),
             ],
             "exactly the good entries, deduped, capped at 4"
+        );
+    }
+
+
+
+    /// #79 High: the decision path (shared resolver) is tight in custom
+    /// mode too — a BLACK-HOLED physical resolver (timeouts, not the
+    /// instant refusal of a dead loopback port) must fail well under
+    /// the 5s connect budget.
+    #[tokio::test]
+    async fn custom_mode_blackholed_physical_resolver_fails_under_budget() {
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        // 192.0.2.0/24 (TEST-NET-1): unroutable — the query is sent and
+        // the recv times out, exercising the timeout path.
+        server.set_physical_dns(vec![SocketAddr::new(
+            std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            53,
+        )]);
+        let t0 = std::time::Instant::now();
+        let ips = server
+            .split_tunnel
+            .read()
+            .await
+            .resolve_host_to_ips("blackhole.example.com")
+            .await;
+        let elapsed = t0.elapsed();
+        assert!(ips.is_none());
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "a black-holed resolver must not cost the old ~9.6s: {elapsed:?}"
         );
     }
 

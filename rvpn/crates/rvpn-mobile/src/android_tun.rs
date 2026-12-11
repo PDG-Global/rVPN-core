@@ -182,20 +182,38 @@ impl AndroidTunClient {
         // If the TUN tunnel dies and tries to reconnect, resolving the server hostname would
         // go through our proxy → DoH client → dead connection → resolution fails forever.
         // By resolving here (before DNS is hijacked), we use the IP directly for all reconnects.
+        let identity_key_path = std::path::PathBuf::from(&config.identity_key_path);
         let server_ip = if let Ok(ip) = host.parse::<IpAddr>() {
             ip
         } else {
-            let mut addrs = std::net::ToSocketAddrs::to_socket_addrs(&format!("{}:{}", host, port))
-                .with_context(|| format!("Failed to resolve server hostname: {}", host))?;
-            addrs
-                .next()
-                .map(|a| a.ip())
-                .context("DNS resolution returned no addresses for server")?
+            match std::net::ToSocketAddrs::to_socket_addrs(&format!("{}:{}", host, port))
+                .ok()
+                .and_then(|mut addrs| addrs.next().map(|a| a.ip()))
+            {
+                Some(ip) => {
+                    // Persist the last good resolution (review MED): a
+                    // restart with dead DNS re-seeds from it instead of
+                    // failing startup outright.
+                    crate::ffi::store_last_server_ip(&identity_key_path, ip);
+                    ip
+                }
+                None => match crate::ffi::load_last_server_ip(&identity_key_path) {
+                    Some(ip) => {
+                        tun_log!("[AndroidTun] Failed to resolve {}; using the last good IP {}", host, ip);
+                        ip
+                    }
+                    None => {
+                        return Err(anyhow::anyhow!(
+                            "Failed to resolve server hostname: {} (no persisted last-good IP)",
+                            host
+                        ));
+                    }
+                },
+            }
         };
         tun_log!("[AndroidTun] Server {} resolved to {}", host, server_ip);
 
         // Load identity key (blocking I/O)
-        let identity_key_path = std::path::PathBuf::from(&config.identity_key_path);
         let identity_key =
             IdentityKey::load(&identity_key_path).context("Failed to load identity key")?;
 

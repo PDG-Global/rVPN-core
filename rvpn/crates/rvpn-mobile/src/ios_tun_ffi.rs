@@ -168,6 +168,31 @@ type ExitUplinkHook = Arc<dyn Fn(&str) -> Option<crate::tunnel_dns::Uplink> + Se
 /// answer derives from the profile's config, so it is correct the
 /// moment the client exists.
 #[cfg(feature = "dns")]
+/// Drop the tunnel's own addresses from the physical-DNS list
+/// (review MED): the tunnel IP and the TUN's internal DNS servers can
+/// never be the physical network's resolvers — a list containing them
+/// would loop bypass lookups into the tunnel.
+#[cfg(feature = "dns")]
+fn filter_physical_dns(
+    servers: Vec<std::net::SocketAddr>,
+    tunnel_ip: Option<&str>,
+    internal_dns: &[std::net::IpAddr],
+) -> Vec<std::net::SocketAddr> {
+    let tunnel_ip = tunnel_ip.and_then(|s| s.parse::<std::net::IpAddr>().ok());
+    servers
+        .into_iter()
+        .filter(|addr| {
+            let ip = addr.ip().to_canonical();
+            if Some(ip) == tunnel_ip || internal_dns.iter().any(|d| d.to_canonical() == ip) {
+                warn!("physical DNS entry {addr} is a tunnel address; ignoring it (self-loop guard)");
+                false
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
 #[no_mangle]
 pub extern "C" fn rvpn_tun_dns_custom_fell_back() -> c_int {
     match TUN_CLIENT.lock().unwrap().as_ref() {
@@ -313,13 +338,13 @@ pub extern "C" fn rvpn_network_changed(has_internet: c_int) -> c_int {
     //   forcing reconnect while offline just wastes battery.
     // - When we regain internet (or switch interface), we want to use the
     //   new path immediately.
-    // Fail closed on a network move (option B, Maya's review): the
+    // Fail closed on a network move (option B): the
     // physical DNS list belongs to the OLD network — on the new one
     // the same private address can be a different host, and a stale
     // router address would get clear-text bypass lookups. Clear it;
     // the app reports the new network's DNS via
     // rvpn_tun_update_physical_dns from its path monitor.
-    crate::dns_server::update_physical_dns_runtime(vec![]);
+    crate::dns_server::clear_physical_dns_runtime();
     if has_internet == 1 {
         if let Some(client) = TUN_CLIENT.lock().unwrap().as_ref() {
             client.request_reconnect();
@@ -1054,8 +1079,12 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
     // Option B (#79): the physical network's DNS servers, read by the
     // app from the interface/DHCP. In custom mode, bypass lookups go
     // to exactly these over the physical interface.
-    dns_server.set_physical_dns(crate::dns_server::DnsServer::parse_physical_dns_servers(
-        &client.config_physical_dns_servers(),
+    dns_server.set_physical_dns(filter_physical_dns(
+        crate::dns_server::DnsServer::parse_physical_dns_servers(
+            &client.config_physical_dns_servers(),
+        ),
+        client.get_tunnel_ip().as_deref(),
+        &client.get_internal_dns_servers(),
     ));
 
     // Custom dns_mode (public #66, app side): the user's own resolvers do

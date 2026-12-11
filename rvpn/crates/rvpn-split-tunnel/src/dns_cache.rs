@@ -8,8 +8,8 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
@@ -174,8 +174,15 @@ impl DnsResolver {
             ));
         }
         if !nameservers.is_empty() {
+            // Restricted (custom dnsMode) mode: one tightly-capped
+            // attempt per resolver.
+            let (retries, timeout) = if self.no_system_fallback() {
+                (0, Duration::from_millis(1200))
+            } else {
+                (2, Duration::from_secs(3))
+            };
             for ns in &nameservers {
-                match query_nameserver_udp(*ns, host).await {
+                match query_nameserver_udp(*ns, host, retries, timeout).await {
                     Ok((mut ips, ttl_secs)) => {
                         if !self.ipv6_enabled {
                             let before = ips.len();
@@ -418,10 +425,7 @@ impl DnsResolver {
         let after = cache.len();
 
         if before != after {
-            debug!(
-                "DNS cache cleanup: removed {} expired entries",
-                before - after
-            );
+            debug!("DNS cache cleanup: removed {} expired entries", before - after);
         }
     }
 
@@ -450,9 +454,6 @@ impl DnsResolver {
 // Lightweight UDP DNS client (A-record only)
 // ---------------------------------------------------------------------------
 
-/// Send a DNS A query via UDP to a specific nameserver and parse the response.
-/// Returns the resolved IPv4 addresses and the minimum TTL from the A records.
-/// Retries up to 2 times on timeout to handle brief packet loss on congested networks.
 /// Does the reply's first question echo the asked name (case- and
 /// root-dot-insensitive)?
 fn response_question_matches(response: &[u8], domain: &str) -> bool {
@@ -480,16 +481,22 @@ fn response_question_matches(response: &[u8], domain: &str) -> bool {
     name.eq_ignore_ascii_case(domain.trim_end_matches('.'))
 }
 
+/// Send a DNS A query via UDP to a specific nameserver and parse the response.
+/// Returns the resolved IPv4 addresses and the minimum TTL from the A records.
+/// Server mode passes (2 retries, 3s) to tolerate brief packet loss on
+/// congested networks; restricted (custom dnsMode) mode passes
+/// (0, 1.2s) — a dead physical resolver must cost well under the 5s
+/// connect budget (review: 3x3s plus backoff measured ~9.6s per dead
+/// resolver, ~38s for a 4-server list).
 async fn query_nameserver_udp(
     nameserver: SocketAddr,
     domain: &str,
+    max_retries: usize,
+    timeout: Duration,
 ) -> anyhow::Result<(Vec<IpAddr>, u32)> {
-    const MAX_RETRIES: usize = 2;
-    const TIMEOUT_SECS: u64 = 3;
-
     let mut last_error = None;
 
-    for attempt in 0..=MAX_RETRIES {
+    for attempt in 0..=max_retries {
         if attempt > 0 {
             // Brief backoff before retry: 200ms, then 500ms
             tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
@@ -525,7 +532,7 @@ async fn query_nameserver_udp(
         }
 
         let mut buf = [0u8; 512];
-        match tokio::time::timeout(Duration::from_secs(TIMEOUT_SECS), socket.recv(&mut buf)).await {
+        match tokio::time::timeout(timeout, socket.recv(&mut buf)).await {
             Ok(Ok(len)) => {
                 let response = &buf[..len];
                 // The question must echo the name we asked — a stray or
@@ -538,14 +545,14 @@ async fn query_nameserver_udp(
                 return parse_dns_a_response(response, txid);
             }
             Ok(Err(e)) => last_error = Some(format!("recv error: {}", e)),
-            Err(_) => last_error = Some(format!("timeout ({}s)", TIMEOUT_SECS)),
+            Err(_) => last_error = Some(format!("timeout ({:?})", timeout)),
         }
     }
 
     Err(anyhow::anyhow!(
         "Nameserver {} failed after {} attempts — last: {}",
         nameserver,
-        MAX_RETRIES + 1,
+        max_retries + 1,
         last_error.unwrap_or_else(|| "unknown".to_string())
     ))
 }

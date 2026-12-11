@@ -217,12 +217,12 @@ pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnNetworkChanged(
     // request_reconnect() during a real outage would just waste attempts.
     // When we regain internet (or switch WiFi↔5G/roam networks) we want
     // the tunnel to drop its half-dead socket and start fresh.
-    // Fail closed on a network move (option B, Maya's review): the
+    // Fail closed on a network move (option B): the
     // physical DNS list belongs to the OLD network — on the new one
     // the same private address can be a different host. Clear it;
     // Kotlin reports the new underlying network's DNS via
     // rvpnUpdatePhysicalDns from onLinkPropertiesChanged.
-    crate::dns_server::update_physical_dns_runtime(vec![]);
+    crate::dns_server::clear_physical_dns_runtime();
     if has_internet == 1 {
         if let Some(client) = TUN_CLIENT.lock().clone() {
             client.request_reconnect();
@@ -418,9 +418,17 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnUpdatePhysica
             return ERROR_INVALID_CONFIG;
         }
     };
-    crate::dns_server::update_physical_dns_runtime(
-        crate::dns_server::DnsServer::parse_physical_dns_servers(&raw),
-    );
+    // Panics must not cross the FFI boundary (same as the other entry
+    // points).
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::dns_server::update_physical_dns_runtime(
+            crate::dns_server::DnsServer::parse_physical_dns_servers(&raw),
+        );
+    }));
+    if result.is_err() {
+        set_last_error("panic in rvpnUpdatePhysicalDns");
+        return ERROR_INVALID_CONFIG;
+    }
     0
 }
 
@@ -697,8 +705,12 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
     // app from the underlying network's link properties (never the VPN
     // network's). In custom mode, bypass lookups go to exactly these
     // over the physical interface.
-    dns_server.set_physical_dns(crate::dns_server::DnsServer::parse_physical_dns_servers(
-        client.config_physical_dns_servers(),
+    dns_server.set_physical_dns(crate::ios_tun_ffi::filter_physical_dns(
+        crate::dns_server::DnsServer::parse_physical_dns_servers(
+            client.config_physical_dns_servers(),
+        ),
+        client.get_tunnel_ip().as_deref(),
+        &client.get_internal_dns_servers(),
     ));
 
     // Custom mode wiring (the plan was computed above, M2/M4): the

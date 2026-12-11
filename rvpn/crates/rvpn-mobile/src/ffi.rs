@@ -4,8 +4,36 @@
 //! All legacy FFI code has been removed as iOS uses ios-direct-tun exclusively.
 
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 /// Configuration for TUN mode
+/// Last-good server IP persistence (review MED): a restart re-seeds
+/// the dial target from disk, so reconnect works even when DNS is dead
+/// at boot. The file lives next to the identity key (the app-group
+/// container on Apple, the app's files dir on Android).
+pub fn last_server_ip_path(identity_key_path: &std::path::Path) -> std::path::PathBuf {
+    identity_key_path.with_extension("last-server-ip")
+}
+
+pub fn load_last_server_ip(identity_key_path: &std::path::Path) -> Option<std::net::IpAddr> {
+    let path = last_server_ip_path(identity_key_path);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let ip = text.trim().parse::<std::net::IpAddr>().ok();
+    if ip.is_none() {
+        warn!("[Tun] ignoring unparsable last-server-ip file {}", path.display());
+    }
+    ip
+}
+
+pub fn store_last_server_ip(identity_key_path: &std::path::Path, ip: std::net::IpAddr) {
+    let path = last_server_ip_path(identity_key_path);
+    if let Err(e) = std::fs::write(&path, ip.to_string()) {
+        warn!("[Tun] failed to persist the server IP to {}: {}", path.display(), e);
+    }
+}
+
+
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunConfig {
@@ -181,5 +209,25 @@ mod tests {
         }))
         .unwrap();
         assert!(config.trust_on_first_use);
+    }
+
+
+    /// Last-good server IP persistence (review MED): a restart re-seeds
+    /// the dial target from disk; a corrupt file is ignored, never a
+    /// panic.
+    #[test]
+    fn last_server_ip_persists_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("identity.key");
+        assert_eq!(super::load_last_server_ip(&key), None, "no file -> None");
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
+        super::store_last_server_ip(&key, ip);
+        assert_eq!(
+            super::load_last_server_ip(&key),
+            Some(ip),
+            "a restart reads the persisted IP"
+        );
+        std::fs::write(super::last_server_ip_path(&key), "junk").unwrap();
+        assert_eq!(super::load_last_server_ip(&key), None, "corrupt file -> None");
     }
 }
