@@ -33,6 +33,7 @@ use tracing::{info, warn};
 use rvpn_core::crypto::{IdentityKey, X3DHPublicBundle};
 use rvpn_split_tunnel::{Router, DEFAULT_SERVER_NAME};
 
+use crate::ffi::{last_server_ip_path, load_last_server_ip, store_last_server_ip};
 use crate::ffi::{MobileServerEntry, TunConfig};
 use crate::route_map::RouteMap;
 use crate::server_hello::ServerSecurity;
@@ -629,6 +630,7 @@ impl IosTunClient {
         // By resolving here (before DNS is hijacked), connects dial the IP directly.
         // Failure is NOT fatal: `None` makes connects fall back to dialing the hostname
         // (which works as long as the tunnel's DNS capture isn't live yet).
+        let identity_key_path = std::path::PathBuf::from(&config.identity_key_path);
         let server_ip: Option<std::net::IpAddr> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             Some(ip)
         } else {
@@ -636,16 +638,31 @@ impl IosTunClient {
                 .ok()
                 .and_then(|mut addrs| addrs.next().map(|a| a.ip()))
         };
-        match server_ip {
-            Some(ip) => info!("[IosTun] Server {} resolved to {}", host, ip),
-            None => warn!(
-                "[IosTun] Failed to pre-resolve {}; reconnects will dial the hostname",
-                host
-            ),
-        }
+        // Persist the last good resolution; a restart with dead DNS
+        // re-seeds the dial target from it.
+        let server_ip = match server_ip {
+            Some(ip) => {
+                info!("[IosTun] Server {} resolved to {}", host, ip);
+                store_last_server_ip(&identity_key_path, &host, ip);
+                Some(ip)
+            }
+            None => {
+                let persisted = load_last_server_ip(&identity_key_path, &host);
+                match persisted {
+                    Some(ip) => info!(
+                        "[IosTun] Failed to pre-resolve {}; using the last good IP {}",
+                        host, ip
+                    ),
+                    None => warn!(
+                        "[IosTun] Failed to pre-resolve {}; reconnects will dial the hostname",
+                        host
+                    ),
+                }
+                persisted
+            }
+        };
 
         // Load identity key (blocking I/O)
-        let identity_key_path = std::path::PathBuf::from(&config.identity_key_path);
         let identity_key =
             IdentityKey::load(&identity_key_path).context("Failed to load identity key")?;
 
@@ -694,6 +711,9 @@ impl IosTunClient {
         let shared = Arc::new(SharedContext {
             handle,
             identity_key,
+            last_server_ip_path: identity_key_path
+                .parent()
+                .map(|_| last_server_ip_path(&identity_key_path)),
             to_swift_sender,
             packet_notify_tx,
             packet_pool: Arc::new(Mutex::new(VecPool::new(32))),
@@ -994,6 +1014,13 @@ impl IosTunClient {
     #[cfg(feature = "dns")]
     pub fn config_dns_servers(&self) -> &[String] {
         &self.config.dns_servers
+    }
+
+    /// The physical network's DNS servers as reported by the app
+    /// (raw strings; parsed by the DNS server).
+    #[cfg(feature = "dns")]
+    pub fn config_physical_dns_servers(&self) -> &[String] {
+        &self.config.physical_dns_servers
     }
 
     /// Shared demux for custom-mode DNS replies (empty unless custom).

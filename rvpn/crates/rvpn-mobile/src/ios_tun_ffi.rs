@@ -158,7 +158,7 @@ fn resolve_dns_plan(
     }
 }
 
-/// The custom-mode per-exit uplink hook (M1): given a routed name's
+/// The custom-mode per-exit uplink hook : given a routed name's
 /// exit, lazily start its session and hand back an uplink bound to it.
 #[cfg(feature = "dns")]
 type ExitUplinkHook = Arc<dyn Fn(&str) -> Option<crate::tunnel_dns::Uplink> + Send + Sync>;
@@ -176,6 +176,55 @@ pub extern "C" fn rvpn_tun_dns_custom_fell_back() -> c_int {
         }
         None => 0,
     }
+}
+
+/// Update the physical network's DNS servers while the tunnel is
+/// running (option B, #79): the app calls this from its path/network
+/// monitor when the interface or DHCP DNS changes (Wi-Fi to cellular
+/// handover). `servers_json` is a JSON array of IP literals with
+/// optional port (same shape as the config's physicalDnsServers).
+/// Returns 0 on success (including "no DNS proxy running" — the next
+/// start takes the config value), -1 on a malformed argument.
+///
+/// # Safety
+///
+/// `servers_json` must be a valid NUL-terminated C string, or null.
+#[no_mangle]
+pub unsafe extern "C" fn rvpn_tun_update_physical_dns(servers_json: *const c_char) -> c_int {
+    if servers_json.is_null() {
+        set_last_error("servers_json is null");
+        return -1;
+    }
+    let json_str = unsafe {
+        match std::ffi::CStr::from_ptr(servers_json).to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                set_last_error("servers_json is not valid UTF-8");
+                return -1;
+            }
+        }
+    };
+    let raw: Vec<String> = match serde_json::from_str(json_str) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(&format!("servers_json is not a string array: {e}"));
+            return -1;
+        }
+    };
+    crate::dns_server::update_physical_dns_runtime(
+        crate::dns_server::DnsServer::parse_physical_dns_servers(&raw),
+    );
+    0
+}
+
+/// Mark the physical DNS list stale (iOS only): after a
+/// path change with no re-discovery API, bypass lookups ride the
+/// tunnel until the next rvpn_tun_update_physical_dns. Always returns
+/// 0 (no running server is a no-op; the next start takes the config).
+#[no_mangle]
+pub extern "C" fn rvpn_tun_mark_physical_dns_stale() -> c_int {
+    crate::dns_server::mark_physical_dns_stale_runtime();
+    0
 }
 
 // ============================================================================
@@ -278,6 +327,18 @@ pub extern "C" fn rvpn_network_changed(has_internet: c_int) -> c_int {
     //   forcing reconnect while offline just wastes battery.
     // - When we regain internet (or switch interface), we want to use the
     //   new path immediately.
+    // A network move makes the physical DNS list stale — on the new
+    // network the same private address can be a different host.
+    // iOS has no API to re-discover the physical DNS while the tunnel
+    // is up, so per stale-list mode the list is marked STALE: bypass
+    // lookups ride the tunnel (the user's custom resolvers) until the
+    // app reports fresh servers via rvpn_tun_update_physical_dns.
+    // macOS can re-discover (SCDynamicStore), so it fails closed until
+    // the path monitor's update lands.
+    #[cfg(feature = "ios-direct-tun")]
+    crate::dns_server::mark_physical_dns_stale_runtime();
+    #[cfg(feature = "macos-direct-tun")]
+    crate::dns_server::clear_physical_dns_runtime();
     if has_internet == 1 {
         if let Some(client) = TUN_CLIENT.lock().unwrap().as_ref() {
             client.request_reconnect();
@@ -453,6 +514,11 @@ struct MobileConfig {
     dns_servers: Vec<String>,
     #[serde(default)]
     dns_mode: Option<String>,
+    /// The physical network's own DNS servers (option B, #79), read by
+    /// the app from the interface/DHCP (Android: the underlying
+    /// network's link properties, never the VPN network's).
+    #[serde(default)]
+    physical_dns_servers: Vec<String>,
     #[serde(default)]
     socks5_listen: Option<String>,
     #[serde(default)]
@@ -493,6 +559,7 @@ fn tun_config_from_mobile(mobile_config: MobileConfig) -> TunConfig {
         prekey_bundle_path: mobile_config.prekey_bundle_path,
         dns_servers: mobile_config.dns_servers,
         dns_mode: mobile_config.dns_mode,
+        physical_dns_servers: mobile_config.physical_dns_servers,
         bypass_networks: vec![],
         mtu: 1420,
         split_tunnel_enabled: mobile_config.split_tunnel_enabled.unwrap_or(false),
@@ -718,6 +785,15 @@ pub unsafe extern "C" fn rvpn_tun_create(config_json: *const c_char) -> c_int {
         return SUCCESS;
     }
 
+    // A new session must not inherit the last session's runtime
+    // physical-DNS report or tunnel context (the process statics
+    // survive stop/start). Reset AFTER winning the creation CAS: the
+    // loser of the double-startTunnel race must not wipe the winner's
+    // session state, and a repeat create must not wipe the running
+    // session. Done at CREATE so a path-monitor update arriving
+    // before start survives to publish.
+    crate::dns_server::reset_physical_dns_runtime();
+
     // Build the tokio runtime here (was previously inside IosTunClient::new).
     // Owning the Runtime in the FFI static — separate from IosTunClient —
     // prevents `Runtime::drop` from running on a tokio worker thread when
@@ -898,7 +974,6 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
         resumption: Some(client.resumption_store()),
     };
 
-    let doh_client = Arc::new(DohClient::new(flow_config, dns_path));
     // Resolve the DNS plan FIRST (HIGH): the /dns legs start unless a
     // usable custom client was built. A custom profile that falls back
     // (empty list, all entries refused, client build error) must run
@@ -911,10 +986,17 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
         client.dns_demux(),
         crate::tunnel_dns::session_uplink(client, client.runtime_handle()),
     );
+    // #79: build the DoH client only when the plan starts a
+    // default /dns leg. DohClient::new does a blocking system lookup of
+    // the server hostname — a resolver path custom mode must not use.
+    let doh_client = dns_plan
+        .start_default_leg
+        .then(|| Arc::new(DohClient::new(flow_config, dns_path)));
     if dns_plan.start_default_leg {
         // A1/L5: an active custom mode resolves everything through the
         // TunnelDnsClient and starts NO /dns legs (Android parity) — a
         // failing DoH leg must not kill custom DNS it never uses.
+        let doh_client = doh_client.as_ref().expect("checked above");
         doh_client.clone().start_cleanup_task();
         doh_client.start().await?;
         info!(
@@ -991,12 +1073,18 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
     dns_resolver.start_cleanup_task();
     let split_tunnel = SplitTunnel::new(split_tunnel_config, dns_resolver).await?;
 
-    let mut dns_server = DnsServer::with_doh(
+    let mut dns_server = DnsServer::with_doh_option(
         split_tunnel,
         doh_client,
         client.get_dns_bind_addr().to_string(),
     );
     dns_server.set_server_hostnames(server_hostnames);
+    // Option B (#79): the physical network's DNS servers, read by the
+    // app from the interface/DHCP. In custom mode, bypass lookups go
+    // to exactly these over the physical interface.
+    dns_server.set_physical_dns(crate::dns_server::DnsServer::parse_physical_dns_servers(
+        client.config_physical_dns_servers(),
+    ));
 
     // Custom dns_mode (public #66, app side): the user's own resolvers do
     // the resolution via tunnel injection. The client was resolved before
@@ -1006,7 +1094,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
     // (computed from the config, A2).
     if let Some(custom) = dns_plan.custom_client {
         dns_server.set_custom_dns(custom);
-        // M1: routed names resolve through THEIR exit's
+        // routed names resolve through THEIR exit's
         // session uplink (Android parity): the hook lazily
         // starts the exit session and returns an uplink
         // bound to it. Without it every routed name
@@ -2197,6 +2285,7 @@ mod apple_dns_wiring_tests {
             prekey_bundle_path: bundle_path,
             dns_servers,
             dns_mode: dns_mode.map(str::to_string),
+            physical_dns_servers: vec![],
             bypass_networks: vec![],
             mtu: 1420,
             split_tunnel_enabled: false,
@@ -2319,5 +2408,62 @@ mod apple_dns_wiring_tests {
             "server mode never fell back"
         );
         *TUN_CLIENT.lock().unwrap() = prev;
+    }
+
+    /// A restart with dead DNS dials the persisted last-good IP for the
+    /// configured host; a working resolution wins over the file.
+    #[test]
+    fn ios_client_uses_persisted_server_ip_only_when_dns_is_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        let ik_path = dir.path().join("identity.key");
+        rvpn_core::crypto::IdentityKey::generate()
+            .save(&ik_path)
+            .unwrap();
+        let bundle_path = dir.path().join("bundle.json");
+        let bundle = rvpn_core::crypto::X3DHResponder::new().get_public_bundle();
+        std::fs::write(&bundle_path, serde_json::to_string(&bundle).unwrap()).unwrap();
+        let bundle_path = bundle_path.to_string_lossy().into_owned();
+        let host = "dead-dns.invalid";
+        let persisted = std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 4, 4));
+        crate::ffi::store_last_server_ip(&ik_path, host, persisted);
+
+        let mk = |server_address: &str| TunConfig {
+            server_address: server_address.to_string(),
+            identity_key_path: ik_path.to_string_lossy().into_owned(),
+            prekey_bundle_path: bundle_path.clone(),
+            dns_servers: vec![],
+            dns_mode: None,
+            physical_dns_servers: vec![],
+            bypass_networks: vec![],
+            mtu: 1420,
+            split_tunnel_enabled: false,
+            builtin_bypass_countries: vec![],
+            bypass_domains: vec![],
+            tunnel_domains: vec![],
+            block_ads: false,
+            dns_bind_addr: "127.0.0.1:5353".to_string(),
+            enable_dns_proxy: false,
+            stealth_fingerprint: None,
+            server_identity_pin: None,
+            signed_x25519_seen: false,
+            trust_on_first_use: true,
+            country_ips_file: None,
+            extra_servers: vec![],
+            routing: std::collections::HashMap::new(),
+        };
+
+        // Dead DNS: the .invalid name never resolves — the persisted IP
+        // for THIS host is the dial target.
+        let client =
+            IosTunClient::new(&mk("dead-dns.invalid:443/tun"), test_runtime_handle()).unwrap();
+        assert_eq!(client.server_ip(), Some(persisted));
+
+        // A successful resolution wins over the file (and a stale entry
+        // for a different host is never used).
+        let client2 = IosTunClient::new(&mk("127.0.0.1:443/tun"), test_runtime_handle()).unwrap();
+        assert_eq!(
+            client2.server_ip(),
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        );
     }
 }

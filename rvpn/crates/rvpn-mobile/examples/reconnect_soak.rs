@@ -96,6 +96,8 @@ fn main() {
         prekey_bundle_path: bundle,
         dns_servers: vec![],
         dns_mode: None,
+        physical_dns_servers: vec![],
+
         bypass_networks: vec![],
         mtu: 1420,
         split_tunnel_enabled: true,

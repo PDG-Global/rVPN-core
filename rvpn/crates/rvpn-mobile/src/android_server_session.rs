@@ -426,8 +426,8 @@ impl AndroidServerSession {
         // Store tunnel IP, DNS servers, and MTU. DNS goes FIRST:
         // effective_dns_servers treats tunnel_ip.is_some() as
         // "VirtualIp applied", so a read between the two blocks must
-        // never see Some(ip) with the push still empty (review
-        // low).
+        // never see Some(ip) with the push still empty
+        // (pin).
         {
             let mut dns = self.dns_servers.lock().unwrap();
             *dns = virtual_ip.dns_servers.clone();
@@ -437,6 +437,15 @@ impl AndroidServerSession {
         {
             let mut tunnel_ip = self.tunnel_ip.lock().unwrap();
             *tunnel_ip = Some(ipv4_str.clone());
+        }
+        // Publish the live tunnel addressing for the physical-DNS
+        // self-loop filter — after the tunnel IP is stored, and only
+        // for the default session (an extra exit must not overwrite it).
+        if self.is_default {
+            crate::dns_server::set_tun_dns_context(
+                ipv4_str.parse::<std::net::IpAddr>().ok(),
+                self.get_internal_dns_servers(),
+            );
         }
         {
             let mut mtu = self.mtu.lock().unwrap();
@@ -1543,7 +1552,7 @@ mod tests {
         );
     }
 
-    /// H2 (review): the Android downlink diverts custom-mode DNS replies
+    /// the Android downlink diverts custom-mode DNS replies
     /// to the demux instead of the app — driven through the session's
     /// receive path (`downlink_frame_for_app`, the exact fn the RX loop
     /// calls), so deleting the hook fails this test.

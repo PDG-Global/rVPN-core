@@ -119,7 +119,7 @@ impl DnsDemux {
     /// the user's custom order is restored on every new VirtualIp).
     /// Whether any query is outstanding. The inbound hot path checks
     /// this before walking a batch (server mode never registers, so the
-    /// walk must stay free there — review).
+    /// walk must stay free there).
     pub fn is_idle(&self) -> bool {
         self.inner
             .lock()
@@ -173,7 +173,7 @@ impl DnsDemux {
         if src_port != 53 {
             return false;
         }
-        // Exact 4-tuple match (review, restored): both platforms'
+        // Exact 4-tuple match (restored): both platforms'
         // downlinks rewrite the destination back to the PRIMARY tunnel
         // IP before this call, so an exit-routed reply already matches
         // the registration keyed on it. The dst check stays as defence
@@ -382,6 +382,11 @@ impl TunnelDnsClient {
         })
     }
 
+    /// The user's resolver list, in order (port 53 implied).
+    pub fn resolvers(&self) -> &[Ipv4Addr] {
+        &self.resolvers
+    }
+
     /// Resolve `name` for `qtype`; Ok(vec![]) is a definitive
     /// NXDOMAIN/NODATA. Err means every resolver failed.
     pub async fn lookup(&self, name: &str, qtype: RecordType) -> Result<Vec<(IpAddr, u32)>> {
@@ -390,7 +395,7 @@ impl TunnelDnsClient {
 
     /// Same lookup, injected through a specific uplink — a name routed
     /// to a secondary exit resolves through THAT exit's session so the
-    /// answer is geo-correct for the exit the traffic will take (H3).
+    /// answer is geo-correct for the exit the traffic will take
     pub async fn lookup_via(
         &self,
         name: &str,
@@ -420,7 +425,7 @@ impl TunnelDnsClient {
                     match e.downcast_ref::<QueryFailure>() {
                         // A server-sent status answered, or a LOCAL
                         // condition (port-draw exhaustion, uplink down,
-                        // pre-connect): move on, no mark (review L1 —
+                        // pre-connect): move on, no mark (L1 —
                         // non-query failures must not demote a healthy
                         // resolver).
                         Some(QueryFailure::Refused)
@@ -527,7 +532,7 @@ impl TunnelDnsClient {
         let key = (resolver, src_ip, src_port);
         // Deregister on EVERY exit — success, deadline, error AND
         // cancellation of this future — so a late reply flows to Swift
-        // as an ordinary packet (review pin).
+        // as an ordinary packet (pin).
         let _guard = RegistrationGuard {
             demux: &self.demux,
             key,
@@ -660,7 +665,7 @@ pub enum QueryFailure {
     Refused,
     ServFail,
     /// Uplink injection failed (tunnel down): a LOCAL condition, not a
-    /// resolver verdict — never marks the resolver dead (review).
+    /// resolver verdict — never marks the resolver dead.
     Injection,
     /// No tunnel IP assigned yet: pre-connect, never marks.
     NotReady,
@@ -688,7 +693,7 @@ impl std::error::Error for QueryFailure {}
 /// Only records whose owner is the queried name or on its CNAME chain
 /// count (stray answers are not answers).
 /// (address, its TTL) pairs; the caller learns the route map with the
-/// ANSWER's TTL, not a fixed one (review).
+/// ANSWER's TTL, not a fixed one.
 fn chain_filter(queried: &Name, answers: &[hickory_proto::rr::Record]) -> Vec<(IpAddr, u32)> {
     let mut allowed: Vec<Name> = vec![queried.clone()];
     loop {
@@ -835,7 +840,7 @@ mod tests {
         build_udp4_packet(src, dst, 53, dst_port, &m.to_bytes().unwrap())
     }
 
-    /// review 4-tuple rule: only the exact in-flight (resolver, tun_ip,
+    /// 4-tuple rule: only the exact in-flight (resolver, tun_ip,
     /// ephemeral) match diverts; a packet from the same resolver:53 to a
     /// DIFFERENT destination (wrong tun IP or wrong port) passes through
     /// to Swift untouched. (The downlinks rewrite an exit-routed reply's
@@ -848,7 +853,7 @@ mod tests {
         assert!(d.try_divert(&valid_reply(RESOLVER, TUN, EPH)));
         assert!(rx.try_recv().is_ok(), "diverted packet delivered");
         // Exact tuple but junk payload: NOT diverted — flows to Swift
-        // instead of filling the reply channel (N5).
+        // instead of filling the reply channel
         assert!(!d.try_divert(&reply_packet(RESOLVER, TUN, EPH)));
         // Wrong destination IP: passes through. These use VALID reply
         // payloads (R1): with junk payloads the identity check would do
@@ -867,7 +872,7 @@ mod tests {
         assert!(!d.try_divert(&p));
     }
 
-    /// review cleanup pin: once the registration is gone, a late reply
+    /// cleanup pin: once the registration is gone, a late reply
     /// is NOT diverted — it flows to Swift as an ordinary packet.
     #[test]
     fn late_reply_after_deregistration_flows_to_swift() {
@@ -882,6 +887,7 @@ mod tests {
 
     /// The RAII guard deregisters even when the query future is dropped
     /// (cancellation) — no stale entry can swallow later packets.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn guard_deregisters_on_drop() {
         let d = DnsDemux::default();
@@ -969,6 +975,7 @@ mod tests {
     /// The production uplink-error path deregisters via the guard:
     /// after a failed injection the demux is empty, so a late reply
     /// flows to Swift instead of being swallowed.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn failed_injection_deregisters() {
         let demux = Arc::new(DnsDemux::default());
@@ -1034,6 +1041,7 @@ mod tests {
     /// question echo must be ignored INSIDE the receive loop — the
     /// attempt keeps waiting and the resolver is not demoted. Removing
     /// the txid or question check makes this test fail.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn mismatched_replies_keep_waiting() {
         let demux = Arc::new(DnsDemux::default());
@@ -1085,7 +1093,7 @@ mod tests {
             build_udp4_packet(RESOLVER, TUN, 53, sport, &m.to_bytes().unwrap())
         };
 
-        // Mismatches flow to Swift, never into the reply channel (N5) —
+        // Mismatches flow to Swift, never into the reply channel —
         // the attempt keeps waiting.
         // 1. wrong txid.
         let wrong_txid = reply_wire(
@@ -1162,6 +1170,7 @@ mod tests {
     /// R4: exhausting the port draws refuses the query as a LOCAL
     /// condition — the resolver is not marked, and the lookup fails
     /// without marking anything.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn port_draw_exhaustion_refuses_without_marking() {
         let _hold = crate::tunnel_dns::TEST_PORT_MUTEX
@@ -1198,6 +1207,7 @@ mod tests {
     /// a 2 s budget ends the attempt at ~2 s total, not ~3.9 s, and the
     /// receive-window timeout is what marks (the send itself succeeded,
     /// so it is not an Injection).
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn slow_send_shares_the_deadline() {
         let _hold = crate::tunnel_dns::TEST_PORT_MUTEX
@@ -1232,6 +1242,7 @@ mod tests {
     /// Mutant x15: when less than 50 ms of the total budget remains,
     /// the next resolver is NOT started — without the floor the walk
     /// burns another full per-resolver window per resolver.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn budget_floor_skips_late_resolvers() {
         let _hold = crate::tunnel_dns::TEST_PORT_MUTEX
@@ -1290,6 +1301,7 @@ mod tests {
     /// Marks are an ordering hint, not a wall: a successful answer
     /// CLEARS the dead mark (the resolver re-enters at its preferred
     /// position).
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn success_clears_the_mark() {
         // Serialise with the port-draw override tests: every lookup
@@ -1339,6 +1351,7 @@ mod tests {
 
     /// NXDOMAIN is a FINAL answer: Ok(empty), the next resolver is NOT
     /// tried, and nothing is marked.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn nxdomain_is_final() {
         // Serialise with the port-draw override tests: every lookup
@@ -1390,6 +1403,7 @@ mod tests {
 
     /// TC (truncated) is NOT an answer: the walk moves to the next
     /// resolver, which answers.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn truncated_advances_to_next_resolver() {
         // Serialise with the port-draw override tests: every lookup
@@ -1440,9 +1454,10 @@ mod tests {
         );
     }
 
-    /// L1 (review): an uplink injection failure is a LOCAL condition —
+    /// L1: an uplink injection failure is a LOCAL condition —
     /// the lookup fails but the resolver is NOT marked dead, and the
     /// same holds before the tunnel IP is assigned.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn injection_failure_and_preconnect_do_not_mark() {
         // Serialise with the port-draw override tests: every lookup
@@ -1485,6 +1500,7 @@ mod tests {
     /// F4: a port collision redraws instead of overwriting the live
     /// registration. Deterministic draws: two concurrent queries, the
     /// first three draws collide, the fourth lands a fresh port.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
     async fn port_collision_redraws_without_overwrite() {
         let _hold = crate::tunnel_dns::TEST_PORT_MUTEX

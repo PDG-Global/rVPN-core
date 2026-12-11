@@ -201,6 +201,10 @@ pub(crate) struct SharedContext {
     pub packet_pool: Arc<Mutex<VecPool>>,
     /// State callback for Swift notifications
     pub state_callback: Arc<RwLock<StateCallback>>,
+    /// Path of the identity key's last-server-ip sidecar (None when the
+    /// identity key has no parent directory): try_resolve_server_ip
+    /// persists a successful resolution here.
+    pub last_server_ip_path: Option<std::path::PathBuf>,
     /// The primary (default) session's assigned tunnel IPv4 address. Set by
     /// the default session when its VirtualIp arrives. Secondary sessions'
     /// downlink (`run_rx`) rewrites each packet's destination to this address
@@ -425,14 +429,14 @@ impl ServerSession {
         // lists and the IP live under separate mutexes, so a reader can
         // observe a mid-apply state — storing the IP last means no
         // reader ever sees an assigned IP with an empty resolver list.
-        // The order is load-bearing (review-pinned): a reader that sees
+        // The order is load-bearing (pinned): a reader that sees
         // the IP may assume the lists are populated.
         {
             let mut dns = self.dns_servers.lock().unwrap();
             *dns = virtual_ip.dns_servers.clone();
         }
         {
-            // M2: internal resolvers land FILTERED with the same
+            // internal resolvers land FILTERED with the same
             // assignment — refused classes, no v6, deduped, capped at
             // 4, and only entries the push also advertised as
             // dns_servers.
@@ -461,6 +465,12 @@ impl ServerSession {
         if self.is_default {
             if let Ok(v4) = ipv4_str.parse::<std::net::Ipv4Addr>() {
                 *self.shared.primary_tunnel_ip.lock().unwrap() = Some(v4);
+                // Publish the live tunnel addressing for the
+                // physical-DNS self-loop filter.
+                crate::dns_server::set_tun_dns_context(
+                    Some(std::net::IpAddr::V4(v4)),
+                    self.get_internal_dns_servers(),
+                );
             }
             // A new VirtualIp = a new session (first connect or
             // reconnect): custom-mode DNS marks are session-scoped, so
@@ -758,6 +768,9 @@ impl ServerSession {
                         self.server_host, ip
                     );
                     *self.server_ip.lock().unwrap() = Some(ip);
+                    if let Some(path) = &self.shared.last_server_ip_path {
+                        crate::ffi::store_last_server_ip(path, &self.server_host, ip);
+                    }
                 }
                 None => warn!(
                     "[IosTun] Deferred resolution of {} returned no addresses",
@@ -2143,7 +2156,7 @@ impl ServerSession {
         self.from_swift_sender.try_send(packet)
     }
 
-    /// The custom-mode per-exit uplink bound to THIS session (M1): the
+    /// The custom-mode per-exit uplink bound to THIS session : the
     /// exit-uplink hook hands one of these out for the exit a routed
     /// name belongs to. F2 (gate): a query before the tunnel IP lands
     /// fails fast as NotReady — never marks the resolver, and never
@@ -2591,6 +2604,7 @@ mod tests {
         let shared = Arc::new(SharedContext {
             handle: rt.handle().clone(),
             identity_key: IdentityKey::generate(),
+            last_server_ip_path: None,
             to_swift_sender,
             packet_notify_tx,
             packet_pool: Arc::new(Mutex::new(VecPool::new(4))),
@@ -2765,7 +2779,7 @@ mod tests {
         );
     }
 
-    /// M1: the custom-mode per-exit uplink fails fast as NotReady while
+    /// the custom-mode per-exit uplink fails fast as NotReady while
     /// the tunnel IP is unknown (never marks the resolver, never
     /// stashes into pending_uplink) and enqueues once VirtualIp lands.
     #[cfg(feature = "dns")]
@@ -2928,7 +2942,7 @@ mod tests {
     /// registered query claims exactly its reply and the batch keeps the
     /// rest. This pins the BEHAVIOUR (and kills an inverted-idle
     /// mutant); the M5 early return itself is a pure optimisation with
-    /// no observable here (review).
+    /// no observable here.
     #[cfg(feature = "dns")]
     #[test]
     fn divert_dns_replies_idle_is_free_and_busy_claims() {

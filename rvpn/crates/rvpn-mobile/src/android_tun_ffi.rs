@@ -217,6 +217,12 @@ pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnNetworkChanged(
     // request_reconnect() during a real outage would just waste attempts.
     // When we regain internet (or switch WiFi↔5G/roam networks) we want
     // the tunnel to drop its half-dead socket and start fresh.
+    // Fail closed on a network move (option B): the
+    // physical DNS list belongs to the OLD network — on the new one
+    // the same private address can be a different host. Clear it;
+    // Kotlin reports the new underlying network's DNS via
+    // rvpnUpdatePhysicalDns from onLinkPropertiesChanged.
+    crate::dns_server::clear_physical_dns_runtime();
     if has_internet == 1 {
         if let Some(client) = TUN_CLIENT.lock().clone() {
             client.request_reconnect();
@@ -268,6 +274,11 @@ struct MobileConfig {
     /// non-empty dns_servers list implies custom).
     #[serde(default)]
     dns_mode: Option<String>,
+    /// The physical network's own DNS servers (option B, #79), read by
+    /// the app from the interface/DHCP (Android: the underlying
+    /// network's link properties, never the VPN network's).
+    #[serde(default)]
+    physical_dns_servers: Vec<String>,
     #[serde(default)]
     socks5_listen: Option<String>,
     #[serde(default)]
@@ -381,6 +392,46 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnWriteStringTo
 // ============================================================================
 
 #[cfg(target_os = "android")]
+/// Update the physical network's DNS servers while the tunnel runs
+/// (option B, #79): Kotlin calls this from onLinkPropertiesChanged of
+/// the UNDERLYING network (never the VPN network) with a JSON array of
+/// IP literals, optional port.
+/// Returns 0 on success (including "no DNS proxy running"), -1 on a
+/// malformed argument.
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnUpdatePhysicalDns(
+    env_ptr: *mut jni_sys::JNIEnv,
+    _class: jclass,
+    servers_json: jstring,
+) -> c_int {
+    let json_str = match jstring_to_rust(env_ptr, servers_json) {
+        Some(s) => s,
+        None => {
+            set_last_error("Invalid JNI string");
+            return ERROR_INVALID_CONFIG;
+        }
+    };
+    let raw: Vec<String> = match serde_json::from_str(&json_str) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(&format!("servers_json is not a string array: {e}"));
+            return ERROR_INVALID_CONFIG;
+        }
+    };
+    // Panics must not cross the FFI boundary (same as the other entry
+    // points).
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::dns_server::update_physical_dns_runtime(
+            crate::dns_server::DnsServer::parse_physical_dns_servers(&raw),
+        );
+    }));
+    if result.is_err() {
+        set_last_error("panic in rvpnUpdatePhysicalDns");
+        return ERROR_INVALID_CONFIG;
+    }
+    0
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnStart(
     env_ptr: *mut jni_sys::JNIEnv,
@@ -425,6 +476,7 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnStart(
         prekey_bundle_path: mobile_config.prekey_bundle_path,
         dns_servers: mobile_config.dns_servers,
         dns_mode: mobile_config.dns_mode,
+        physical_dns_servers: mobile_config.physical_dns_servers,
         bypass_networks: vec![],
         mtu: 1420,
         split_tunnel_enabled: mobile_config.split_tunnel_enabled.unwrap_or(false),
@@ -510,13 +562,13 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
     );
 
     // The proxy plan comes from the client's effective_dns_servers
-    // (review M2): legacy profiles, mixed case and whitespace behave
+    // : legacy profiles, mixed case and whitespace behave
     // identically here, in the FFI getter and in the app notice.
     let plan = client.dns_proxy_plan();
 
     // Custom mode (public #66): Tunnel-decision queries go to the
     // user's own resolvers through the tunnel — the DoH /dns legs are
-    // NOT started at all (review M4: the server must not see a live
+    // NOT started at all (M4: the server must not see a live
     // /dns session that carries no queries). Mirrors the custom branch
     // of the Apple core's ios_tun_ffi.rs::start_dns_proxy_for_direct_tun.
     let custom_dns_client = match &plan {
@@ -556,8 +608,13 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
         security: client.default_security(),
     };
 
-    let doh_client = Arc::new(DohClient::new(flow_config, dns_path));
-    if custom_dns_client.is_none() {
+    // #79: build the DoH client only when server DoH legs are
+    // actually used. DohClient::new does a blocking system lookup of
+    // the server hostname — a resolver path custom mode must not use.
+    let doh_client = custom_dns_client
+        .is_none()
+        .then(|| Arc::new(DohClient::new(flow_config, dns_path)));
+    if let Some(doh_client) = &doh_client {
         doh_client.clone().start_cleanup_task();
         doh_client.start().await?;
 
@@ -575,7 +632,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
     let mut extra_doh_clients: std::collections::HashMap<String, Arc<DohClient>> =
         std::collections::HashMap::new();
     let extra_dns_info = client.extra_session_dns_info();
-    // N1: the exit servers' own hostnames must always bypass the tunnel
+    // the exit servers' own hostnames must always bypass the tunnel
     // in the DNS layer, in EVERY mode — the reconnect path resolves them
     // while the tunnel is down. Independent of the DoH-leg decision.
     let server_hostnames: Vec<String> = crate::android_tun::proxy_server_hostnames(
@@ -585,7 +642,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
             .map(|(_, host, _, _, _, _)| host.clone())
             .collect(),
     );
-    // M4: custom mode starts no /dns legs at all, not even per-exit.
+    // custom mode starts no /dns legs at all, not even per-exit.
     let extra_dns_info = crate::android_tun::doh_legs_for_plan(&plan, extra_dns_info);
     for (name, host, port, base_path, bundle, security) in extra_dns_info {
         let dns_path = format!(
@@ -638,17 +695,24 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
     dns_resolver.start_cleanup_task();
     let split_tunnel = SplitTunnel::new(split_tunnel_config, dns_resolver).await?;
 
-    let mut dns_server = DnsServer::with_doh(
+    let mut dns_server = DnsServer::with_doh_option(
         split_tunnel,
         doh_client,
         client.get_dns_bind_addr().to_string(),
     );
     dns_server.set_server_hostnames(server_hostnames);
+    // Option B (#79): the physical network's DNS servers, read by the
+    // app from the underlying network's link properties (never the VPN
+    // network's). In custom mode, bypass lookups go to exactly these
+    // over the physical interface.
+    dns_server.set_physical_dns(crate::dns_server::DnsServer::parse_physical_dns_servers(
+        client.config_physical_dns_servers(),
+    ));
 
     // Custom mode wiring (the plan was computed above, M2/M4): the
     // user's own resolvers resolve via tunnel injection — queries never
     // reach the server's /dns. Routed names go through their exit's
-    // session (H3): the hook lazily starts the exit session and returns
+    // session : the hook lazily starts the exit session and returns
     // an uplink bound to it.
     if let Some(custom_client) = custom_dns_client {
         let weak = Arc::downgrade(client);
@@ -766,8 +830,12 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunCreate(
 }
 
 fn create_tun_client_impl(json_str: &str) -> c_int {
+    // A new session must not inherit the last session's runtime
+    // physical-DNS report or tunnel context (the process statics
+    // survive stop/start). Done at CREATE (covers rvpnStart and
+    // rvpnTunCreate) so a ConnectivityManager callback arriving
+    // between create and start survives to publish.
     logcat_info!("create_tun_client_impl() called");
-    DNS_PROXY_PORT.store(0, std::sync::atomic::Ordering::Release);
 
     let config: TunConfig = match serde_json::from_str::<TunConfig>(json_str) {
         Ok(c) => {
@@ -833,6 +901,14 @@ fn create_tun_client_impl(json_str: &str) -> c_int {
         logcat_info!("[WARN]  TUN client already created");
         return SUCCESS;
     }
+
+    // Only a client actually created below gets a fresh runtime state:
+    // the reset and the proxy-port re-init run AFTER the
+    // already-created check, so a repeat rvpnStart/rvpnTunCreate can
+    // never wipe the running session's report, tunnel context or
+    // proxy port.
+    crate::dns_server::reset_physical_dns_runtime();
+    DNS_PROXY_PORT.store(0, std::sync::atomic::Ordering::Release);
 
     // Use catch_unwind to prevent panics from crossing the FFI boundary
     logcat_info!("Calling AndroidTunClient::new...");
