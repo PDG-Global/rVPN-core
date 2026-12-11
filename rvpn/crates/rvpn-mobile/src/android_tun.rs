@@ -441,6 +441,13 @@ impl AndroidTunClient {
         self.default_session.get_dns_servers()
     }
 
+    /// The physical network's DNS servers as reported by the app
+    /// (raw strings; parsed by the DNS server). Option B (#79).
+    #[cfg(feature = "dns")]
+    pub fn config_physical_dns_servers(&self) -> &[String] {
+        &self.config.physical_dns_servers
+    }
+
     /// Effective DNS for the tunnel (public #66 Android parity): in
     /// server mode, the filtered server push (built-in fallback when
     /// the push is empty or unusable); in custom mode, the user's own

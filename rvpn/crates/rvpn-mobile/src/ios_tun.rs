@@ -996,6 +996,13 @@ impl IosTunClient {
         &self.config.dns_servers
     }
 
+    /// The physical network's DNS servers as reported by the app
+    /// (raw strings; parsed by the DNS server).
+    #[cfg(feature = "dns")]
+    pub fn config_physical_dns_servers(&self) -> &[String] {
+        &self.config.physical_dns_servers
+    }
+
     /// Shared demux for custom-mode DNS replies (empty unless custom).
     #[cfg(feature = "dns")]
     pub(crate) fn dns_demux(&self) -> Arc<crate::tunnel_dns::DnsDemux> {

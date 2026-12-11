@@ -8,8 +8,8 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
@@ -36,7 +36,11 @@ pub struct DnsResolver {
     ipv6_enabled: bool,
     prefer_ipv4: bool,
     /// Custom nameservers for direct UDP queries (bypasses system resolver)
-    nameservers: Vec<SocketAddr>,
+    nameservers: std::sync::RwLock<Vec<SocketAddr>>,
+    /// Custom dnsMode: no last-resort nameservers and no system
+    /// fallback — bypass-decision lookups must use the user's own
+    /// resolvers only, never silently substitute built-in ones.
+    no_system_fallback: AtomicBool,
     /// Ensures only one cleanup task is spawned even if start_cleanup_task is called multiple times
     cleanup_started: AtomicBool,
 }
@@ -79,10 +83,7 @@ impl DnsResolver {
         nameservers: Vec<SocketAddr>,
     ) -> Self {
         if !nameservers.is_empty() {
-            info!(
-                "DnsResolver using custom nameservers: {:?}",
-                nameservers
-            );
+            info!("DnsResolver using custom nameservers: {:?}", nameservers);
         }
         Self {
             cache: Arc::new(RwLock::new(HashMap::new())),
@@ -91,9 +92,41 @@ impl DnsResolver {
             cache_size,
             ipv6_enabled,
             prefer_ipv4,
-            nameservers: with_last_resort_nameservers(&nameservers),
+            nameservers: std::sync::RwLock::new(with_last_resort_nameservers(&nameservers)),
+            no_system_fallback: AtomicBool::new(false),
             cleanup_started: AtomicBool::new(false),
         }
+    }
+
+    /// Replace the resolver list with EXACTLY these servers and
+    /// disable the system fallback (custom dnsMode, option B:
+    /// bypass-decision lookups use the physical network's own DNS
+    /// servers only — no last-resort entries, never silently
+    /// substituting the built-in or system resolvers, never the
+    /// user's custom resolvers, which see tunnel names only).
+    pub fn restrict_to_dns_servers(&self, resolvers: Vec<SocketAddr>) {
+        let mut nameservers = self
+            .nameservers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *nameservers = resolvers;
+        self.no_system_fallback
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The effective resolver list (tests and diagnostics).
+    pub fn nameservers(&self) -> Vec<SocketAddr> {
+        let nameservers = self
+            .nameservers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        nameservers.clone()
+    }
+
+    /// Whether the system-resolver fallback is disabled (custom mode).
+    pub fn no_system_fallback(&self) -> bool {
+        self.no_system_fallback
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Resolve a hostname to IP addresses.
@@ -120,11 +153,7 @@ impl DnsResolver {
                         .map(|ip| SocketAddr::new(*ip, port))
                         .collect();
                     if !addrs.is_empty() {
-                        debug!(
-                            "DNS cache hit for {} ({} addresses)",
-                            host,
-                            addrs.len()
-                        );
+                        debug!("DNS cache hit for {} ({} addresses)", host, addrs.len());
                         return Ok(self.order_addresses(addrs));
                     }
                 }
@@ -132,8 +161,9 @@ impl DnsResolver {
         }
 
         // Try custom nameservers first (direct UDP, bypasses system resolver)
-        if !self.nameservers.is_empty() {
-            for ns in &self.nameservers {
+        let nameservers = self.nameservers();
+        if !nameservers.is_empty() {
+            for ns in &nameservers {
                 match query_nameserver_udp(*ns, host).await {
                     Ok((mut ips, ttl_secs)) => {
                         if !self.ipv6_enabled {
@@ -166,6 +196,16 @@ impl DnsResolver {
                         debug!("Nameserver {} failed for {}: {}", ns, host, e);
                     }
                 }
+            }
+            if self.no_system_fallback() {
+                // Custom dnsMode: a dead user resolver must surface as
+                // failure, never as a silent switch to built-in or
+                // system resolvers.
+                self.store_failure(host).await;
+                return Err(anyhow::anyhow!(
+                    "DNS lookup failed for {}: user resolvers down and no fallback allowed",
+                    host
+                ));
             }
             debug!(
                 "All nameservers (including last-resort) failed for {}, falling back to system resolver",
@@ -271,11 +311,7 @@ impl DnsResolver {
                     return None;
                 }
                 if !entry.ips.is_empty() {
-                    debug!(
-                        "DNS cache hit for {} ({} addresses)",
-                        host,
-                        entry.ips.len()
-                    );
+                    debug!("DNS cache hit for {} ({} addresses)", host, entry.ips.len());
                     return Some(entry.ips.clone());
                 }
             }
@@ -371,7 +407,10 @@ impl DnsResolver {
         let after = cache.len();
 
         if before != after {
-            debug!("DNS cache cleanup: removed {} expired entries", before - after);
+            debug!(
+                "DNS cache cleanup: removed {} expired entries",
+                before - after
+            );
         }
     }
 

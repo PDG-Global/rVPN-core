@@ -268,6 +268,11 @@ struct MobileConfig {
     /// non-empty dns_servers list implies custom).
     #[serde(default)]
     dns_mode: Option<String>,
+    /// The physical network's own DNS servers (option B, #79), read by
+    /// the app from the interface/DHCP (Android: the underlying
+    /// network's link properties, never the VPN network's).
+    #[serde(default)]
+    physical_dns_servers: Vec<String>,
     #[serde(default)]
     socks5_listen: Option<String>,
     #[serde(default)]
@@ -425,6 +430,7 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnStart(
         prekey_bundle_path: mobile_config.prekey_bundle_path,
         dns_servers: mobile_config.dns_servers,
         dns_mode: mobile_config.dns_mode,
+        physical_dns_servers: mobile_config.physical_dns_servers,
         bypass_networks: vec![],
         mtu: 1420,
         split_tunnel_enabled: mobile_config.split_tunnel_enabled.unwrap_or(false),
@@ -556,8 +562,13 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
         security: client.default_security(),
     };
 
-    let doh_client = Arc::new(DohClient::new(flow_config, dns_path));
-    if custom_dns_client.is_none() {
+    // #79 review: build the DoH client only when server DoH legs are
+    // actually used. DohClient::new does a blocking system lookup of
+    // the server hostname — a resolver path custom mode must not use.
+    let doh_client = custom_dns_client
+        .is_none()
+        .then(|| Arc::new(DohClient::new(flow_config, dns_path)));
+    if let Some(doh_client) = &doh_client {
         doh_client.clone().start_cleanup_task();
         doh_client.start().await?;
 
@@ -638,12 +649,19 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
     dns_resolver.start_cleanup_task();
     let split_tunnel = SplitTunnel::new(split_tunnel_config, dns_resolver).await?;
 
-    let mut dns_server = DnsServer::with_doh(
+    let mut dns_server = DnsServer::with_doh_option(
         split_tunnel,
         doh_client,
         client.get_dns_bind_addr().to_string(),
     );
     dns_server.set_server_hostnames(server_hostnames);
+    // Option B (#79): the physical network's DNS servers, read by the
+    // app from the underlying network's link properties (never the VPN
+    // network's). In custom mode, bypass lookups go to exactly these
+    // over the physical interface.
+    dns_server.set_physical_dns(crate::dns_server::DnsServer::parse_physical_dns_servers(
+        client.config_physical_dns_servers(),
+    ));
 
     // Custom mode wiring (the plan was computed above, M2/M4): the
     // user's own resolvers resolve via tunnel injection — queries never

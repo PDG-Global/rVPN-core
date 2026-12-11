@@ -28,6 +28,13 @@ pub struct TunConfig {
     /// it from a list. Unknown values fall back to "server".
     #[serde(default)]
     pub dns_mode: Option<String>,
+    /// The physical network's own DNS servers (option B, #79), read by
+    /// the app from the interface/DHCP (Android: the underlying
+    /// network's link properties, never the VPN network's). In custom
+    /// mode, bypass lookups go to exactly these over the physical
+    /// interface; empty means "none found" and bypass lookups fail.
+    #[serde(default)]
+    pub physical_dns_servers: Vec<String>,
     /// Networks to bypass VPN (CIDR notation, optional)
     #[serde(default)]
     pub bypass_networks: Vec<String>,

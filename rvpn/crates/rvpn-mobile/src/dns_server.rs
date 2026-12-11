@@ -99,6 +99,11 @@ pub struct DnsServer {
     #[allow(clippy::type_complexity)]
     custom_exit_uplink:
         Option<Arc<dyn Fn(&str) -> Option<crate::tunnel_dns::Uplink> + Send + Sync>>,
+    /// The physical network's DNS servers, supplied by the platform
+    /// (interface/DHCP; Android: the underlying network's link
+    /// properties, never the VPN network's). Used for bypass lookups
+    /// in custom mode (option B). None until the platform reports.
+    physical_dns: Option<Vec<SocketAddr>>,
 }
 
 impl DnsServer {
@@ -127,6 +132,7 @@ impl DnsServer {
             server_hostnames: Vec::new(),
             custom_dns: None,
             custom_exit_uplink: None,
+            physical_dns: None,
         }
     }
 
@@ -148,6 +154,7 @@ impl DnsServer {
             server_hostnames: Vec::new(),
             custom_dns: None,
             custom_exit_uplink: None,
+            physical_dns: None,
         }
     }
 
@@ -157,11 +164,23 @@ impl DnsServer {
         doh_client: Arc<DohClient>,
         bind_addr: String,
     ) -> Self {
+        Self::with_doh_option(split_tunnel, Some(doh_client), bind_addr)
+    }
+
+    /// Create a new DNS server with an optional DoH client. Custom
+    /// dnsMode passes None: building a DohClient does a blocking system
+    /// lookup of the server hostname, a resolver path custom mode must
+    /// not use (#79 review).
+    pub fn with_doh_option(
+        split_tunnel: SplitTunnel,
+        doh_client: Option<Arc<DohClient>>,
+        bind_addr: String,
+    ) -> Self {
         let dns_resolver = split_tunnel.dns_resolver();
         let nameservers = Self::parse_nameservers(Self::DEFAULT_NAMESERVERS);
         Self {
             split_tunnel: Arc::new(RwLock::new(split_tunnel)),
-            doh_client: Some(doh_client),
+            doh_client,
             bind_addr,
             dns_resolver,
             nameservers,
@@ -173,6 +192,7 @@ impl DnsServer {
             server_hostnames: Vec::new(),
             custom_dns: None,
             custom_exit_uplink: None,
+            physical_dns: None,
         }
     }
 
@@ -203,6 +223,45 @@ impl DnsServer {
             .into_iter()
             .map(|h| h.trim_end_matches('.').to_lowercase())
             .collect();
+    }
+
+    /// Report the physical network's DNS servers (option B, #79).
+    /// In custom mode the shared resolver is restricted to exactly
+    /// them: bypass lookups then reach the local network's DNS over
+    /// the physical interface, with no built-in or system fallback.
+    /// An empty list means "none found" — bypass lookups then fail
+    /// (the caller SERVFAILs). Server mode ignores this list.
+    pub fn set_physical_dns(&mut self, servers: Vec<SocketAddr>) {
+        if self.custom_dns.is_some() {
+            self.dns_resolver.restrict_to_dns_servers(servers.clone());
+            // The bypass forward path uses the same list: an empty
+            // list ("none found") makes every bypass lookup fail,
+            // which the caller answers SERVFAIL.
+            self.nameservers = servers.clone();
+        }
+        self.physical_dns = Some(servers);
+    }
+
+    /// Parse physical-DNS entries from config: bare IPv4/IPv6 literals
+    /// (port 53) or host:port. Private and loopback addresses are
+    /// expected here — the local network's DNS is usually the router —
+    /// so, unlike custom resolvers, these are NOT F2-filtered.
+    pub(crate) fn parse_physical_dns_servers(raw: &[String]) -> Vec<SocketAddr> {
+        raw.iter()
+            .filter_map(|entry| {
+                let entry = entry.trim();
+                if entry.is_empty() {
+                    return None;
+                }
+                if let Ok(addr) = entry.parse::<SocketAddr>() {
+                    return Some(addr);
+                }
+                entry
+                    .parse::<IpAddr>()
+                    .ok()
+                    .map(|ip| SocketAddr::new(ip, 53))
+            })
+            .collect()
     }
 
     /// Pick the exit for a tunneled domain: the router's choice, or `None`
@@ -266,17 +325,19 @@ impl DnsServer {
     /// Enable custom DNS mode: Tunnel-decision queries go to the user's
     /// own resolvers through the tunnel (public #66).
     pub fn set_custom_dns(&mut self, client: Arc<crate::tunnel_dns::TunnelDnsClient>) {
-        // #79 (M3): in custom dnsMode, Bypass-decision lookups (server
-        // hostnames, bypass countries/networks) resolve via the USER's
-        // own resolvers over the same direct-UDP physical path, not the
-        // built-in public defaults. The client's list is F2-validated
-        // (public IPv4) and non-empty — a fell-back plan installs no
-        // client, so the defaults stay.
-        self.nameservers = client
-            .resolvers()
-            .iter()
-            .map(|ip| SocketAddr::new(IpAddr::V4(*ip), 53))
-            .collect();
+        // #79 option B (M3 re-ruled): in custom dnsMode, Bypass-decision
+        // lookups (server hostnames, bypass countries/networks, proxy
+        // decisions) resolve via the PHYSICAL NETWORK's own DNS servers,
+        // supplied by the platform through set_physical_dns — never the
+        // built-in defaults, never the user's custom resolvers (F2:
+        // those see tunnel names only), and never a getaddrinfo/system
+        // lookup (while capture is live on Apple that loops back into
+        // our own proxy). The restriction is applied here and again on
+        // every set_physical_dns update, whichever order they arrive.
+        if let Some(physical) = self.physical_dns.clone() {
+            self.dns_resolver.restrict_to_dns_servers(physical.clone());
+            self.nameservers = physical;
+        }
         self.custom_dns = Some(client);
     }
 
@@ -1097,11 +1158,24 @@ impl DnsServer {
                 response
             }
             Err(e) => {
-                warn!(
-                    "UDP forward failed for bypass domain {}: {}, falling back to system resolver",
-                    name, e
-                );
-                self.resolve_via_system(request, name, query_type).await
+                if self.custom_dns.is_some() {
+                    // M2/option B (#79 review): in custom mode the
+                    // physical network's resolvers are the whole
+                    // answer — a failure must surface as SERVFAIL,
+                    // never silently substitute built-in or system
+                    // resolvers.
+                    warn!(
+                        "UDP forward failed for bypass domain {} via the physical resolvers: {}; answering SERVFAIL",
+                        name, e
+                    );
+                    self.make_error_response(request, ResponseCode::ServFail)
+                } else {
+                    warn!(
+                        "UDP forward failed for bypass domain {}: {}, falling back to system resolver",
+                        name, e
+                    );
+                    self.resolve_via_system(request, name, query_type).await
+                }
             }
         }
     }
@@ -1159,39 +1233,31 @@ impl DnsServer {
     /// `Name` equality — and query type). Datagrams that fail these checks, e.g.
     /// a racing off-path spoof, are dropped and the wait continues within the
     /// same per-attempt timeout.
-    async fn query_nameserver_udp_raw(
+    /// One capped attempt against one nameserver (the retry loop in
+    /// `query_nameserver_udp_raw` calls this with its 3 s window; the
+    /// server-hostname path calls it with a tighter per-resolver cap).
+    async fn query_nameserver_udp_once(
         nameserver: SocketAddr,
         query: &[u8],
         expected_id: u16,
         expected_query: Option<&Query>,
+        timeout: std::time::Duration,
     ) -> Result<Vec<u8>> {
-        const MAX_RETRIES: usize = 2;
-        const TIMEOUT_SECS: u64 = 3;
+        let socket = UdpSocket::bind("0.0.0.0:0")
+            .await
+            .context("Failed to bind UDP socket for DNS forward")?;
 
-        let mut last_error = None;
+        if let Err(e) = socket.connect(nameserver).await {
+            return Err(anyhow::anyhow!("connect failed: {}", e));
+        }
 
-        for attempt in 0..=MAX_RETRIES {
-            if attempt > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(200 * attempt as u64)).await;
-            }
+        if let Err(e) = socket.send(query).await {
+            return Err(anyhow::anyhow!("send failed: {}", e));
+        }
 
-            let socket = UdpSocket::bind("0.0.0.0:0")
-                .await
-                .context("Failed to bind UDP socket for DNS forward")?;
-
-            if let Err(e) = socket.connect(nameserver).await {
-                last_error = Some(format!("connect failed: {}", e));
-                continue;
-            }
-
-            if let Err(e) = socket.send(query).await {
-                last_error = Some(format!("send failed: {}", e));
-                continue;
-            }
-
-            let mut buf = [0u8; 4096];
-            let recv = tokio::time::timeout(
-                std::time::Duration::from_secs(TIMEOUT_SECS),
+        let mut buf = [0u8; 4096];
+        let recv = tokio::time::timeout(
+                timeout,
                 async {
                     loop {
                         let len = socket.recv(&mut buf).await?;
@@ -1206,8 +1272,20 @@ impl DnsServer {
                                     continue;
                                 }
                                 if let Some(expected) = expected_query {
+                                    // Wire names carry the root label;
+                                    // built names (from_ascii) may not.
+                                    // Compare case-insensitively with
+                                    // the trailing dot stripped, or a
+                                    // well-formed reply to a built query
+                                    // never matches (the fake-NS bug
+                                    // Maya flagged).
                                     let question_matches = response.queries.first()
-                                        .map(|q| q.name() == expected.name() && q.query_type() == expected.query_type())
+                                        .map(|q| {
+                                            let got = q.name().to_ascii();
+                                            let want = expected.name().to_ascii();
+                                            got.trim_end_matches('.').eq_ignore_ascii_case(want.trim_end_matches('.'))
+                                                && q.query_type() == expected.query_type()
+                                        })
                                         .unwrap_or(false);
                                     if !question_matches {
                                         debug!(
@@ -1227,10 +1305,38 @@ impl DnsServer {
                     }
                 }
             ).await;
-            match recv {
-                Ok(Ok(bytes)) => return Ok(bytes),
-                Ok(Err(e)) => last_error = Some(format!("recv error: {}", e)),
-                Err(_) => last_error = Some(format!("timeout ({}s)", TIMEOUT_SECS)),
+        match recv {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(e)) => Err(anyhow::anyhow!("recv error: {}", e)),
+            Err(_) => Err(anyhow::anyhow!("timeout ({timeout:?})")),
+        }
+    }
+
+    async fn query_nameserver_udp_raw(
+        nameserver: SocketAddr,
+        query: &[u8],
+        expected_id: u16,
+        expected_query: Option<&Query>,
+    ) -> Result<Vec<u8>> {
+        const MAX_RETRIES: usize = 2;
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+        let mut last_error = None;
+        for attempt in 0..=MAX_RETRIES {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(200 * attempt as u64)).await;
+            }
+            match Self::query_nameserver_udp_once(
+                nameserver,
+                query,
+                expected_id,
+                expected_query,
+                TIMEOUT,
+            )
+            .await
+            {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => last_error = Some(e.to_string()),
             }
         }
 
@@ -2264,6 +2370,11 @@ mod tests {
         let mut server = DnsServer::new(split_tunnel);
         server.set_custom_dns(Arc::new(client));
         server.set_server_hostnames(vec!["vpn.example.com".to_string()]);
+        // Option B (#79 review): the server hostname is a bypass
+        // lookup — in custom mode it goes to the physical network's
+        // DNS. The fake nameserver stands in for it (private/loopback
+        // is exactly what a router address looks like).
+        server.set_physical_dns(vec![ns]);
         let server = Arc::new(server);
 
         let server_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -2810,26 +2921,30 @@ mod tests {
             .collect()
     }
 
-    /// #79 (M3): in custom dnsMode the bypass-decision lookups use the
-    /// USER's own resolvers — `set_custom_dns` replaces the built-in
-    /// public defaults with the client's F2-validated list.
+    /// #79 option B: set_custom_dns installs the tunnel client ONLY —
+    /// the bypass nameservers stay the built-in defaults until the
+    /// platform reports the physical network's DNS, and the user's
+    /// custom resolvers never carry a bypass name (F2).
     #[tokio::test]
-    async fn custom_dns_adopts_client_resolvers_as_bypass_nameservers() {
+    async fn custom_dns_installs_client_without_touching_bypass_paths() {
         let resolvers = vec![Ipv4Addr::new(9, 9, 9, 9), Ipv4Addr::new(208, 67, 222, 222)];
-        let client = test_client_with_resolvers(resolvers.clone());
+        let client = test_client_with_resolvers(resolvers);
         let mut server = DnsServer::new(test_split_tunnel().await);
         assert_eq!(server.nameservers, default_nameservers());
         server.set_custom_dns(std::sync::Arc::new(client));
-        let expected: Vec<SocketAddr> = resolvers
-            .iter()
-            .map(|ip| SocketAddr::new(std::net::IpAddr::V4(*ip), 53))
-            .collect();
-        assert_eq!(
-            server.nameservers, expected,
-            "bypass raw forwarding (resolve_via_udp_forward) must hit the user's resolvers"
-        );
         assert!(server.custom_dns.is_some());
-        assert_ne!(server.nameservers, default_nameservers());
+        assert_eq!(
+            server.nameservers,
+            default_nameservers(),
+            "bypass raw forwarding must not adopt the user's resolvers (F2)"
+        );
+        let restricted = server.dns_resolver.nameservers();
+        for ip in [Ipv4Addr::new(9, 9, 9, 9), Ipv4Addr::new(208, 67, 222, 222)] {
+            assert!(
+                !restricted.contains(&SocketAddr::new(std::net::IpAddr::V4(ip), 53)),
+                "the user's resolvers never carry a bypass lookup (F2)"
+            );
+        }
     }
 
     /// #79 (M3): server dnsMode (and any fell-back plan that installs
@@ -2840,5 +2955,303 @@ mod tests {
         let server = DnsServer::new(test_split_tunnel().await);
         assert_eq!(server.nameservers, default_nameservers());
         assert!(server.custom_dns.is_none());
+    }
+
+    /// #79 review M1/option B: in custom mode the shared DnsResolver
+    /// (CN bypass-country checks, server hostnames, proxy decisions)
+    /// carries EXACTLY the physical network's DNS servers — no
+    /// last-resort entries, no system fallback, none of the user's
+    /// custom resolvers — whichever order set_custom_dns and
+    /// set_physical_dns arrive in.
+    #[tokio::test]
+    async fn custom_mode_restricts_shared_resolver_to_physical_dns() {
+        let physical = vec![
+            SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 53),
+            SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 53),
+        ];
+        // Order A: physical first, then custom mode.
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_physical_dns(physical.clone());
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        assert_eq!(
+            server.dns_resolver.nameservers(),
+            physical,
+            "the shared resolver must carry exactly the physical DNS servers"
+        );
+        assert!(server.dns_resolver.no_system_fallback());
+        // Order B: custom mode first, then the platform's report.
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        server.set_physical_dns(physical.clone());
+        assert_eq!(server.dns_resolver.nameservers(), physical);
+        assert!(server.dns_resolver.no_system_fallback());
+        // Server mode ignores the list.
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_physical_dns(physical.clone());
+        assert!(
+            !server.dns_resolver.no_system_fallback(),
+            "server mode keeps its fallback"
+        );
+    }
+
+    /// #79 review M1: restricted, a dead resolver surfaces as failure
+    /// fast — never a silent switch to the system resolver.
+    #[tokio::test]
+    async fn restricted_resolver_fails_fast_without_system_fallback() {
+        let resolver = DnsResolver::new(
+            true,
+            300,
+            1000,
+            false,
+            true,
+            vec![SocketAddr::new(
+                std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+                53,
+            )],
+        );
+        assert!(
+            resolver.nameservers().contains(&SocketAddr::new(
+                std::net::IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                53
+            )),
+            "server mode keeps the last-resort append"
+        );
+        // Custom mode: dead physical resolver, no fallback.
+        resolver.restrict_to_dns_servers(vec![SocketAddr::new(
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+            1,
+        )]);
+        assert!(resolver.no_system_fallback());
+        let t0 = std::time::Instant::now();
+        let result = resolver.resolve("never-resolves.invalid", 53).await;
+        let elapsed = t0.elapsed();
+        assert!(result.is_err(), "a dead physical resolver must surface");
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "no fallback means failure is fast: {elapsed:?}"
+        );
+    }
+
+    /// #79 review M2: in custom mode a bypass-decision lookup whose
+    /// UDP forward fails answers SERVFAIL — never falls back to the
+    /// system resolver.
+    #[tokio::test]
+    async fn custom_mode_bypass_failure_answers_servfail() {
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        // Point the bypass nameserver list at a dead loopback endpoint:
+        // the forward fails instantly and deterministically.
+        server.set_nameservers(&["127.0.0.1:1".to_owned()]);
+        let name = Name::from_ascii("bypass-failure.invalid").unwrap();
+        let mut request = Message::new(0x9301, MessageType::Query, OpCode::Query);
+        request.add_query(Query::query(name.clone(), RecordType::A));
+        let response = server.resolve_local(&request, &name, RecordType::A).await;
+        assert_eq!(
+            response.metadata.response_code,
+            ResponseCode::ServFail,
+            "custom mode SERVFAILs instead of silently substituting resolvers"
+        );
+        assert!(response.answers.is_empty());
+    }
+
+    /// #79 review M2 (server mode unchanged): the built-in defaults
+    /// include the last-resort entries on the shared resolver path.
+    #[tokio::test]
+    async fn server_mode_shared_resolver_keeps_last_resort_and_fallback() {
+        let server = DnsServer::new(test_split_tunnel().await);
+        assert!(server.custom_dns.is_none());
+        assert!(!server.dns_resolver.no_system_fallback());
+    }
+
+    /// Loopback (dead) resolver endpoint used to make UDP forwards
+    /// fail deterministically in tests.
+    const LAST_RESORT_NAMESERVERS_FOR_TEST: &[SocketAddr] = &[
+        SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+        SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
+    ];
+
+    /// Counting variant of spawn_fake_nameserver: returns the bind
+    /// address and a query counter.
+    async fn spawn_counting_fake_nameserver(
+        answers: std::collections::HashMap<String, std::net::Ipv4Addr>,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queries2 = Arc::clone(&queries);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                queries2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let q = &buf[..n];
+                if n < 12 {
+                    continue;
+                }
+                let mut pos = 12;
+                let mut name = String::new();
+                while pos < n && q[pos] != 0 {
+                    let len = q[pos] as usize;
+                    pos += 1;
+                    if pos + len > n {
+                        break;
+                    }
+                    if !name.is_empty() {
+                        name.push('.');
+                    }
+                    name.push_str(&String::from_utf8_lossy(&q[pos..pos + len]));
+                    pos += len;
+                }
+                let mut resp = Vec::with_capacity(64);
+                resp.extend_from_slice(&[q[0], q[1]]);
+                resp.extend_from_slice(&[0x81, 0x80]);
+                resp.extend_from_slice(&[0x00, 0x01]);
+                let ip = answers.get(&name);
+                resp.extend_from_slice(&(ip.is_some() as u16).to_be_bytes());
+                resp.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+                resp.extend_from_slice(&q[12..]);
+                if let Some(ip) = ip {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&[0x00, 0x04]);
+                    resp.extend_from_slice(&ip.octets());
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        (addr, queries)
+    }
+
+    /// #79 review/option B: a Bypass-decision lookup
+    /// (resolve_host_to_ips, the CN bypass-country check and proxy
+    /// decision path) hits ONLY the physical network's DNS in custom
+    /// mode — never the built-in last-resort entries, the system
+    /// resolver, or the user's custom resolvers.
+    #[tokio::test]
+    async fn custom_mode_decision_lookup_hits_physical_dns() {
+        use std::net::Ipv4Addr;
+        let mut answers: std::collections::HashMap<String, Ipv4Addr> =
+            std::collections::HashMap::new();
+        answers.insert(
+            "decision.example.com".to_string(),
+            Ipv4Addr::new(198, 51, 100, 7),
+        );
+        let (ns, queries) = spawn_counting_fake_nameserver(answers).await;
+
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        // The fake nameserver stands in for the physical network's DNS
+        // (private/loopback is exactly what a router address looks like).
+        server.set_physical_dns(vec![ns]);
+
+        let ips = server
+            .split_tunnel
+            .read()
+            .await
+            .resolve_host_to_ips("decision.example.com")
+            .await;
+        assert_eq!(
+            ips,
+            Some(vec![std::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))]),
+            "the decision lookup got the physical resolver's answer"
+        );
+        assert_eq!(
+            queries.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "exactly one query, to the physical resolver only"
+        );
+    }
+
+    /// #79 review/option B: with the physical resolver dead, the
+    /// decision lookup fails — it must NOT fall through to the
+    /// last-resort entries or the system resolver (either would answer
+    /// on a live network and turn this test green for the wrong
+    /// reason).
+    #[tokio::test]
+    async fn custom_mode_decision_lookup_never_falls_back() {
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        // A dead loopback endpoint fails instantly (connection refused).
+        server.set_physical_dns(vec![SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            1,
+        )]);
+        let t0 = std::time::Instant::now();
+        let ips = server
+            .split_tunnel
+            .read()
+            .await
+            .resolve_host_to_ips("never-decided.invalid")
+            .await;
+        let elapsed = t0.elapsed();
+        assert!(ips.is_none(), "a dead physical resolver must surface");
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "no fallback means failure is fast: {elapsed:?}"
+        );
+    }
+
+    /// #79 review/option B (reconnect): the VPN server's own name is a
+    /// bypass lookup — it resolves via the physical network's DNS, and
+    /// the shared cache serves it when the physical resolver is dead at
+    /// reconnect time.
+    #[tokio::test]
+    async fn custom_mode_reconnect_resolves_server_via_physical_dns() {
+        use std::net::Ipv4Addr;
+        let mut answers: std::collections::HashMap<String, Ipv4Addr> =
+            std::collections::HashMap::new();
+        answers.insert(
+            "vpn.example.com".to_string(),
+            Ipv4Addr::new(198, 51, 100, 7),
+        );
+        let (ns, queries) = spawn_counting_fake_nameserver(answers).await;
+
+        let client = test_client_with_resolvers(vec![Ipv4Addr::new(9, 9, 9, 9)]);
+        let mut server = DnsServer::new(test_split_tunnel().await);
+        server.set_custom_dns(std::sync::Arc::new(client));
+        server.set_server_hostnames(vec!["vpn.example.com".to_string()]);
+        server.set_physical_dns(vec![ns]);
+
+        let name = Name::from_ascii("vpn.example.com").unwrap();
+        let mut request = Message::new(0x9101, MessageType::Query, OpCode::Query);
+        request.add_query(Query::query(name.clone(), RecordType::A));
+        let response = server.resolve_local(&request, &name, RecordType::A).await;
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert!(
+            response
+                .answers
+                .iter()
+                .any(|r| matches!(&r.data, RData::A(a) if a.0 == Ipv4Addr::new(198, 51, 100, 7))),
+            "the server name resolves via the physical network's DNS"
+        );
+
+        // The physical resolver dies; the reconnect's resolution still
+        // succeeds from the shared cache, with no new query.
+        server.set_physical_dns(vec![SocketAddr::new(
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+            1,
+        )]);
+        let before = queries.load(std::sync::atomic::Ordering::SeqCst);
+        let mut request2 = Message::new(0x9102, MessageType::Query, OpCode::Query);
+        request2.add_query(Query::query(name.clone(), RecordType::A));
+        let response = server.resolve_local(&request2, &name, RecordType::A).await;
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert!(
+            response
+                .answers
+                .iter()
+                .any(|r| matches!(&r.data, RData::A(a) if a.0 == Ipv4Addr::new(198, 51, 100, 7))),
+            "the cached server IP answers the reconnect"
+        );
+        assert_eq!(
+            queries.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "the cached answer needs no new query"
+        );
     }
 }

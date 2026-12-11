@@ -453,6 +453,11 @@ struct MobileConfig {
     dns_servers: Vec<String>,
     #[serde(default)]
     dns_mode: Option<String>,
+    /// The physical network's own DNS servers (option B, #79), read by
+    /// the app from the interface/DHCP (Android: the underlying
+    /// network's link properties, never the VPN network's).
+    #[serde(default)]
+    physical_dns_servers: Vec<String>,
     #[serde(default)]
     socks5_listen: Option<String>,
     #[serde(default)]
@@ -493,6 +498,7 @@ fn tun_config_from_mobile(mobile_config: MobileConfig) -> TunConfig {
         prekey_bundle_path: mobile_config.prekey_bundle_path,
         dns_servers: mobile_config.dns_servers,
         dns_mode: mobile_config.dns_mode,
+        physical_dns_servers: mobile_config.physical_dns_servers,
         bypass_networks: vec![],
         mtu: 1420,
         split_tunnel_enabled: mobile_config.split_tunnel_enabled.unwrap_or(false),
@@ -898,7 +904,6 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
         resumption: Some(client.resumption_store()),
     };
 
-    let doh_client = Arc::new(DohClient::new(flow_config, dns_path));
     // Resolve the DNS plan FIRST (HIGH): the /dns legs start unless a
     // usable custom client was built. A custom profile that falls back
     // (empty list, all entries refused, client build error) must run
@@ -911,10 +916,17 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
         client.dns_demux(),
         crate::tunnel_dns::session_uplink(client, client.runtime_handle()),
     );
+    // #79 review: build the DoH client only when the plan starts a
+    // default /dns leg. DohClient::new does a blocking system lookup of
+    // the server hostname — a resolver path custom mode must not use.
+    let doh_client = dns_plan
+        .start_default_leg
+        .then(|| Arc::new(DohClient::new(flow_config, dns_path)));
     if dns_plan.start_default_leg {
         // A1/L5: an active custom mode resolves everything through the
         // TunnelDnsClient and starts NO /dns legs (Android parity) — a
         // failing DoH leg must not kill custom DNS it never uses.
+        let doh_client = doh_client.as_ref().expect("checked above");
         doh_client.clone().start_cleanup_task();
         doh_client.start().await?;
         info!(
@@ -991,12 +1003,18 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
     dns_resolver.start_cleanup_task();
     let split_tunnel = SplitTunnel::new(split_tunnel_config, dns_resolver).await?;
 
-    let mut dns_server = DnsServer::with_doh(
+    let mut dns_server = DnsServer::with_doh_option(
         split_tunnel,
         doh_client,
         client.get_dns_bind_addr().to_string(),
     );
     dns_server.set_server_hostnames(server_hostnames);
+    // Option B (#79): the physical network's DNS servers, read by the
+    // app from the interface/DHCP. In custom mode, bypass lookups go
+    // to exactly these over the physical interface.
+    dns_server.set_physical_dns(crate::dns_server::DnsServer::parse_physical_dns_servers(
+        &client.config_physical_dns_servers(),
+    ));
 
     // Custom dns_mode (public #66, app side): the user's own resolvers do
     // the resolution via tunnel injection. The client was resolved before
@@ -2197,6 +2215,7 @@ mod apple_dns_wiring_tests {
             prekey_bundle_path: bundle_path,
             dns_servers,
             dns_mode: dns_mode.map(str::to_string),
+            physical_dns_servers: vec![],
             bypass_networks: vec![],
             mtu: 1420,
             split_tunnel_enabled: false,
