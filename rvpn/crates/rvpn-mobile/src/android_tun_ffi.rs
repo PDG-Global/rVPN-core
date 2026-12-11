@@ -714,7 +714,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<AndroidTunClient>) -> anyho
         client.config_physical_dns_servers(),
     ));
 
-    // Custom mode wiring (the plan was computed above,the
+    // Custom mode wiring (the plan was computed above, the
     // user's own resolvers resolve via tunnel injection — queries never
     // reach the server's /dns. Routed names go through their exit's
     // session : the hook lazily starts the exit session and returns

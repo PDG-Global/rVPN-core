@@ -830,9 +830,14 @@ impl AndroidTunClient {
     /// lazily via `ensure_session_started` on the first routed packet.
     /// Idempotent — repeated calls are no-ops while the loop is running.
     pub fn start(self: &Arc<Self>) {
-        self.ever_started
-            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.default_session.start();
+        // Only after the session's CAS won: a create landing between
+        // the flag set and the loop actually running must not see
+        // started-then-stopped.
+        if self.default_session.is_started() {
+            self.ever_started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// Stop the client (disables reconnection and tears down the relays).
@@ -1451,7 +1456,7 @@ mod tests {
             dns_proxy_plan_fn(Some("Custom"), &["9.9.9.9".to_string()], Some(pushed)),
             DnsProxyPlan::Custom(vec![Ipv4Addr::new(9, 9, 9, 9)])
         );
-        // Whitespace-padded entry parsesthe old arm didn't trim).
+        // Whitespace-padded entry parses (the old arm didn't trim).
         assert_eq!(
             dns_proxy_plan_fn(Some("custom"), &["  9.9.9.9 ".to_string()], Some(pushed)),
             DnsProxyPlan::Custom(vec![Ipv4Addr::new(9, 9, 9, 9)])
@@ -1471,7 +1476,7 @@ mod tests {
         );
     }
 
-    ///custom mode starts NO /dns legs (default or
+    /// custom mode starts NO /dns legs (default or
     /// per-exit), but the exit hostnames stay on the direct path in
     /// every mode — a reconnecting exit resolves its own name while its
     /// tunnel is down.

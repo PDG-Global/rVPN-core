@@ -3286,7 +3286,7 @@ mod tests {
         );
 
         // Case 1: mixed TTLs 300/60 -> ONE clamped minimum (60) feeds
-        // the route map AND every record handed to the appa raw
+        // the route map AND every record handed to the app a raw
         // min for the route with per-record clamps for the app let the
         // route expire while the app still held the answer).
         let client = TunnelDnsClient::new(

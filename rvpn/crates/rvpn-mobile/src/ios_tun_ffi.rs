@@ -52,7 +52,7 @@ static TUN_CLIENT_CREATING: std::sync::atomic::AtomicBool =
 #[cfg(feature = "dns")]
 static DNS_PROXY_HANDLE: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
 
-/// Parse the configured custom resolver listIPv4 literals only
+/// Parse the configured custom resolver list: IPv4 literals only
 /// (anything else drops with a warning), private/LAN, loopback,
 /// link-local, multicast, unspecified or reserved entries REFUSED (#67
 /// ruling — they would have to leave via the physical interface, which
@@ -1004,7 +1004,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
         .start_default_leg
         .then(|| Arc::new(DohClient::new(flow_config, dns_path)));
     if dns_plan.start_default_leg {
-        //an active custom mode resolves everything through the
+        // an active custom mode resolves everything through the
         // TunnelDnsClient and starts NO /dns legs (Android parity) — a
         // failing DoH leg must not kill custom DNS it never uses.
         let doh_client = doh_client.as_ref().expect("checked above");
@@ -1032,7 +1032,7 @@ async fn start_dns_proxy_for_direct_tun(client: &Arc<IosTunClient>) -> anyhow::R
             .iter()
             .map(|(_, host, _, _, _, _, _)| host.clone()),
     );
-    //an active custom mode starts no extra /dns legs either
+    // an active custom mode starts no extra /dns legs either
     // (Android's doh_legs_for_plan shape) — routed names resolve
     // through the per-exit uplink hook instead.
     let extra_dns_info = if dns_plan.start_extra_legs {
@@ -2254,7 +2254,7 @@ mod mobile_config_dns_mode_tests {
 
 #[cfg(all(test, feature = "dns"))]
 mod fallback_flag_tests {
-    ///the fell-back answer is computed from the config on
+    /// the fell-back answer is computed from the config on
     /// read — the mutants (flag never set, broken mode compare, missing
     /// mode becomes custom, trim/dedupe/cap/empty removed) all die here.
     use super::{custom_dns_fell_back, parse_custom_resolvers};

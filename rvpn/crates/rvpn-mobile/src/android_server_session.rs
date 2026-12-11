@@ -315,7 +315,7 @@ impl AndroidServerSession {
     }
 
     /// Connect to the VPN server and perform X3DH handshake
-    pub(crate) async fn connect(self: &Arc<Self>) -> Result<()> {
+    pub(crate) async fn connect(self: &Arc<Self>, epoch: u64) -> Result<()> {
         // Early exit if reconnect was disabled (e.g. stopTunnel() called while
         // we were in backoff)
         if !self.reconnect_enabled.load(Ordering::Relaxed) {
@@ -419,6 +419,19 @@ impl AndroidServerSession {
             .receive_virtual_ip(&mut read, &mut ratchet)
             .await
             .context("Failed to receive VirtualIp")?;
+
+        // Final gate before the shared-state writes: a stop → start
+        // cycle landing during the handshake or the VirtualIp wait
+        // spawned a replacement loop — this one must not publish
+        // tunnel_ip, the process-wide DNS context or MTU, nor spawn a
+        // relay that competes with the new session for packets.
+        if self.loop_epoch.load(Ordering::SeqCst) != epoch
+            || !self.reconnect_enabled.load(Ordering::Relaxed)
+        {
+            return Err(anyhow::anyhow!(
+                "Connection superseded by a stop → start cycle"
+            ));
+        }
 
         // Extract IP address
         let ipv4_str = virtual_ip
@@ -1431,7 +1444,7 @@ impl AndroidServerSession {
                     }
                 }
 
-                match client.connect().await {
+                match client.connect(epoch).await {
                     Ok(()) => {
                         if client.loop_epoch.load(Ordering::SeqCst) != epoch {
                             tun_log!(
@@ -1470,9 +1483,13 @@ impl AndroidServerSession {
                 }
             }
 
-            // Loop exited. is_started is NOT cleared here: stop() owns
-            // the clear, and an exit clear would race a newer loop
-            // spawned after it (clearing is_started under it).
+            // Loop exited by itself (Terminal, max attempts, backoff
+            // stop): clear is_started so a future start() can proceed
+            // — but only if no newer loop has been spawned since (a
+            // superseded loop must not clear the new loop's flag).
+            if client.loop_epoch.load(Ordering::SeqCst) == epoch {
+                client.is_started.store(false, Ordering::SeqCst);
+            }
         });
     }
 
@@ -1708,6 +1725,56 @@ mod tests {
             false, // is_default
         ));
         (session, rt)
+    }
+
+    #[test]
+    fn terminal_loop_exit_clears_started_and_allows_restart() {
+        // Nothing listens on 127.0.0.1:443, so the loop fails to
+        // connect and reaches max attempts — a Terminal exit with NO
+        // stop() call. The guarded exit clear must free is_started so
+        // a later start() succeeds.
+        let (session, rt) = test_session_with_signed_state(false);
+        session.set_reconnect_max_attempts(2);
+        rt.block_on(async {
+            session.start();
+            assert!(session.is_started(), "first start must take");
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                while session.is_started() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("reconnect loop did not terminate within 15s");
+            session.start();
+            assert!(
+                session.is_started(),
+                "start after a self-terminated loop must succeed"
+            );
+            session.stop();
+        });
+    }
+
+    #[test]
+    fn superseded_loop_does_not_clear_the_new_loop() {
+        // start → stop → start: the first loop's exit clear must be
+        // suppressed by the epoch guard, or it would clear is_started
+        // under the second loop.
+        let (session, rt) = test_session_with_signed_state(false);
+        rt.block_on(async {
+            session.start();
+            session.stop();
+            session.set_reconnect_enabled(true);
+            session.start();
+            assert!(session.is_started(), "second start must take");
+            // Give the superseded loop ample time to exit and run its
+            // (guarded) clear.
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            assert!(
+                session.is_started(),
+                "superseded loop must not clear the new loop's flag"
+            );
+            session.stop();
+        });
     }
 
     #[test]

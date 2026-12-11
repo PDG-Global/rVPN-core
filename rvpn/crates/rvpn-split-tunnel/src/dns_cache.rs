@@ -163,10 +163,12 @@ impl DnsResolver {
             .tunnel_fallback
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *slot = fallback;
+        // The lock covers the WHOLE change: the list write and the
+        // bump land atomically against the store-side re-check.
         let _gen = GENERATION_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = fallback;
         self.list_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -182,12 +184,14 @@ impl DnsResolver {
             .nameservers
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *nameservers = resolvers;
-        self.no_system_fallback
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // The lock covers the WHOLE change: the list write and the
+        // bump land atomically against the store-side re-check.
         let _gen = GENERATION_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *nameservers = resolvers;
+        self.no_system_fallback
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.list_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }

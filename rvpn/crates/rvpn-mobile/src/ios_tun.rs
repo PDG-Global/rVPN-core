@@ -1138,7 +1138,7 @@ impl IosTunClient {
 
     /// The named exit session, when configured (DEFAULT_SERVER_NAME
     /// resolves to the default session). Custom-mode DNS uses it to
-    /// resolve routed names through their own exitAndroid parity).
+    /// resolve routed names through their own exit (Android parity).
     #[cfg(feature = "dns")]
     pub(crate) fn session_for_exit(&self, name: &str) -> Option<Arc<ServerSession>> {
         if name == DEFAULT_SERVER_NAME {
@@ -1290,9 +1290,14 @@ impl IosTunClient {
     ///
     /// This method is idempotent — calling it multiple times has no effect.
     pub fn start(self: &Arc<Self>) {
-        self.ever_started
-            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.default_session.start();
+        // Only after the session's CAS won: a create landing between
+        // the flag set and the loop actually running must not see
+        // started-then-stopped.
+        if self.default_session.is_started() {
+            self.ever_started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// Set whether reconnection is enabled
