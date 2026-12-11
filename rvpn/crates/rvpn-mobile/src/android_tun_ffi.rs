@@ -835,9 +835,7 @@ fn create_tun_client_impl(json_str: &str) -> c_int {
     // survive stop/start). Done at CREATE (covers rvpnStart and
     // rvpnTunCreate) so a ConnectivityManager callback arriving
     // between create and start survives to publish.
-    crate::dns_server::reset_physical_dns_runtime();
     logcat_info!("create_tun_client_impl() called");
-    DNS_PROXY_PORT.store(0, std::sync::atomic::Ordering::Release);
 
     let config: TunConfig = match serde_json::from_str::<TunConfig>(json_str) {
         Ok(c) => {
@@ -903,6 +901,14 @@ fn create_tun_client_impl(json_str: &str) -> c_int {
         logcat_info!("[WARN]  TUN client already created");
         return SUCCESS;
     }
+
+    // Only a client actually created below gets a fresh runtime state:
+    // the reset and the proxy-port re-init run AFTER the
+    // already-created check, so a repeat rvpnStart/rvpnTunCreate can
+    // never wipe the running session's report, tunnel context or
+    // proxy port.
+    crate::dns_server::reset_physical_dns_runtime();
+    DNS_PROXY_PORT.store(0, std::sync::atomic::Ordering::Release);
 
     // Use catch_unwind to prevent panics from crossing the FFI boundary
     logcat_info!("Calling AndroidTunClient::new...");
