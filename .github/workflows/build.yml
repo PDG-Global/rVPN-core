@@ -139,5 +139,6 @@ jobs:
       # compiling and runs its session tests (the cargo-ndk job above
       # only type-checks the JNI surface).
       - name: Android session tests (host build)
+        working-directory: rvpn
         run: cargo test -p rvpn-mobile --features android-direct-tun --lib
 
