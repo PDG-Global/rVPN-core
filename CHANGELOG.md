@@ -107,8 +107,9 @@ All notable changes to rVPN are documented in this file.
   client identities connect, then enforce the list. (#37)
 - **Ratchet v2 wire format.** Headers authenticate as additional
   authenticated data and the ratchet commits only after verification. The
-  v2 format is negotiated per session, so mixed old/new client-server
-  pairs keep working; v1 is sunset in code. (docs: #38)
+  v2 format is negotiated per session: a current server keeps working
+  with v1-only clients until the coded v1 sunset, while a current client
+  refuses a v1-only server — upgrade servers before clients. (docs: #38)
 - **The client verifies the server's signed identity-X25519 proof** from
   the ServerHello, binding the encryption key to the server identity.
   (#30)
