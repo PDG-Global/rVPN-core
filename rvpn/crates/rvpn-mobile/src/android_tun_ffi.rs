@@ -139,6 +139,15 @@ pub(crate) fn set_last_error(msg: &str) {
     *guard = msg.to_string();
 }
 
+/// Clear at the start of every connection attempt so a poll after a
+/// failed attempt provably reads THAT attempt's error, never a previous
+/// one's leftover (a re-fired identical mismatch must be shown again,
+/// and a stale mismatch must never re-stage the identity dialog).
+pub(crate) fn clear_last_error() {
+    let mut guard = LAST_ERROR.lock();
+    guard.clear();
+}
+
 /// Get the last error message as a JNI String.
 /// This is the public JNI entry point called from Kotlin's RustVPNCore.rvpnLastError().
 #[cfg(target_os = "android")]
@@ -444,6 +453,8 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnStart(
     config_json: jstring,
 ) -> c_int {
     logcat_info!("[Android_TUN_FFI] rvpnStart() called");
+
+    clear_last_error();
 
     let json_str = match jstring_to_rust(env_ptr, config_json) {
         Some(s) => s,
@@ -797,6 +808,8 @@ pub unsafe extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunCreate(
 ) -> c_int {
     logcat_info!("rvpnTunCreate() called");
 
+    clear_last_error();
+
     let json_str = match jstring_to_rust(env_ptr, config_json) {
         Some(s) => {
             logcat_info!("Config JSON received ({} bytes)", s.len());
@@ -1047,6 +1060,8 @@ fn create_tun_client_impl(json_str: &str) -> c_int {
 #[no_mangle]
 pub extern "C" fn Java_com_rvpn_client_core_RustVPNCore_rvpnTunStart() -> c_int {
     logcat_info!("[Android_TUN_FFI] rvpnTunStart() called");
+
+    clear_last_error();
 
     let client = match TUN_CLIENT.lock().clone() {
         Some(c) => c.clone(),

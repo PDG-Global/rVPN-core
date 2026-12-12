@@ -187,6 +187,34 @@ pub(crate) struct AndroidServerSession {
     pending_uplink: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
 }
 
+/// What the reconnect loop's error arm should do with a failed attempt.
+enum LoopErrorAction {
+    /// The epoch moved while the handshake was in flight (a
+    /// stop()/start() cycle): this error belongs to the OLD attempt.
+    /// Writing it now would land after the new attempt's clear, and the
+    /// terminal path would kill the new loop — exit silently instead.
+    Superseded,
+    /// A terminal server security failure of this loop's epoch: stop
+    /// reconnecting and publish Terminal with this message.
+    Terminal(String),
+    /// An ordinary failure: log, count, back off, retry.
+    Ordinary,
+}
+
+fn classify_loop_error(
+    client: &Arc<AndroidServerSession>,
+    epoch: u64,
+    error: &anyhow::Error,
+) -> LoopErrorAction {
+    if client.loop_epoch.load(Ordering::SeqCst) != epoch {
+        LoopErrorAction::Superseded
+    } else if let Some(message) = ServerSecurity::security_failure_message(error) {
+        LoopErrorAction::Terminal(message)
+    } else {
+        LoopErrorAction::Ordinary
+    }
+}
+
 impl AndroidServerSession {
     /// Create a new session for one exit server.
     ///
@@ -1180,7 +1208,9 @@ impl AndroidServerSession {
                 None => {
                     // Startup race: a secondary downlink packet arrived
                     // before the primary session's VirtualIp. Drop it.
-                    tun_log!("[AndroidTun] Downlink packet on secondary exit dropped: primary tunnel IP not yet assigned");
+                    tun_log!(
+                        "[AndroidTun] Downlink packet on secondary exit dropped: primary tunnel IP not yet assigned"
+                    );
                     return None;
                 }
             }
@@ -1465,8 +1495,14 @@ impl AndroidServerSession {
                         attempts = 0;
                         had_successful_session = true;
                     }
-                    Err(e) => {
-                        if let Some(message) = ServerSecurity::security_failure_message(&e) {
+                    Err(e) => match classify_loop_error(&client, epoch, &e) {
+                        LoopErrorAction::Superseded => {
+                            tun_log!(
+                                "[AndroidTun] Reconnect loop superseded mid-handshake, exiting"
+                            );
+                            break;
+                        }
+                        LoopErrorAction::Terminal(message) => {
                             tun_log_error!("[AndroidTun] {}", message);
                             client.reconnect_enabled.store(false, Ordering::Relaxed);
                             client.drop_pending("terminal server security failure");
@@ -1477,13 +1513,15 @@ impl AndroidServerSession {
                                 .await;
                             break;
                         }
-                        tun_log_error!(
-                            "[AndroidTun] Connection failed (attempt {}): {}",
-                            attempts + 1,
-                            e
-                        );
-                        attempts += 1;
-                    }
+                        LoopErrorAction::Ordinary => {
+                            tun_log_error!(
+                                "[AndroidTun] Connection failed (attempt {}): {}",
+                                attempts + 1,
+                                e
+                            );
+                            attempts += 1;
+                        }
+                    },
                 }
 
                 if !client.reconnect_enabled.load(Ordering::Relaxed) {
@@ -1764,6 +1802,58 @@ mod tests {
         });
     }
 
+    #[test]
+    fn superseded_loop_security_error_is_dropped() {
+        // A stop()/start() cycle bumps the epoch while the old loop's
+        // handshake is in flight: its security error must not be
+        // written (it would land after the new attempt's clear) and
+        // must not kill the new loop's reconnect flag.
+        let (session, _rt) = test_session_with_signed_state(false);
+        let epoch = session.loop_epoch.load(Ordering::SeqCst);
+        session.loop_epoch.fetch_add(1, Ordering::SeqCst); // the new loop
+        let error: anyhow::Error = rvpn_core::Error::ServerIdentityMismatch {
+            expected: "ik:1:old".to_string(),
+            actual: "ik:1:new".to_string(),
+        }
+        .into();
+        session.set_reconnect_enabled(true);
+        match classify_loop_error(&session, epoch, &error) {
+            LoopErrorAction::Superseded => {}
+            _ => panic!("superseded loop's security error must be dropped"),
+        }
+        assert!(
+            session.reconnect_enabled.load(Ordering::Relaxed),
+            "the new loop's reconnect flag is untouched"
+        );
+    }
+
+    #[test]
+    fn current_loop_security_error_is_terminal() {
+        let (session, _rt) = test_session_with_signed_state(false);
+        let epoch = session.loop_epoch.load(Ordering::SeqCst);
+        let error: anyhow::Error = rvpn_core::Error::ServerIdentityMismatch {
+            expected: "ik:1:a".to_string(),
+            actual: "ik:1:b".to_string(),
+        }
+        .into();
+        match classify_loop_error(&session, epoch, &error) {
+            LoopErrorAction::Terminal(message) => {
+                assert!(message.starts_with("IDENTITY_MISMATCH"));
+            }
+            _ => panic!("current loop's security error must be terminal"),
+        }
+    }
+
+    #[test]
+    fn current_loop_ordinary_error_retries() {
+        let (session, _rt) = test_session_with_signed_state(false);
+        let epoch = session.loop_epoch.load(Ordering::SeqCst);
+        let error = anyhow::anyhow!("connection refused");
+        match classify_loop_error(&session, epoch, &error) {
+            LoopErrorAction::Ordinary => {}
+            _ => panic!("an ordinary error retries"),
+        }
+    }
     #[test]
     fn superseded_loop_does_not_clear_the_new_loop() {
         // start → stop → start: the first loop's exit clear must be
