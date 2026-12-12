@@ -40,6 +40,9 @@ pub mod resumption;
 pub mod tls_boring;
 
 #[cfg(all(feature = "boring", windows))]
+mod chain_engine;
+
+#[cfg(all(feature = "boring", windows))]
 mod windows_roots;
 
 #[cfg(feature = "rustls")]
