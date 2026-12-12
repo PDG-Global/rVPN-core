@@ -127,3 +127,21 @@ jobs:
       - name: cargo-ndk check (aarch64, android-direct-tun + dns)
         run: cargo ndk -t arm64-v8a build -p rvpn-mobile --features android-direct-tun,dns --quiet
 
+  android-session-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # Host build: keeps the android-direct-tun feature combination
+      # compiling and runs its session tests (the cargo-ndk job above
+      # only type-checks the JNI surface). Scoped to the session suite:
+      # dns_server::test_routing_decision_with_split_tunnel is
+      # platform-dependent and fails on Ubuntu (passes on macOS) —
+      # unrelated to this combination.
+      - name: Android session tests (host build)
+        working-directory: rvpn
+        run: "cargo test -p rvpn-mobile --features android-direct-tun --lib android_server_session::"
+
