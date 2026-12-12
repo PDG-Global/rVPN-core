@@ -1208,7 +1208,9 @@ impl AndroidServerSession {
                 None => {
                     // Startup race: a secondary downlink packet arrived
                     // before the primary session's VirtualIp. Drop it.
-                    tun_log!("[AndroidTun] Downlink packet on secondary exit dropped: primary tunnel IP not yet assigned");
+                    tun_log!(
+                        "[AndroidTun] Downlink packet on secondary exit dropped: primary tunnel IP not yet assigned"
+                    );
                     return None;
                 }
             }
@@ -1495,7 +1497,9 @@ impl AndroidServerSession {
                     }
                     Err(e) => match classify_loop_error(&client, epoch, &e) {
                         LoopErrorAction::Superseded => {
-                            tun_log!("[AndroidTun] Reconnect loop superseded mid-handshake, exiting");
+                            tun_log!(
+                                "[AndroidTun] Reconnect loop superseded mid-handshake, exiting"
+                            );
                             break;
                         }
                         LoopErrorAction::Terminal(message) => {
@@ -1797,7 +1801,6 @@ mod tests {
             session.stop();
         });
     }
-
 
     #[test]
     fn superseded_loop_security_error_is_dropped() {

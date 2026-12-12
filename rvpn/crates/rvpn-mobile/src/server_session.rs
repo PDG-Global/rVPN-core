@@ -436,7 +436,11 @@ enum LoopErrorAction {
     Ordinary,
 }
 
-fn classify_loop_error(client: &Arc<ServerSession>, epoch: u64, error: &anyhow::Error) -> LoopErrorAction {
+fn classify_loop_error(
+    client: &Arc<ServerSession>,
+    epoch: u64,
+    error: &anyhow::Error,
+) -> LoopErrorAction {
     if client.loop_epoch.load(Ordering::SeqCst) != epoch {
         LoopErrorAction::Superseded
     } else if let Some(message) = ServerSecurity::security_failure_message(error) {
@@ -2636,10 +2640,6 @@ impl ServerSession {
 mod tests {
     use super::*;
 
-    /// The TUN endpoint URL must gain a /tun suffix exactly once, however
-    /// the profile's path is written (Swift profiles sometimes already
-    /// include it).
-
     #[test]
     fn superseded_loop_security_error_is_dropped() {
         // A stop()/start() cycle bumps the epoch while the old loop's
@@ -2692,6 +2692,10 @@ mod tests {
             _ => panic!("an ordinary error retries"),
         }
     }
+    /// The TUN endpoint URL must gain a /tun suffix exactly once, however
+    /// the profile's path is written (Swift profiles sometimes already
+    /// include it).
+
     #[test]
     fn terminal_loop_exit_clears_started_and_allows_restart() {
         // Nothing listens on the test server address, so the loop
