@@ -143,5 +143,5 @@ jobs:
       # unrelated to this combination.
       - name: Android session tests (host build)
         working-directory: rvpn
-        run: cargo test -p rvpn-mobile --features android-direct-tun --lib android_server_session::
+        run: "cargo test -p rvpn-mobile --features android-direct-tun --lib android_server_session::"
 
