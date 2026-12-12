@@ -58,6 +58,22 @@ impl std::fmt::Display for SignedX25519Downgrade {
     }
 }
 
+/// A signature in the server's identity proof failed verification, or the
+/// proof arrived incomplete. Like the mismatch and the downgrade this is a
+/// possible interception signal, so it is terminal: retrying forever is
+/// safe but hides the attack. The carried string names which check failed
+/// for the logs; the FFI marker does not differ per case.
+#[derive(Debug)]
+struct InvalidIdentityProof(&'static str);
+
+impl std::fmt::Display for InvalidIdentityProof {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "invalid server identity proof: {}", self.0)
+    }
+}
+
+impl std::error::Error for InvalidIdentityProof {}
+
 impl std::error::Error for SignedX25519Downgrade {}
 
 impl ServerSecurity {
@@ -111,6 +127,12 @@ impl ServerSecurity {
             if cause.downcast_ref::<SignedX25519Downgrade>().is_some() {
                 return Some(
                     "SIGNED_X25519_DOWNGRADE: server removed its signed identity proof".to_string(),
+                );
+            }
+            if cause.downcast_ref::<InvalidIdentityProof>().is_some() {
+                return Some(
+                    "IDENTITY_PROOF_INVALID: server's identity proof failed verification"
+                        .to_string(),
                 );
             }
             match cause.downcast_ref::<rvpn_core::Error>() {
@@ -174,7 +196,7 @@ impl ServerSecurity {
             &signed_prekey,
             &ed25519_dalek::Signature::from_bytes(&prekey_signature),
         )
-        .context("Invalid prekey signature")?;
+        .map_err(|_| InvalidIdentityProof("prekey signature"))?;
 
         let actual_pin = encode_identity_pin(&identity_key).context("Cannot encode server pin")?;
         let expected = match self.expected_pin.as_deref() {
@@ -201,7 +223,8 @@ impl ServerSecurity {
                         .as_slice()
                         .try_into()
                         .context("Identity X25519 signature has invalid length")?;
-                    verify_identity_x25519_signature(&identity_key, &key, &signature)?;
+                    verify_identity_x25519_signature(&identity_key, &key, &signature)
+                        .map_err(|_| InvalidIdentityProof("identity X25519 signature"))?;
                     (key, true)
                 }
                 (None, None) if disk_bundle.identity_x25519_signature.is_some() => {
@@ -213,7 +236,12 @@ impl ServerSecurity {
                     }
                     (disk_bundle.identity_x25519_key, false)
                 }
-                _ => bail!("Server supplied only part of the signed identity X25519 proof"),
+                _ => {
+                    return Err(InvalidIdentityProof(
+                        "only part of the signed identity X25519 proof",
+                    )
+                    .into())
+                }
             };
 
         Ok(ValidatedServerHello {
@@ -250,6 +278,66 @@ mod tests {
                 .then(|| bundle.identity_x25519_signature.unwrap().to_vec()),
             capabilities: None,
         }
+    }
+
+    fn assert_proof_invalid(error: &anyhow::Error) {
+        assert_eq!(
+            ServerSecurity::security_failure_message(error).as_deref(),
+            Some("IDENTITY_PROOF_INVALID: server's identity proof failed verification")
+        );
+    }
+
+    #[test]
+    fn forged_prekey_signature_is_terminal() {
+        let responder = X3DHResponder::new();
+        let mut bundle = responder.get_public_bundle();
+        bundle.prekey_signature[0] ^= 1;
+        let security = ServerSecurity::new(None, false, &bundle).unwrap();
+        let error = security
+            .validate(hello(&bundle, true), &bundle)
+            .err()
+            .unwrap();
+        assert_proof_invalid(&error);
+    }
+
+    #[test]
+    fn forged_identity_x25519_signature_is_terminal() {
+        // The disk bundle stays valid (ServerSecurity::new verifies it);
+        // the forged signature arrives on the wire.
+        let responder = X3DHResponder::new();
+        let bundle = responder.get_public_bundle();
+        let security = ServerSecurity::new(None, false, &bundle).unwrap();
+        let mut forged = bundle.identity_x25519_signature.unwrap();
+        forged[0] ^= 1;
+        let message = HandshakeMessage::ServerHello {
+            ephemeral_key: Vec::new(),
+            signed_prekey: bundle.signed_prekey.to_vec(),
+            prekey_signature: bundle.prekey_signature.to_vec(),
+            identity_key: bundle.identity_key.to_vec(),
+            identity_x25519_key: Some(bundle.identity_x25519_key.to_vec()),
+            identity_x25519_signature: Some(forged.to_vec()),
+            capabilities: None,
+        };
+        let error = security.validate(message, &bundle).err().unwrap();
+        assert_proof_invalid(&error);
+    }
+
+    #[test]
+    fn partial_identity_proof_is_terminal() {
+        let responder = X3DHResponder::new();
+        let bundle = responder.get_public_bundle();
+        let security = ServerSecurity::new(None, false, &bundle).unwrap();
+        let partial = HandshakeMessage::ServerHello {
+            ephemeral_key: Vec::new(),
+            signed_prekey: bundle.signed_prekey.to_vec(),
+            prekey_signature: bundle.prekey_signature.to_vec(),
+            identity_key: bundle.identity_key.to_vec(),
+            identity_x25519_key: Some(bundle.identity_x25519_key.to_vec()),
+            identity_x25519_signature: None,
+            capabilities: None,
+        };
+        let error = security.validate(partial, &bundle).err().unwrap();
+        assert_proof_invalid(&error);
     }
 
     #[test]

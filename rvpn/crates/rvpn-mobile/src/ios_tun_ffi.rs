@@ -279,6 +279,15 @@ pub fn set_last_error(msg: &str) {
     *guard = Some(msg.to_string());
 }
 
+/// Clear at the start of every connection attempt so a read after a
+/// failed attempt provably returns THAT attempt's error, never a
+/// previous one's leftover (a stale mismatch must never re-stage the
+/// identity dialog with old pins).
+fn clear_last_error() {
+    let mut guard = LAST_ERROR.lock().unwrap();
+    *guard = None;
+}
+
 /// Get the last error message
 /// - Returns: Error message C string, or nil if no error
 ///   Caller must free with rvpn_free_string()
@@ -595,6 +604,7 @@ fn tun_config_from_mobile(mobile_config: MobileConfig) -> TunConfig {
 /// The `config_json` pointer must be a valid null-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn rvpn_start(config_json: *const c_char) -> c_int {
+    clear_last_error();
     info!("[IOS_TUN_FFI] rvpn_start() called");
 
     if config_json.is_null() {
@@ -715,6 +725,7 @@ const ERROR_IDENTITY_MISMATCH: c_int = -20;
 /// The `config_json` pointer must be a valid null-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn rvpn_tun_create(config_json: *const c_char) -> c_int {
+    clear_last_error();
     // Initialize tracing if not already done (Swift may call rvpn_tun_create directly
     // without calling rvpn_initialize first)
     init_tracing();
@@ -904,6 +915,7 @@ pub unsafe extern "C" fn rvpn_tun_create(config_json: *const c_char) -> c_int {
 /// 0 on success, -1 on error
 #[no_mangle]
 pub extern "C" fn rvpn_tun_start() -> c_int {
+    clear_last_error();
     info!("[IOS_TUN_FFI] rvpn_tun_start() called");
 
     // Get the client
