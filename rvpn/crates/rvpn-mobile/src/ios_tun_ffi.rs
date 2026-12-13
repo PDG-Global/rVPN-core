@@ -2161,6 +2161,14 @@ mod create_reset_tests {
         let _hold = crate::dns_server::runtime_statics_mutex()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Assert under the same exclusion the create path honors: no client
+        // may exist, or rvpn_tun_create's already-initialized fast path
+        // returns SUCCESS and the missing key files are never validated.
+        // Destroy first (the pattern second_cycle_create_keeps_the_report
+        // and the gate_entry_clear tests use) so a client left by another
+        // test — or a late create completion — cannot mask this run.
+        // (CI flake 2026-12-13, rvpn-core #86 build job.)
+        super::rvpn_tun_destroy();
         crate::dns_server::reset_physical_dns_runtime();
         crate::dns_server::set_physical_dns_latest_for_tests(vec!["192.0.2.53:53"
             .parse()
