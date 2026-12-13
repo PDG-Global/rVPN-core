@@ -156,7 +156,7 @@ pub struct AndroidTunClient {
     shared: Arc<AndroidSharedContext>,
     /// The single default exit-server session. All per-server state and
     /// logic (connect, X3DH, packet relay, reconnect loop) lives here.
-    default_session: Arc<AndroidServerSession>,
+    pub(crate) default_session: Arc<AndroidServerSession>,
     /// All sessions keyed by exit name: `"default"` (the same Arc as
     /// `default_session`) plus one per `extra_servers` entry. Extra sessions
     /// are created eagerly (cheap — no sockets) but started lazily via

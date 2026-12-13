@@ -319,7 +319,7 @@ pub(crate) struct ServerSession {
     /// Guards against running more than one preconnect warmer at a time.
     preconnect_warming: AtomicBool,
     /// Receiver for packets from Swift (Swift sends via send_packet_to_server)
-    from_swift_receiver: Arc<Mutex<mpsc::Receiver<Vec<u8>>>>,
+    pub(crate) from_swift_receiver: Arc<Mutex<mpsc::Receiver<Vec<u8>>>>,
     /// Sender for Swift to use (Swift calls send_packet_to_server with this)
     pub(crate) from_swift_sender: mpsc::Sender<Vec<u8>>,
     /// Whether this is the default (primary) exit session. The default
@@ -2362,7 +2362,7 @@ impl ServerSession {
         self.shared.handle.spawn(async move {
             let mut attempts: u32 = 0;
             let mut had_successful_session = false;
-            loop {
+            'reconnect: loop {
                 // Check if reconnection is enabled
                 if !client.reconnect_enabled.load(Ordering::Relaxed) {
                     info!("[IosTun] Reconnection disabled, exiting reconnect loop");
@@ -2471,13 +2471,21 @@ impl ServerSession {
                     // reconnect after the delay skips TCP + TLS + WS-upgrade.
                     client.spawn_preconnect_warmer();
 
-                    // Sleep in small chunks so we can check reconnect_enabled mid-sleep
+                    // Sleep in small chunks so we can check reconnect_enabled mid-sleep.
+                    // Both exits leave the OUTER loop (Thomas's r4.1 low): falling
+                    // through to connect() relied on its own disabled check, and a
+                    // superseded loop would otherwise sleep on and run a full
+                    // handshake before the epoch gate dropped it.
                     let sleep_start = tokio::time::Instant::now();
                     let sleep_duration = tokio::time::Duration::from_millis(delay_ms);
                     while tokio::time::Instant::now().duration_since(sleep_start) < sleep_duration {
                         if !client.reconnect_enabled.load(Ordering::Relaxed) {
                             info!("[IosTun] Reconnection disabled during backoff, stopping");
-                            break;
+                            break 'reconnect;
+                        }
+                        if client.loop_epoch.load(Ordering::SeqCst) != epoch {
+                            info!("[IosTun] Reconnect loop superseded during backoff, exiting");
+                            break 'reconnect;
                         }
                         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                     }
@@ -2647,6 +2655,51 @@ impl ServerSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_clears_is_started_synchronously() {
+        // Parity with the Android pin (Maya's surviving mutant): stop()
+        // clears is_started synchronously so a create straight after
+        // stop sees the client as stopped.
+        let (session, rt) = test_session_with_signed_state(false);
+        session.set_reconnect_enabled(true);
+        rt.block_on(async {
+            session.start();
+            assert!(session.is_started(), "start must take");
+            session.stop();
+            assert!(
+                !session.is_started(),
+                "stop() clears is_started synchronously (0 ms)"
+            );
+        });
+    }
+
+    #[test]
+    fn backoff_disabled_mid_sleep_exits_and_clears() {
+        // Pins the backoff `break`-vs-`return` mutant: with reconnect
+        // disabled mid-backoff and NO stop() call, the loop must leave
+        // through the labelled break and reach the guarded clear, so
+        // is_started frees within the chunk cadence.
+        let (session, rt) = test_session_with_signed_state(false);
+        session.set_reconnect_enabled(true);
+        session.set_reconnect_max_attempts(0);
+        session.set_reconnect_initial_delay_ms(30_000);
+        rt.block_on(async {
+            session.start();
+            assert!(session.is_started());
+            // 127.0.0.1:443 refuses fast; the first attempt fails and
+            // the loop enters the 30 s backoff.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            session.set_reconnect_enabled(false);
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while session.is_started() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("disabled mid-backoff must exit the loop and clear is_started");
+        });
+    }
 
     #[test]
     fn superseded_loop_security_error_is_dropped() {

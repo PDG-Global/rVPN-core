@@ -171,7 +171,7 @@ pub(crate) struct AndroidServerSession {
     /// Last time a reconnect was requested via network change (debounces rapid calls)
     last_reconnect_request: std::sync::Mutex<std::time::Instant>,
     /// Receiver for packets from Kotlin (Kotlin sends via send_packet_to_server)
-    from_swift_receiver: Arc<Mutex<mpsc::Receiver<Vec<u8>>>>,
+    pub(crate) from_swift_receiver: Arc<Mutex<mpsc::Receiver<Vec<u8>>>>,
     /// Sender for Kotlin to use (Kotlin calls send_packet_to_server with this)
     pub(crate) from_swift_sender: mpsc::Sender<Vec<u8>>,
     /// Whether this is the default (primary) exit session. The default
@@ -1190,7 +1190,7 @@ impl AndroidServerSession {
     /// resolver that recovered while we were down at the user's
     /// preferred position (the reconnect pin; marks never expire on
     /// their own).
-    fn on_default_virtual_ip(&self, ipv4_str: &str) {
+    pub(crate) fn on_default_virtual_ip(&self, ipv4_str: &str) {
         if let Ok(v4) = ipv4_str.parse::<std::net::Ipv4Addr>() {
             *self.shared.primary_tunnel_ip.lock().unwrap() = Some(v4);
         }
@@ -1427,7 +1427,7 @@ impl AndroidServerSession {
         self.shared.handle.spawn(async move {
             let mut attempts: u32 = 0;
             let mut had_successful_session = false;
-            loop {
+            'reconnect: loop {
                 if !client.reconnect_enabled.load(Ordering::Relaxed) {
                     tun_log!("[AndroidTun] Reconnection disabled, exiting reconnect loop");
                     break;
@@ -1480,12 +1480,20 @@ impl AndroidServerSession {
 
                     // Chunked sleep so a mid-backoff `set_reconnect_enabled(false)` is
                     // honoured within 100ms instead of blocking for the whole delay.
+                    // Both exits leave the OUTER loop (Thomas's r4.1 low): falling
+                    // through to connect() relied on its own disabled check, and a
+                    // superseded loop would otherwise sleep on and run a full
+                    // handshake before the epoch gate dropped it.
                     let start = tokio::time::Instant::now();
                     let dur = tokio::time::Duration::from_millis(delay);
                     while tokio::time::Instant::now().duration_since(start) < dur {
                         if !client.reconnect_enabled.load(Ordering::Relaxed) {
                             tun_log!("[AndroidTun] Reconnection disabled during backoff, stopping");
-                            break;
+                            break 'reconnect;
+                        }
+                        if client.loop_epoch.load(Ordering::SeqCst) != epoch {
+                            tun_log!("[AndroidTun] Reconnect loop superseded during backoff, exiting");
+                            break 'reconnect;
                         }
                         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                     }
@@ -1807,6 +1815,51 @@ mod tests {
                 "start after a self-terminated loop must succeed"
             );
             session.stop();
+        });
+    }
+
+    #[test]
+    fn stop_clears_is_started_synchronously() {
+        // Maya's surviving mutant: stop() not clearing is_started (the
+        // MED-2 fix). A create straight after stop must see the client
+        // as stopped, not wait for the reconnect loop to exit.
+        let (session, rt) = test_session_with_signed_state(false);
+        session.set_reconnect_enabled(true);
+        rt.block_on(async {
+            session.start();
+            assert!(session.is_started(), "start must take");
+            session.stop();
+            assert!(
+                !session.is_started(),
+                "stop() clears is_started synchronously (0 ms)"
+            );
+        });
+    }
+
+    #[test]
+    fn backoff_disabled_mid_sleep_exits_and_clears() {
+        // Pins the backoff `break`-vs-`return` mutant: with reconnect
+        // disabled mid-backoff and NO stop() call, the loop must leave
+        // through the labelled break and reach the guarded clear, so
+        // is_started frees within the chunk cadence.
+        let (session, rt) = test_session_with_signed_state(false);
+        session.set_reconnect_enabled(true);
+        session.set_reconnect_max_attempts(0);
+        session.set_reconnect_initial_delay_ms(30_000);
+        rt.block_on(async {
+            session.start();
+            assert!(session.is_started());
+            // 127.0.0.1:443 refuses fast; the first attempt fails and
+            // the loop enters the 30 s backoff.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            session.set_reconnect_enabled(false);
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while session.is_started() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("disabled mid-backoff must exit the loop and clear is_started");
         });
     }
 

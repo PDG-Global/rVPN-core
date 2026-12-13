@@ -931,6 +931,53 @@ fn skip_dns_name(data: &[u8], mut pos: usize) -> anyhow::Result<usize> {
 mod tests {
     use super::*;
 
+    /// Maya's surviving-mutant pin (GENERATION_LOCK on either side):
+    /// a store carrying a STALE lookup generation inserts nothing —
+    /// on the success path and on the failure path.
+    #[tokio::test]
+    async fn stale_generation_store_inserts_nothing() {
+        let resolver = DnsResolver::new(true, 300, 1000, true, true, vec![]);
+        let gen0 = resolver
+            .list_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // The list changes mid-lookup: generation bumps.
+        resolver.restrict_to_dns_servers(vec!["9.9.9.9:53".parse().unwrap()]);
+        let stale = gen0;
+        resolver
+            .store_ips_gen(
+                "stale.example.com",
+                vec![IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 9))],
+                None,
+                stale,
+            )
+            .await;
+        assert!(
+            resolver.get_remaining_ttl("stale.example.com").await.is_none(),
+            "a stale positive store is dropped"
+        );
+        resolver.store_failure_gen("stale.example.com", stale).await;
+        assert!(
+            resolver.get_remaining_ttl("stale.example.com").await.is_none(),
+            "a stale failure store is dropped"
+        );
+        // Control: the current generation stores fine.
+        let gen1 = resolver
+            .list_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        resolver
+            .store_ips_gen(
+                "fresh.example.com",
+                vec![IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 10))],
+                None,
+                gen1,
+            )
+            .await;
+        assert!(
+            resolver.get_remaining_ttl("fresh.example.com").await.is_some(),
+            "a current-generation store lands"
+        );
+    }
+
     #[tokio::test]
     async fn test_dns_resolution() {
         let resolver = DnsResolver::new(true, 300, 1000, true, true, vec![]);

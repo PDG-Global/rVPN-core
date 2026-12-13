@@ -3417,6 +3417,35 @@ mod tests {
             ttl <= std::time::Duration::from_secs(30) && ttl > std::time::Duration::from_secs(25),
             "tiny TTLs floor at 30s: {ttl:?}"
         );
+
+        // Case 4 (#80 L2): the clamp applies on the DEFAULT exit too —
+        // a TTL-0 name (no routing, exit None) is handed to the app at
+        // the 30 s floor, not 0. Mutant t6 (clamp only on the routed
+        // path) dies here.
+        let client4 = TunnelDnsClient::new(
+            vec![resolver],
+            Arc::new(StdMutex::new(Some(tun_ip))),
+            Arc::clone(&demux),
+            mk_uplink(vec![0]),
+        )
+        .unwrap();
+        let router4 = Arc::new(Router::build(&[DEFAULT_SERVER_NAME, "sg"], &routing).unwrap());
+        let route_map4 = Arc::new(StdMutex::new(crate::route_map::RouteMap::new()));
+        let prewarm4: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
+        let mut server4 = DnsServer::new(test_split_tunnel().await);
+        server4.set_multi_exit(router4, HashMap::new(), Arc::clone(&route_map4), prewarm4);
+        server4.set_custom_dns(Arc::new(client4));
+        let default_name = Name::from_ascii("www.unrouted.example.com").unwrap();
+        let mut request4 = Message::new(0x9002, MessageType::Query, OpCode::Query);
+        request4.add_query(Query::query(default_name.clone(), RecordType::A));
+        let response = server4
+            .resolve_custom(&request4, &default_name, RecordType::A, None)
+            .await;
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(
+            response.answers[0].ttl, 30,
+            "default-exit TTL-0 answer is floored to 30 s for the app"
+        );
     }
 
     /// gate unknown-exit pin: a routed name whose exit has no session

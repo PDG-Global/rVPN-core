@@ -425,14 +425,22 @@ impl TunnelDnsClient {
         // unmarked first (stable), marked last (stable), never skipped,
         // marks never expire, any success clears the mark.
         let order = self.walk_order();
+        let total = order.len();
         let mut failures = 0usize;
-        for i in order {
+        for (pos, i) in order.into_iter().enumerate() {
             let resolver = &self.resolvers[i];
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining < Duration::from_millis(50) {
                 break;
             }
-            let per = remaining.min(PER_RESOLVER_TIMEOUT);
+            // Split the remaining budget across the remaining resolvers
+            // (Maya's floor-starvation low): a dead first resolver used to
+            // eat the full per-resolver window, leaving a healthy resolver
+            // behind two dead ones with nothing. Equal shares still cap any
+            // single attempt at PER_RESOLVER_TIMEOUT, so a one-resolver
+            // list behaves exactly as before.
+            let share = remaining / (total - pos) as u32;
+            let per = remaining.min(PER_RESOLVER_TIMEOUT).min(share);
             match self.query_one(*resolver, name, qtype, per, uplink).await {
                 Ok(ips) => {
                     self.mark(i, false);
@@ -1257,12 +1265,14 @@ mod tests {
         );
     }
 
-    /// Mutant x15: when less than 50 ms of the total budget remains,
-    /// the next resolver is NOT started — without the floor the walk
-    /// burns another full per-resolver window per resolver.
+    /// The remaining budget is split equally across the remaining
+    /// resolvers (Maya's floor-starvation low): a dead first resolver
+    /// gets its share, not the whole window, so every resolver starts
+    /// and the total stays inside the budget. With one resolver the
+    /// behaviour is exactly the old full-window walk.
     #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
     #[tokio::test]
-    async fn budget_floor_skips_late_resolvers() {
+    async fn budget_split_gives_every_resolver_a_share() {
         let _hold = crate::tunnel_dns::TEST_PORT_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1270,12 +1280,11 @@ mod tests {
         let r3 = Ipv4Addr::new(1, 1, 1, 1);
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls2 = Arc::clone(&calls);
-        // Each send burns almost the whole per-resolver window without
-        // replying.
+        // Each send hangs past any share it could get; no replies.
         let uplink: Uplink = Arc::new(move |_packet| {
             calls2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
-                tokio::time::sleep(Duration::from_millis(1950)).await;
+                tokio::time::sleep(Duration::from_millis(3000)).await;
                 Ok(())
             })
         });
@@ -1289,30 +1298,207 @@ mod tests {
         let t0 = Instant::now();
         let _ = c.lookup("example.com.", RecordType::A).await;
         let elapsed = t0.elapsed();
-        // r1 gets the full 2 s window; r2 gets the ~0.5 s remainder;
-        // r3 must NOT start — under ~50 ms the floor breaks the walk
-        // (without it, r3 is a pointless zero-window send: call #3).
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "the third resolver never starts once the budget is spent"
+            3,
+            "every resolver gets a share"
         );
         assert!(
             elapsed < Duration::from_millis(2700),
-            "the floor stops the walk at the budget: {elapsed:?}"
+            "the walk ends at the total budget: {elapsed:?}"
         );
-        // F1 pinning: r1's send completed and its RECEIVE timed out, so
-        // it is marked; r2's SEND timed out inside its remainder, and a
-        // send timeout is an Injection failure — local, never marks
-        // (kills the mutant that reclassifies a send timeout as
-        // Timeout and marks).
-        assert!(
-            c.demux.is_marked_for_test(0),
-            "r1 receive-timeout marks the resolver"
+        // All three timed out on the SEND inside their share — a send
+        // timeout is an Injection failure: local, never marks.
+        for i in 0..3 {
+            assert!(
+                !c.demux.is_marked_for_test(i),
+                "a send timeout never marks resolver {i}"
+            );
+        }
+    }
+
+    /// Maya's floor-starvation cases: a healthy resolver ≥ 300 ms slow
+    /// behind two or more dead ones used to starve (the first dead one
+    /// ate the full window). With the budget split it answers.
+    #[allow(clippy::await_holding_lock)] // serializes the process-wide port registry across awaits
+    #[tokio::test]
+    async fn budget_split_saves_a_slow_healthy_resolver() {
+        let _hold = crate::tunnel_dns::TEST_PORT_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // (healthy latency, dead count) — Maya's failing cases.
+        for (healthy_ms, dead) in [(400u64, 2usize), (700, 2), (300, 3)] {
+            let healthy = Ipv4Addr::new(9, 9, 9, 9);
+            let mut resolvers: Vec<Ipv4Addr> =
+                (0..dead).map(|i| Ipv4Addr::new(8, 8, 8, i as u8)).collect();
+            resolvers.push(healthy);
+            let demux = Arc::new(DnsDemux::default());
+            let demux2 = Arc::clone(&demux);
+            let uplink: Uplink = Arc::new(move |packet: Vec<u8>| {
+                let demux = Arc::clone(&demux2);
+                Box::pin(async move {
+                    let (src, src_port, dst, _) = parse_udp4_tuple(&packet).unwrap();
+                    if dst == healthy {
+                        // The healthy resolver answers after its latency.
+                        tokio::time::sleep(Duration::from_millis(healthy_ms)).await;
+                        let payload = udp4_payload(&packet).unwrap().to_vec();
+                        let query = Message::from_bytes(&payload).unwrap();
+                        let mut reply =
+                            Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+                        for q in &query.queries {
+                            reply.add_query(q.clone());
+                        }
+                        reply.add_answer(Record::from_rdata(
+                            query.queries[0].name().clone(),
+                            60,
+                            RData::A(rdata::A(Ipv4Addr::new(93, 184, 216, 34))),
+                        ));
+                        let pkt =
+                            build_udp4_packet(dst, src, 53, src_port, &reply.to_vec().unwrap());
+                        assert!(demux.try_divert(&pkt));
+                    } else {
+                        // Dead: hang past any share, never reply.
+                        tokio::time::sleep(Duration::from_millis(3000)).await;
+                    }
+                    Ok(())
+                })
+            });
+            let c = TunnelDnsClient::new(
+                resolvers,
+                Arc::new(Mutex::new(Some(TUN))),
+                demux,
+                uplink,
+            )
+            .unwrap();
+            let t0 = Instant::now();
+            let out = c.lookup("example.com.", RecordType::A).await;
+            let elapsed = t0.elapsed();
+            assert!(
+                out.is_ok(),
+                "healthy@{healthy_ms}ms behind {dead} dead answers: {out:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(2600),
+                "inside the 2.5 s budget: {elapsed:?}"
+            );
+        }
+    }
+
+    /// #80 L1: a send parked on a full session uplink is CANCELLED when
+    /// the caller stops waiting — it never reaches the channel. Kills
+    /// the mutants that drop the `closed` select arm or the
+    /// closed-receiver skip in the production uplinks.
+    #[cfg(any(feature = "ios-direct-tun", feature = "macos-direct-tun"))]
+    #[tokio::test]
+    async fn parked_send_is_cancelled_when_the_caller_stops_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let ik = dir.path().join("identity.key");
+        rvpn_core::crypto::IdentityKey::generate().save(&ik).unwrap();
+        let bundle_path = dir.path().join("bundle.json");
+        let bundle = rvpn_core::crypto::X3DHResponder::new().get_public_bundle();
+        std::fs::write(&bundle_path, serde_json::to_string(&bundle).unwrap()).unwrap();
+        let config: crate::ffi::TunConfig = serde_json::from_value(serde_json::json!({
+            "serverAddress": "wss://127.0.0.1:443/tun",
+            "identityKeyPath": ik.to_string_lossy(),
+            "prekeyBundlePath": bundle_path.to_string_lossy(),
+        }))
+        .unwrap();
+        let handle = tokio::runtime::Handle::current();
+        let client = Arc::new(crate::ios_tun::IosTunClient::new(&config, handle.clone()).unwrap());
+        let sender = &client.default_session.from_swift_sender;
+        let cap = sender.max_capacity();
+        for _ in 0..cap {
+            sender.try_send(vec![1u8; 8]).unwrap();
+        }
+        assert_eq!(sender.capacity(), 0, "the uplink channel is full");
+
+        // Mid-flight cancel: the send parks on the full channel, the
+        // caller's deadline drops the receiver, and the parked send
+        // must never land.
+        let uplink = session_uplink(&client, handle.clone());
+        let parked = tokio::spawn(async move { uplink(vec![9u8; 8]).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        parked.abort();
+        let _ = parked.await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Drain one packet: the freed slot must stay free — the
+        // cancelled send did not take it.
+        client
+            .default_session
+            .from_swift_receiver
+            .lock()
+            .await
+            .try_recv()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            sender.capacity(),
+            1,
+            "the cancelled parked send never reached the uplink"
         );
-        assert!(
-            !c.demux.is_marked_for_test(1),
-            "a send timeout never marks the resolver"
+
+        // Closed-receiver skip: nobody is waiting from the start, so
+        // nothing is sent at all.
+        let uplink = session_uplink(&client, handle);
+        let fut = uplink(vec![7u8; 8]);
+        drop(fut);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            sender.capacity(),
+            1,
+            "a send nobody waits on is skipped entirely"
+        );
+    }
+
+    /// Android twin of the parked-send cancel pin (#80 L1): same
+    /// cancelled-wait-never-lands semantics through
+    /// android_session_uplink + send_dns_packet_to_server.
+    #[cfg(all(feature = "android-direct-tun", feature = "dns"))]
+    #[tokio::test]
+    async fn android_parked_send_is_cancelled_when_the_caller_stops_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let ik = dir.path().join("identity.key");
+        rvpn_core::crypto::IdentityKey::generate().save(&ik).unwrap();
+        let bundle_path = dir.path().join("bundle.json");
+        let bundle = rvpn_core::crypto::X3DHResponder::new().get_public_bundle();
+        std::fs::write(&bundle_path, serde_json::to_string(&bundle).unwrap()).unwrap();
+        let config: crate::ffi::TunConfig = serde_json::from_value(serde_json::json!({
+            "serverAddress": "wss://127.0.0.1:443/tun",
+            "identityKeyPath": ik.to_string_lossy(),
+            "prekeyBundlePath": bundle_path.to_string_lossy(),
+        }))
+        .unwrap();
+        let handle = tokio::runtime::Handle::current();
+        let client =
+            Arc::new(crate::android_tun::AndroidTunClient::new(&config, handle.clone()).unwrap());
+        // send_dns_packet_to_server fast-fails NotReady until the
+        // session has a tunnel IP.
+        client.default_session.on_default_virtual_ip("10.200.0.2");
+        let sender = &client.default_session.from_swift_sender;
+        let cap = sender.max_capacity();
+        for _ in 0..cap {
+            sender.try_send(vec![1u8; 8]).unwrap();
+        }
+        assert_eq!(sender.capacity(), 0, "the uplink channel is full");
+
+        let uplink = android_session_uplink(&client, handle);
+        let parked = tokio::spawn(async move { uplink(vec![9u8; 8]).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        parked.abort();
+        let _ = parked.await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client
+            .default_session
+            .from_swift_receiver
+            .lock()
+            .await
+            .try_recv()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            sender.capacity(),
+            1,
+            "the cancelled parked send never reached the uplink"
         );
     }
 

@@ -496,4 +496,30 @@ mod tests {
             "leftover tmp is tightened to 0600, got {mode:o}"
         );
     }
+
+    /// Maya's surviving-mutant pin: a symlink planted at the tmp path
+    /// must NOT be followed (O_NOFOLLOW) — the victim stays untouched
+    /// and the store is skipped.
+    #[cfg(unix)]
+    #[test]
+    fn saved_ip_tmp_symlink_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("identity.key");
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "untouched\n").unwrap();
+        let path = super::last_server_ip_path(&key);
+        let tmp = path.with_extension("last-server-ip.tmp");
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 4, 4));
+        super::store_last_server_ip(&key, "vpn.example.com", ip);
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "untouched\n",
+            "the symlink target is never written"
+        );
+        assert!(
+            std::fs::symlink_metadata(&tmp).unwrap().file_type().is_symlink(),
+            "the planted symlink is left in place"
+        );
+    }
 }
