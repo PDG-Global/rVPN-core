@@ -50,6 +50,7 @@ pub mod tun;
 pub mod unix;
 #[cfg(not(target_os = "android"))]
 pub mod tunnel;
+pub mod watchdog;
 pub mod websocket;
 #[cfg(not(target_os = "android"))]
 pub mod proxy_common;

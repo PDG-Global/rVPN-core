@@ -44,7 +44,7 @@ use crate::identity_verification::{
     mismatch_is_fatal, persist_known_hosts, verify_server_identity, KnownHosts, VerificationResult,
 };
 use crate::websocket::{
-    connect_websocket, split_websocket, Message, WebSocketReader, WebSocketTaskHandle,
+    connect_websocket, split_websocket_with_rtt, Message, WebSocketReader, WebSocketTaskHandle,
     WebSocketWriter,
 };
 use rvpn_tls::{ResumptionStore, TlsFingerprint};
@@ -81,6 +81,10 @@ pub struct VpnTunnel {
     /// tunnel is dropped, the handle's Drop signals the tasks to stop so the
     /// ping task cannot keep the dead tunnel's WebSocket alive forever.
     _ws_tasks: WebSocketTaskHandle,
+    /// Ping/pong RTT samples for the health watchdog (watchdog.rs). Fresh
+    /// per connection so a new session's windows never read the old one's
+    /// samples.
+    pub ping_rtt: std::sync::Arc<crate::watchdog::PingRttSlot>,
 }
 
 /// Some(hint) when `path` is not a TUN endpoint: in TUN mode the
@@ -190,8 +194,12 @@ impl VpnTunnel {
 
         info!("WebSocket connection established");
 
-        // Step 2: Split the WebSocket into reader and writer
-        let (mut ws_reader, ws_writer, ws_tasks) = split_websocket(ws_stream);
+        // Step 2: Split the WebSocket into reader and writer. This session
+        // gets a fresh RTT slot: the ping task stamps its pings and the
+        // reader records echo RTTs for the health watchdog.
+        let ping_rtt = std::sync::Arc::new(crate::watchdog::PingRttSlot::default());
+        let (mut ws_reader, ws_writer, ws_tasks) =
+            split_websocket_with_rtt(ws_stream, Some(std::sync::Arc::clone(&ping_rtt)));
 
         // Step 3: Perform X3DH handshake and initialize Double Ratchet
         let ratchet = Self::perform_handshake(
@@ -278,6 +286,7 @@ impl VpnTunnel {
             pushed_dns_servers: pushed_dns,
             internal_dns_servers: internal_dns,
             _ws_tasks: ws_tasks,
+            ping_rtt,
         };
 
         probe.success();

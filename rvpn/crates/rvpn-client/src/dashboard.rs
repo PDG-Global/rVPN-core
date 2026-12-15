@@ -174,6 +174,13 @@ pub struct DashboardState {
     pub handshakes_fail: AtomicU64,
     /// Cumulative tunnel reconnect attempts.
     pub reconnects: AtomicU64,
+    /// Health watchdog: bad evaluation windows observed.
+    pub watchdog_bad_windows: AtomicU64,
+    /// Health watchdog: cold reconnects forced (escalation step 1).
+    pub watchdog_cold_reconnects: AtomicU64,
+    /// Health watchdog: process-restart escalations (step 2; exits and
+    /// would-exits in log-only mode).
+    pub watchdog_exits: AtomicU64,
     /// Process start (unix seconds) for uptime.
     pub started_at: AtomicU64,
     /// 5 s sample ring (newest at the back).
@@ -201,6 +208,9 @@ impl DashboardState {
             handshakes_ok: AtomicU64::new(0),
             handshakes_fail: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
+            watchdog_bad_windows: AtomicU64::new(0),
+            watchdog_cold_reconnects: AtomicU64::new(0),
+            watchdog_exits: AtomicU64::new(0),
             started_at: AtomicU64::new(now_unix()),
             buckets: Mutex::new(VecDeque::with_capacity(BUCKET_CAP)),
             rtt_samples: Mutex::new(VecDeque::with_capacity(RTT_CAP)),
@@ -385,6 +395,24 @@ pub fn record_handshake_fail() {
 #[inline]
 pub fn record_reconnect() {
     with_state(|s| s.bump(&s.reconnects, 1));
+}
+
+/// Record a health-watchdog bad evaluation window.
+#[inline]
+pub fn record_watchdog_bad_window() {
+    with_state(|s| s.bump(&s.watchdog_bad_windows, 1));
+}
+
+/// Record a health-watchdog cold-reconnect escalation (step 1).
+#[inline]
+pub fn record_watchdog_cold_reconnect() {
+    with_state(|s| s.bump(&s.watchdog_cold_reconnects, 1));
+}
+
+/// Record a health-watchdog process-restart escalation (step 2).
+#[inline]
+pub fn record_watchdog_exit() {
+    with_state(|s| s.bump(&s.watchdog_exits, 1));
 }
 
 /// RAII handshake timer: records `record_handshake_fail` on drop unless

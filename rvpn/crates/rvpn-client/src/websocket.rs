@@ -226,6 +226,23 @@ pub fn split_websocket<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    split_websocket_with_rtt(ws_stream, None)
+}
+
+/// Like [`split_websocket`], but when `rtt_slot` is `Some` the ping task
+/// stamps each ping with its send time (8-byte big-endian unix millis as
+/// the ping payload) and the reader records each echo's RTT into the slot.
+/// The health watchdog (watchdog.rs) reads the slot to tell a
+/// connected-but-degraded tunnel apart from a healthy one. Connections that
+/// pass `None` (e.g. the DNS-proxy session) behave exactly as before:
+/// empty ping payloads, no RTT accounting.
+pub fn split_websocket_with_rtt<S>(
+    ws_stream: WebSocketStream<S>,
+    rtt_slot: Option<std::sync::Arc<crate::watchdog::PingRttSlot>>,
+) -> (WebSocketReader, WebSocketWriter, WebSocketTaskHandle)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     use futures::stream::StreamExt;
 
     let (mut write, mut read) = ws_stream.split();
@@ -262,6 +279,7 @@ where
     let ping_join = {
         let mut shutdown_rx = shutdown_tx.subscribe();
         let ping_sender = tx_to_ws.clone();
+        let rtt_slot = rtt_slot.clone();
         tokio::spawn(async move {
             let mut rng = rand::rngs::StdRng::from_entropy();
             // Random initial delay to avoid burst at connection start
@@ -276,7 +294,20 @@ where
                 // try_send on the bounded channel: a Full channel means the
                 // writer is backpressured by TCP — skip this ping (the next
                 // one in ~11s will get through) rather than block or break.
-                match ping_sender.try_send(Message::Ping(vec![])) {
+                // With an RTT slot the ping carries its send time so the
+                // reader can measure the echo RTT; without one, keep the
+                // historical empty payload.
+                let payload = match &rtt_slot {
+                    Some(_) => {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        now_ms.to_be_bytes().to_vec()
+                    }
+                    None => vec![],
+                };
+                match ping_sender.try_send(Message::Ping(payload)) {
                     Ok(()) => trace!("WebSocket ping sent"),
                     Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                         trace!("WebSocket channel full, skipping ping");
@@ -305,8 +336,21 @@ where
                 tokio::select! {
                     result = read.next() => match result {
                         Some(Ok(msg)) => {
-                            if let Message::Pong(_) = &msg {
+                            if let Message::Pong(payload) = &msg {
                                 trace!("WebSocket pong received");
+                                // An 8-byte payload is one of our
+                                // timestamped pings: record the echo RTT.
+                                if let (Some(slot), Ok(stamp)) = (
+                                    &rtt_slot,
+                                    <[u8; 8]>::try_from(payload.as_slice()),
+                                ) {
+                                    let sent_ms = u64::from_be_bytes(stamp);
+                                    let now_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as u64)
+                                        .unwrap_or(0);
+                                    slot.record(now_ms.saturating_sub(sent_ms), now_ms);
+                                }
                             }
                             if tx_to_app.send(msg).await.is_err() {
                                 tracing::debug!("WebSocket reader: channel receiver dropped, exiting");

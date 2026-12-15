@@ -38,6 +38,7 @@ mod stream_relay;
 mod tun;
 mod tunnel;
 mod tunnel_pool;
+mod watchdog;
 #[cfg(unix)]
 mod unix;
 mod websocket;
@@ -1056,6 +1057,13 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     // 1.3 ticket instead of paying a full handshake.
     let resumption_store = rvpn_tls::ResumptionStore::new();
 
+    // Health watchdog escalation flag: when set, the NEXT connect attempt
+    // skips the resumption store (full handshake). Resumption is the one
+    // piece of in-process state a normal reconnect carries over from the old
+    // session, so the watchdog's first escalation step is a reconnect that
+    // reuses nothing. Consumed (and cleared) by the connect call.
+    let force_cold_next = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
     // Set up signal handling for graceful shutdown
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -1108,6 +1116,13 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             reconnect_attempts + 1
         );
 
+        let resumption_arg = if force_cold_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            info!("Health watchdog requested a cold reconnect: skipping TLS resumption for this attempt");
+            None
+        } else {
+            Some(&resumption_store)
+        };
+
         let tunnel = match VpnTunnel::connect(
             &host,
             port,
@@ -1117,7 +1132,7 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             &config.identity_key_file,
             config.prekey_bundle.as_deref(),
             &config.server_identity,
-            Some(&resumption_store),
+            resumption_arg,
             dial_override,
         )
         .await
@@ -1729,6 +1744,28 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                     .to_string(),
             ),
         );
+        // Health watchdog (watchdog.rs): evaluates ping/pong RTT windows and
+        // escalates a connected-but-degraded tunnel — first a cold reconnect
+        // (returns Err here, routing through the normal reconnect path with
+        // the resumption store skipped), then evidence capture + a clean
+        // exit for the guardian, per [watchdog] config. Off => pending arm.
+        let health_wd = {
+            let slot = std::sync::Arc::clone(&tunnel.read().await.ping_rtt);
+            let wd_cfg = config.watchdog.clone();
+            let cold_flag = std::sync::Arc::clone(&force_cold_next);
+            async move {
+                match wd_cfg.enabled {
+                    crate::watchdog::WatchdogMode::Off => {
+                        std::future::pending::<anyhow::Result<()>>().await
+                    }
+                    _ => {
+                        crate::watchdog::HealthWatchdog::new(wd_cfg, slot, cold_flag)
+                            .run()
+                            .await
+                    }
+                }
+            }
+        };
         let run_result = tokio::select! {
             result = tun_device.run(tunnel, local_shutdown_rx) => {
                 Some(result)
@@ -1739,6 +1776,9 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
                 None
             }
             result = watchdog => {
+                Some(result)
+            }
+            result = health_wd => {
                 Some(result)
             }
         };

@@ -87,6 +87,12 @@ pub struct ClientConfig {
     #[serde(default)]
     pub dashboard: DashboardConfig,
 
+    /// Health watchdog: detects a connected-but-degraded tunnel and
+    /// escalates (cold reconnect, then evidence capture + guardian-assisted
+    /// restart). Default off; see watchdog.rs.
+    #[serde(default)]
+    pub watchdog: crate::watchdog::WatchdogConfig,
+
     /// TLS fingerprint configuration for DPI resistance
     /// Set to "chrome", "firefox", "safari", "ios", "android", "edge", or "none"
     #[serde(default = "default_tls_fingerprint")]
@@ -132,6 +138,7 @@ impl Default for ClientConfig {
             http_proxy: HttpProxyConfig::default(),
             dns_proxy: DnsProxyConfig::default(),
             dashboard: DashboardConfig::default(),
+            watchdog: crate::watchdog::WatchdogConfig::default(),
             tls_fingerprint: TlsFingerprint::default(),
             data_dir: default_data_dir(),
             extra_servers: Vec::new(),
