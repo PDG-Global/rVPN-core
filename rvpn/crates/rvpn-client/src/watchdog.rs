@@ -122,20 +122,86 @@ impl Default for WatchdogConfig {
     }
 }
 
+/// Escalation state shared across the per-connection watchdog instances of
+/// one process. THIS is what makes the ladder survive reconnects: main
+/// creates it once, outside the reconnect loop, and each new tunnel's
+/// HealthWatchdog gets a clone. Without it, step 1's reconnect would spawn a
+/// fresh instance at Ground and step 2 could never fire in enforce mode —
+/// the tunnel would flap through cold reconnects forever while the
+/// unattended self-heal never happened (review finding).
+///
+/// All times are on a tokio monotonic clock so paused-time tests control
+/// the grace period.
+#[derive(Debug)]
+pub struct WatchdogShared {
+    /// Set by step 1; main's connect call consumes it to skip the TLS
+    /// resumption store for the next attempt.
+    pub force_cold_next: AtomicBool,
+    epoch: tokio::time::Instant,
+    /// Millis since `epoch` when step 1 fired for the current flap
+    /// (u64::MAX = no cold reconnect fired / flap closed).
+    cold_fired_ms: AtomicU64,
+}
+
+impl Default for WatchdogShared {
+    fn default() -> Self {
+        Self {
+            force_cold_next: AtomicBool::new(false),
+            epoch: tokio::time::Instant::now(),
+            cold_fired_ms: AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
+impl WatchdogShared {
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    fn mark_cold_fired(&self) {
+        self.cold_fired_ms.store(self.now_ms(), Ordering::SeqCst);
+    }
+
+    /// Millis since step 1 fired for this flap, if it has.
+    fn cold_fired_age_ms(&self) -> Option<u64> {
+        let t = self.cold_fired_ms.load(Ordering::SeqCst);
+        (t != u64::MAX).then(|| self.now_ms().saturating_sub(t))
+    }
+
+    /// Close the flap: a healthy window (or a completed step 2) resets the
+    /// ladder so a LATER flap escalates from step 1 again.
+    fn reset_flap(&self) {
+        self.cold_fired_ms.store(u64::MAX, Ordering::SeqCst);
+    }
+}
+
+/// What step 2 does after the capture: defaults to a real process exit;
+/// tests substitute a recorder (a genuine exit would kill the harness).
+type ExitHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+fn process_exit_hook() -> ExitHook {
+    std::sync::Arc::new(|| {
+        // Exit 70 (EX_SOFTWARE): distinct from panic and from signal deaths
+        // so the keeper/logs can tell a watchdog self-heal from a crash.
+        std::process::exit(70);
+    })
+}
+
 /// Shared ping-RTT sample slot, one per WebSocket connection. Written by the
 /// WS ping/reader tasks (websocket.rs), read by the watchdog. A fresh slot
 /// per connection keeps stale samples from the previous session out of the
 /// new one's windows.
 ///
 /// All times are milliseconds on a MONOTONIC clock anchored at slot
-/// creation (`Instant`), never the wall clock: a backwards NTP step must not
+/// creation (a tokio `Instant`, so paused-time tests control it), never the
+/// wall clock: a backwards NTP step must not
 /// be able to turn a stale or slow sample into a fresh ~0 ms one and fake
 /// health during exactly the degradation this watchdog exists to catch.
 /// The stamp travels in the ping payload, so it is opaque millis on this
 /// slot's own epoch — only `record_echo` interprets it, same process.
 #[derive(Debug)]
 pub struct PingRttSlot {
-    epoch: std::time::Instant,
+    epoch: tokio::time::Instant,
     /// Latest measured ping RTT in milliseconds (0 = no sample yet).
     rtt_ms: AtomicU64,
     /// Millis since `epoch` when `rtt_ms` was last updated
@@ -149,7 +215,7 @@ pub struct PingRttSlot {
 impl Default for PingRttSlot {
     fn default() -> Self {
         Self {
-            epoch: std::time::Instant::now(),
+            epoch: tokio::time::Instant::now(),
             rtt_ms: AtomicU64::new(0),
             updated_ms: AtomicU64::new(u64::MAX),
             samples: AtomicU64::new(0),
@@ -223,35 +289,37 @@ fn evaluate_window(
     WindowVerdict::Good
 }
 
-/// Escalation ladder position for the current flap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ladder {
-    /// Nothing escalated yet for this flap.
-    Ground,
-    /// Step 1 (cold reconnect) fired; counting grace windows.
-    ColdFired { since_window: u64 },
-}
-
 /// The health watchdog future. Spawned per established tunnel; returns
 /// Err(()) when the run loop should tear the tunnel down and reconnect
 /// (escalation step 1). Step 2 (capture + exit) never returns.
+///
+/// The ladder position lives in `shared` (WatchdogShared), NOT in this
+/// struct: step 1 ends this instance (the Err routes through the normal
+/// reconnect path) and main spawns a fresh instance for the next tunnel,
+/// so per-instance state would reset the ladder on every reconnect and
+/// step 2 could never fire.
 pub struct HealthWatchdog {
     cfg: WatchdogConfig,
     slot: Arc<PingRttSlot>,
-    force_cold_next: Arc<AtomicBool>,
+    shared: Arc<WatchdogShared>,
+    exit: ExitHook,
 }
 
 impl HealthWatchdog {
-    pub fn new(
-        cfg: WatchdogConfig,
-        slot: Arc<PingRttSlot>,
-        force_cold_next: Arc<AtomicBool>,
-    ) -> Self {
+    pub fn new(cfg: WatchdogConfig, slot: Arc<PingRttSlot>, shared: Arc<WatchdogShared>) -> Self {
         Self {
             cfg,
             slot,
-            force_cold_next,
+            shared,
+            exit: process_exit_hook(),
         }
+    }
+
+    /// Test hook: observe step-2 exits instead of terminating the process.
+    #[cfg(test)]
+    fn with_exit(mut self, exit: ExitHook) -> Self {
+        self.exit = exit;
+        self
     }
 
     pub async fn run(self) -> anyhow::Result<()> {
@@ -259,13 +327,11 @@ impl HealthWatchdog {
         let mut interval = tokio::time::interval(window);
         interval.tick().await; // skip immediate tick
         let mut bad_windows: u32 = 0;
-        let mut window_index: u64 = 0;
-        let mut ladder = Ladder::Ground;
         let log_only = self.cfg.enabled == WatchdogMode::LogOnly;
+        let grace_ms = self.cfg.grace_windows as u64 * self.cfg.window_secs * 1000;
 
         loop {
             interval.tick().await;
-            window_index += 1;
             let (has_sample, rtt_ms, age_ms) = self.slot.snapshot();
             match evaluate_window(&self.cfg, has_sample, rtt_ms, age_ms) {
                 WindowVerdict::Good => {
@@ -276,11 +342,12 @@ impl HealthWatchdog {
                         );
                     }
                     bad_windows = 0;
-                    // A healthy window after a cold reconnect closes the flap:
-                    // the ladder resets so a LATER flap escalates afresh.
-                    if ladder != Ladder::Ground {
+                    // A healthy window closes the flap in the SHARED ladder:
+                    // the next instance starts from Ground, so a later flap
+                    // escalates from step 1 again.
+                    if self.shared.cold_fired_age_ms().is_some() {
                         info!("Health watchdog: tunnel healthy, escalation ladder reset");
-                        ladder = Ladder::Ground;
+                        self.shared.reset_flap();
                     }
                 }
                 WindowVerdict::Silent => {
@@ -305,12 +372,13 @@ impl HealthWatchdog {
                 continue;
             }
 
-            match ladder {
-                Ladder::Ground => {
-                    // Step 1: cold reconnect. The next connect attempt skips
-                    // the TLS resumption store — reconnects otherwise resume,
-                    // and resumption is the one in-process state a normal
-                    // reconnect carries over.
+            match self.shared.cold_fired_age_ms() {
+                // Step 1: cold reconnect. The next connect attempt skips the
+                // TLS resumption store — reconnects otherwise resume, and
+                // resumption is the one in-process state a normal reconnect
+                // carries over. The Err ends THIS instance; the flap state
+                // survives in `shared` for the next tunnel's instance.
+                None => {
                     dashboard::record_watchdog_cold_reconnect();
                     warn!(
                         "Health watchdog: sustained degradation ({} consecutive bad windows) — \
@@ -322,29 +390,26 @@ impl HealthWatchdog {
                             ""
                         }
                     );
-                    ladder = Ladder::ColdFired {
-                        since_window: window_index,
-                    };
+                    self.shared.mark_cold_fired();
                     bad_windows = 0;
                     if !log_only {
-                        self.force_cold_next.store(true, Ordering::SeqCst);
+                        self.shared.force_cold_next.store(true, Ordering::SeqCst);
                         return Err(anyhow::anyhow!(
                             "health watchdog: sustained degradation, forcing cold reconnect"
                         ));
                     }
                 }
-                Ladder::ColdFired { since_window }
-                    if window_index.saturating_sub(since_window)
-                        >= self.cfg.grace_windows as u64 =>
-                {
-                    // Step 2: capture evidence, then (enforce + guardian only)
-                    // clean exit — the init-script keeper applies the proven
-                    // cure (process restart) without a human being awake.
+                // Step 2: still degraded after the grace period — capture
+                // evidence, then (enforce + guardian only) clean exit; the
+                // init-script keeper applies the proven cure (process
+                // restart) without a human being awake. Within the grace
+                // period: keep counting, don't re-fire step 1.
+                Some(age_ms) if age_ms >= grace_ms => {
                     dashboard::record_watchdog_exit();
                     warn!(
-                        "Health watchdog: still degraded {} windows after cold reconnect — \
+                        "Health watchdog: still degraded {}s after cold reconnect — \
                          running capture and escalating to process restart{}",
-                        window_index - since_window,
+                        age_ms / 1000,
                         if log_only || !self.cfg.guardian_expected {
                             " [log-only: NOT exiting]"
                         } else {
@@ -366,10 +431,7 @@ impl HealthWatchdog {
                             warn!(
                                 "Health watchdog: clean exit for guardian relaunch (guardian_expected=true)"
                             );
-                            // Exit 70 (EX_SOFTWARE): distinct from panic and
-                            // from signal deaths so the keeper/logs can tell
-                            // a watchdog self-heal apart from a crash.
-                            std::process::exit(70);
+                            (self.exit)();
                         }
                         warn!(
                             "Health watchdog: enforce mode but guardian_expected=false — \
@@ -377,8 +439,8 @@ impl HealthWatchdog {
                              Treating this escalation as log-only."
                         );
                     }
-                    // Reset the ladder so we don't re-fire every window.
-                    ladder = Ladder::Ground;
+                    // Close the flap so a later flap escalates from step 1.
+                    self.shared.reset_flap();
                     bad_windows = 0;
                 }
                 _ => {}
@@ -491,6 +553,150 @@ mod tests {
         assert!(has);
         assert_eq!(rtt, 0);
         assert!(age < 1000);
+    }
+
+    /// Paused-time advance only fires timers; the woken watchdog task still
+    /// needs polling. Yield a few times so each window's verdict lands
+    /// before the next assertion.
+    async fn settle() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Small windows/grace so the paused-time ladder tests stay readable.
+    /// window_secs floor in run() is 5, so 5 is the minimum meaningful here.
+    fn ladder_cfg(fail_windows: u32, grace_windows: u32, mode: WatchdogMode) -> WatchdogConfig {
+        WatchdogConfig {
+            enabled: mode,
+            rtt_threshold_ms: 800,
+            window_secs: 5,
+            fail_windows,
+            grace_windows,
+            capture_script: None,
+            guardian_expected: true,
+        }
+    }
+
+    /// The review-finding regression test: the ladder must survive the
+    /// per-connection instance dying at step 1. Instance 1 fires step 1
+    /// (Err + force_cold); instance 2 — a fresh watchdog on the SAME shared
+    /// state, as main spawns after the reconnect — must reach step 2 once
+    /// the grace period has passed and windows stay bad.
+    #[tokio::test(start_paused = true)]
+    async fn ladder_survives_reconnect_enforce_reaches_step2() {
+        let cfg = ladder_cfg(2, 2, WatchdogMode::Enforce);
+        let shared = Arc::new(WatchdogShared::default());
+        let exits = Arc::new(AtomicU64::new(0));
+        let exits_hook = Arc::clone(&exits);
+        let hook: ExitHook = std::sync::Arc::new(move || {
+            exits_hook.fetch_add(1, Ordering::SeqCst);
+        });
+
+        // Instance 1: no pong samples ever -> every window is Silent (bad).
+        let wd1 = HealthWatchdog::new(
+            cfg.clone(),
+            Arc::new(PingRttSlot::default()),
+            Arc::clone(&shared),
+        )
+        .with_exit(std::sync::Arc::clone(&hook));
+        let h1 = tokio::spawn(wd1.run());
+        // Two 5s windows -> step 1.
+        tokio::time::advance(Duration::from_secs(11)).await;
+        settle().await;
+        let r1 = h1.await.expect("instance 1 task panicked");
+        assert!(r1.is_err(), "step 1 must end instance 1 with Err");
+        assert!(
+            shared.force_cold_next.load(Ordering::SeqCst),
+            "step 1 must arm the cold-handshake flag"
+        );
+        assert!(shared.cold_fired_age_ms().is_some());
+        assert_eq!(exits.load(Ordering::SeqCst), 0, "no exit before step 2");
+
+        // Simulate main: consume the flag, reconnect, spawn instance 2 with
+        // a fresh slot (still silent — the reconnect did not cure it).
+        shared.force_cold_next.store(false, Ordering::SeqCst);
+        let wd2 = HealthWatchdog::new(
+            cfg.clone(),
+            Arc::new(PingRttSlot::default()),
+            Arc::clone(&shared),
+        )
+        .with_exit(hook);
+        let h2 = tokio::spawn(wd2.run());
+        // Let instance 2 start before the clock moves (its first poll
+        // builds the interval); then run out grace + two more windows.
+        settle().await;
+        tokio::time::advance(Duration::from_secs(20)).await;
+        settle().await;
+        assert_eq!(
+            exits.load(Ordering::SeqCst),
+            1,
+            "step 2 (guardian exit) must fire in a LATER instance once grace passed"
+        );
+        // After step 2 the hook returns and the loop continues (in
+        // production the process is gone): leftover burst windows may
+        // legitimately re-fire step 1 and end the task with Err. Either
+        // outcome is fine — abort whatever is left.
+        h2.abort();
+    }
+
+    /// Step 2 must NOT fire inside the grace period, even when the fresh
+    /// instance has already hit fail_windows.
+    #[tokio::test(start_paused = true)]
+    async fn step2_waits_for_grace() {
+        let cfg = ladder_cfg(1, 3, WatchdogMode::Enforce); // grace = 15s
+        let shared = Arc::new(WatchdogShared::default());
+        let exits = Arc::new(AtomicU64::new(0));
+        let exits_hook = Arc::clone(&exits);
+        let hook: ExitHook = std::sync::Arc::new(move || {
+            exits_hook.fetch_add(1, Ordering::SeqCst);
+        });
+
+        shared.mark_cold_fired(); // step 1 happened in a previous instance
+        let wd = HealthWatchdog::new(
+            cfg.clone(),
+            Arc::new(PingRttSlot::default()),
+            Arc::clone(&shared),
+        )
+        .with_exit(hook);
+        let h = tokio::spawn(wd.run());
+        // One bad window at t=5s: fail_windows reached but age 5s < 15s grace.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        settle().await;
+        assert_eq!(exits.load(Ordering::SeqCst), 0, "step 2 inside grace");
+        // Next window at t=10s: age 10s still < 15s.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        settle().await;
+        assert_eq!(exits.load(Ordering::SeqCst), 0, "step 2 still inside grace");
+        // Window at t=15s: age 15s >= grace -> fires.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        settle().await;
+        assert_eq!(exits.load(Ordering::SeqCst), 1, "step 2 after grace");
+        h.abort();
+    }
+
+    /// A healthy window closes the flap in the shared ladder, so the next
+    /// flap escalates from step 1 again (not straight to step 2).
+    #[tokio::test(start_paused = true)]
+    async fn good_window_resets_shared_flap() {
+        let cfg = ladder_cfg(2, 2, WatchdogMode::Enforce);
+        let shared = Arc::new(WatchdogShared::default());
+        shared.mark_cold_fired();
+        let slot = Arc::new(PingRttSlot::default());
+        let wd = HealthWatchdog::new(cfg.clone(), Arc::clone(&slot), Arc::clone(&shared))
+            .with_exit(std::sync::Arc::new(|| panic!("no exit on a healthy flap")));
+        let h = tokio::spawn(wd.run());
+        settle().await;
+        // A fast sample 3s in: the next window (t=5s) sees age 2s -> Good.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        slot.record_echo(slot.stamp());
+        tokio::time::advance(Duration::from_secs(3)).await;
+        settle().await;
+        assert!(
+            shared.cold_fired_age_ms().is_none(),
+            "good window must reset the shared flap"
+        );
+        h.abort();
     }
 
     #[test]

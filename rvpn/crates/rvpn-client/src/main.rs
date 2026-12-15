@@ -1057,12 +1057,11 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
     // 1.3 ticket instead of paying a full handshake.
     let resumption_store = rvpn_tls::ResumptionStore::new();
 
-    // Health watchdog escalation flag: when set, the NEXT connect attempt
-    // skips the resumption store (full handshake). Resumption is the one
-    // piece of in-process state a normal reconnect carries over from the old
-    // session, so the watchdog's first escalation step is a reconnect that
-    // reuses nothing. Consumed (and cleared) by the connect call.
-    let force_cold_next = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Health watchdog shared escalation state: created ONCE, outside the
+    // reconnect loop, so the ladder (force_cold_next for step 1; the
+    // cold-fired timestamp gating step 2) survives the per-connection
+    // watchdog instances that each established tunnel spawns.
+    let watchdog_shared = std::sync::Arc::new(crate::watchdog::WatchdogShared::default());
 
     // Set up signal handling for graceful shutdown
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
@@ -1116,7 +1115,10 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
             reconnect_attempts + 1
         );
 
-        let resumption_arg = if force_cold_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let resumption_arg = if watchdog_shared
+            .force_cold_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
             info!("Health watchdog requested a cold reconnect: skipping TLS resumption for this attempt");
             None
         } else {
@@ -1752,14 +1754,14 @@ async fn run_tun(config: ClientConfig) -> Result<()> {
         let health_wd = {
             let slot = std::sync::Arc::clone(&tunnel.read().await.ping_rtt);
             let wd_cfg = config.watchdog.clone();
-            let cold_flag = std::sync::Arc::clone(&force_cold_next);
+            let wd_shared = std::sync::Arc::clone(&watchdog_shared);
             async move {
                 match wd_cfg.enabled {
                     crate::watchdog::WatchdogMode::Off => {
                         std::future::pending::<anyhow::Result<()>>().await
                     }
                     _ => {
-                        crate::watchdog::HealthWatchdog::new(wd_cfg, slot, cold_flag)
+                        crate::watchdog::HealthWatchdog::new(wd_cfg, slot, wd_shared)
                             .run()
                             .await
                     }

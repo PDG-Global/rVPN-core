@@ -230,8 +230,9 @@ where
 }
 
 /// Like [`split_websocket`], but when `rtt_slot` is `Some` the ping task
-/// stamps each ping with its send time (8-byte big-endian unix millis as
-/// the ping payload) and the reader records each echo's RTT into the slot.
+/// stamps each ping with its send time (8-byte big-endian millis on the
+/// slot's own monotonic epoch as the ping payload — opaque outside this
+/// process) and the reader records each echo's RTT into the slot.
 /// The health watchdog (watchdog.rs) reads the slot to tell a
 /// connected-but-degraded tunnel apart from a healthy one. Connections that
 /// pass `None` (e.g. the DNS-proxy session) behave exactly as before:
