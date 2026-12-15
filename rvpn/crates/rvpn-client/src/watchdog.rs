@@ -1,43 +1,58 @@
-// SPDX-License-Identifier: BSD-2-Clause
-// Copyright (c) 2026 Nate (\@Nathan)
+// Copyright (C) 2024-2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// Health watchdog (degradation detection + self-healing escalation).
+// This file is part of rVPN.
 //
-// This is NOT the route watchdog (unix::routes::watchdog / windows routes
-// watchdog), which re-verifies routing invariants every 2 s. This watchdog
-// answers a different question: is the ESTABLISHED tunnel actually moving
-// traffic well? It exists because of the appliance incident class where a
-// tunnel stayed "connected" — keepalives flowed, no error was logged — while
-// lookups through it degraded from ~80 ms to 200–800 ms and only a process
-// restart cured it (a plain reconnect did not).
+// rVPN is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
 //
-// Probe: the WebSocket ping task already pings every 8–14 s; when a
-// PingRttSlot is attached, pings carry an 8-byte millisecond timestamp and
-// the reader records the echo RTT into the slot. The watchdog evaluates one
-// window (default 60 s) at a time:
+// rVPN is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
 //
-//   - no fresh pong sample within the window      -> bad window (tunnel silent)
-//   - latest pong RTT above the threshold         -> bad window
-//
-// `fail_windows` CONSECUTIVE bad windows escalate, in two steps:
-//
-//   1. Force a cold reconnect: set `force_cold_next` (main's connect call
-//      then skips the TLS resumption store for the next attempt — the one
-//      piece of in-process state a normal reconnect reuses) and return Err,
-//      which routes through the same reconnect path as any tunnel error.
-//   2. Still degraded `grace_windows` after step 1: run the capture script
-//      (if configured and present) so the self-heal event arrives with an
-//      evidence bundle, then — ONLY in `enforce` mode AND with
-//      `guardian_expected = true` — exit the process cleanly. The appliance's
-//      init-script keeper relaunches the client, applying the one cure the
-//      incident evidence proves. Without a guardian this degrades to
-//      log-only: an unattended exit would take the tunnel down permanently.
-//
-// Default mode is `off`; `log-only` evaluates and reports every step without
-// touching the tunnel. Modes are parse-checked at load.
-//
-// All counters land on the dashboard stats and every escalation logs at
-// WARN, so appliance syslog (logread) sees it.
+// You should have received a copy of the GNU Affero General Public License
+// along with rVPN.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Health watchdog (degradation detection + self-healing escalation).
+//!
+//! This is NOT the route watchdog (unix::routes::watchdog / windows routes
+//! watchdog), which re-verifies routing invariants every 2 s. This watchdog
+//! answers a different question: is the ESTABLISHED tunnel actually moving
+//! traffic well? It exists because of the appliance incident class where a
+//! tunnel stayed "connected" — keepalives flowed, no error was logged — while
+//! lookups through it degraded from ~80 ms to 200–800 ms and only a process
+//! restart cured it (a plain reconnect did not).
+//!
+//! Probe: the WebSocket ping task already pings every 8–14 s; when a
+//! PingRttSlot is attached, pings carry an 8-byte millisecond timestamp and
+//! the reader records the echo RTT into the slot. The watchdog evaluates one
+//! window (default 60 s) at a time:
+//!
+//!   - no fresh pong sample within the window      -> bad window (tunnel silent)
+//!   - latest pong RTT above the threshold         -> bad window
+//!
+//! `fail_windows` CONSECUTIVE bad windows escalate, in two steps:
+//!
+//!   1. Force a cold reconnect: set `force_cold_next` (main's connect call
+//!      then skips the TLS resumption store for the next attempt — the one
+//!      piece of in-process state a normal reconnect reuses) and return Err,
+//!      which routes through the same reconnect path as any tunnel error.
+//!   2. Still degraded `grace_windows` after step 1: run the capture script
+//!      (if configured and present) so the self-heal event arrives with an
+//!      evidence bundle, then — ONLY in `enforce` mode AND with
+//!      `guardian_expected = true` — exit the process cleanly. The appliance's
+//!      init-script keeper relaunches the client, applying the one cure the
+//!      incident evidence proves. Without a guardian this degrades to
+//!      log-only: an unattended exit would take the tunnel down permanently.
+//!
+//! Default mode is `off`; `log-only` evaluates and reports every step without
+//! touching the tunnel. Modes are parse-checked at load.
+//!
+//! All counters land on the dashboard stats and every escalation logs at
+//! WARN, so appliance syslog (logread) sees it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -111,32 +126,68 @@ impl Default for WatchdogConfig {
 /// WS ping/reader tasks (websocket.rs), read by the watchdog. A fresh slot
 /// per connection keeps stale samples from the previous session out of the
 /// new one's windows.
-#[derive(Debug, Default)]
+///
+/// All times are milliseconds on a MONOTONIC clock anchored at slot
+/// creation (`Instant`), never the wall clock: a backwards NTP step must not
+/// be able to turn a stale or slow sample into a fresh ~0 ms one and fake
+/// health during exactly the degradation this watchdog exists to catch.
+/// The stamp travels in the ping payload, so it is opaque millis on this
+/// slot's own epoch — only `record_echo` interprets it, same process.
+#[derive(Debug)]
 pub struct PingRttSlot {
+    epoch: std::time::Instant,
     /// Latest measured ping RTT in milliseconds (0 = no sample yet).
-    pub rtt_ms: AtomicU64,
-    /// Wall-clock unix millis when `rtt_ms` was last updated.
-    pub updated_unix_ms: AtomicU64,
+    rtt_ms: AtomicU64,
+    /// Millis since `epoch` when `rtt_ms` was last updated
+    /// (u64::MAX = no sample yet; 0 is a legal value — a sample can land in
+    /// the slot's first millisecond).
+    updated_ms: AtomicU64,
     /// Total pong samples recorded on this connection.
-    pub samples: AtomicU64,
+    samples: AtomicU64,
 }
 
-impl PingRttSlot {
-    /// Record one pong echo. Called from the WS reader task.
-    pub fn record(&self, rtt_ms: u64, now_unix_ms: u64) {
-        self.rtt_ms.store(rtt_ms, Ordering::Relaxed);
-        self.updated_unix_ms.store(now_unix_ms, Ordering::Relaxed);
-        self.samples.fetch_add(1, Ordering::Relaxed);
+impl Default for PingRttSlot {
+    fn default() -> Self {
+        Self {
+            epoch: std::time::Instant::now(),
+            rtt_ms: AtomicU64::new(0),
+            updated_ms: AtomicU64::new(u64::MAX),
+            samples: AtomicU64::new(0),
+        }
     }
 }
 
-/// Current unix time in milliseconds (0 on clock failure — treated as
-/// "very stale" by the staleness check, which is the safe direction).
-fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+impl PingRttSlot {
+    fn elapsed_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Stamp for the ping payload (millis on this slot's monotonic epoch).
+    pub fn stamp(&self) -> u64 {
+        self.elapsed_ms()
+    }
+
+    /// Record one pong echo carrying `stamp`. Called from the WS reader task.
+    pub fn record_echo(&self, stamp: u64) {
+        let now = self.elapsed_ms();
+        self.rtt_ms
+            .store(now.saturating_sub(stamp), Ordering::Relaxed);
+        self.updated_ms.store(now, Ordering::Relaxed);
+        self.samples.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// (has_sample, latest RTT ms, sample age ms) for one evaluation.
+    fn snapshot(&self) -> (bool, u64, u64) {
+        let updated = self.updated_ms.load(Ordering::Relaxed);
+        if updated == u64::MAX {
+            return (false, 0, 0);
+        }
+        (
+            true,
+            self.rtt_ms.load(Ordering::Relaxed),
+            self.elapsed_ms().saturating_sub(updated),
+        )
+    }
 }
 
 /// One window's verdict, factored out for tests.
@@ -150,19 +201,24 @@ enum WindowVerdict {
     Slow(u64),
 }
 
-fn evaluate_window(slot: &PingRttSlot, cfg: &WatchdogConfig, now_ms: u64) -> WindowVerdict {
-    let updated = slot.updated_unix_ms.load(Ordering::Relaxed);
-    if updated == 0 {
+/// Pure window evaluation: `has_sample`/`rtt_ms`/`sample_age_ms` come from
+/// [`PingRttSlot::snapshot`]. A sample older than one window means pings are
+/// not being answered (or the ping task stopped) — the tunnel is not
+/// demonstrably alive.
+fn evaluate_window(
+    cfg: &WatchdogConfig,
+    has_sample: bool,
+    rtt_ms: u64,
+    sample_age_ms: u64,
+) -> WindowVerdict {
+    if !has_sample {
         return WindowVerdict::Silent;
     }
-    // A sample older than one window means pings are not being answered
-    // (or the ping task stopped) — the tunnel is not demonstrably alive.
-    if now_ms.saturating_sub(updated) > cfg.window_secs * 1000 {
+    if sample_age_ms > cfg.window_secs * 1000 {
         return WindowVerdict::Silent;
     }
-    let rtt = slot.rtt_ms.load(Ordering::Relaxed);
-    if rtt > cfg.rtt_threshold_ms {
-        return WindowVerdict::Slow(rtt);
+    if rtt_ms > cfg.rtt_threshold_ms {
+        return WindowVerdict::Slow(rtt_ms);
     }
     WindowVerdict::Good
 }
@@ -210,8 +266,8 @@ impl HealthWatchdog {
         loop {
             interval.tick().await;
             window_index += 1;
-            let now = now_unix_ms();
-            match evaluate_window(&self.slot, &self.cfg, now) {
+            let (has_sample, rtt_ms, age_ms) = self.slot.snapshot();
+            match evaluate_window(&self.cfg, has_sample, rtt_ms, age_ms) {
                 WindowVerdict::Good => {
                     if bad_windows > 0 {
                         info!(
@@ -295,7 +351,16 @@ impl HealthWatchdog {
                             ""
                         }
                     );
-                    run_capture_script(self.cfg.capture_script.as_deref()).await;
+                    // Log-only never runs the capture either: the mode's
+                    // contract is "report, don't touch".
+                    if log_only {
+                        info!(
+                            "Health watchdog: [log-only] would run capture script {:?}",
+                            self.cfg.capture_script
+                        );
+                    } else {
+                        run_capture_script(self.cfg.capture_script.as_deref()).await;
+                    }
                     if !log_only && self.cfg.enabled == WatchdogMode::Enforce {
                         if self.cfg.guardian_expected {
                             warn!(
@@ -372,52 +437,60 @@ mod tests {
 
     #[test]
     fn no_sample_is_silent() {
-        let slot = PingRttSlot::default();
-        assert_eq!(
-            evaluate_window(&slot, &cfg(), 100_000),
-            WindowVerdict::Silent
-        );
+        assert_eq!(evaluate_window(&cfg(), false, 0, 0), WindowVerdict::Silent);
     }
 
     #[test]
     fn stale_sample_is_silent() {
-        let slot = PingRttSlot::default();
         // Sample from 2 windows ago.
-        slot.record(50, 100_000);
         assert_eq!(
-            evaluate_window(&slot, &cfg(), 100_000 + 2 * 60_000 + 1),
+            evaluate_window(&cfg(), true, 50, 2 * 60_000 + 1),
             WindowVerdict::Silent
         );
     }
 
     #[test]
     fn fresh_fast_sample_is_good() {
-        let slot = PingRttSlot::default();
-        slot.record(80, 100_000);
         assert_eq!(
-            evaluate_window(&slot, &cfg(), 100_000 + 30_000),
+            evaluate_window(&cfg(), true, 80, 30_000),
             WindowVerdict::Good
         );
     }
 
     #[test]
     fn fresh_slow_sample_is_bad() {
-        let slot = PingRttSlot::default();
-        slot.record(900, 100_000);
         assert_eq!(
-            evaluate_window(&slot, &cfg(), 100_000 + 10_000),
+            evaluate_window(&cfg(), true, 900, 10_000),
             WindowVerdict::Slow(900)
         );
     }
 
     #[test]
     fn threshold_boundary_is_good() {
-        let slot = PingRttSlot::default();
-        slot.record(800, 100_000); // exactly at threshold: not "above"
+        // Exactly at threshold: not "above".
         assert_eq!(
-            evaluate_window(&slot, &cfg(), 100_000 + 10_000),
+            evaluate_window(&cfg(), true, 800, 10_000),
             WindowVerdict::Good
         );
+    }
+
+    #[test]
+    fn slot_stamp_echo_roundtrip_monotonic() {
+        let slot = PingRttSlot::default();
+        let stamp = slot.stamp();
+        slot.record_echo(stamp);
+        let (has, rtt, age) = slot.snapshot();
+        assert!(has);
+        assert!(rtt < 1000, "echo of own stamp should be ~0 ms, got {}", rtt);
+        assert!(age < 1000, "fresh sample should be ~0 ms old, got {}", age);
+        // A stamp from "the future" (corrupt/foreign payload) must not
+        // underflow: saturating subtraction yields 0, and the sample reads
+        // as fresh — never as a fake-old one.
+        slot.record_echo(slot.stamp() + 60_000);
+        let (has, rtt, age) = slot.snapshot();
+        assert!(has);
+        assert_eq!(rtt, 0);
+        assert!(age < 1000);
     }
 
     #[test]

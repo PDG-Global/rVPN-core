@@ -294,17 +294,12 @@ where
                 // try_send on the bounded channel: a Full channel means the
                 // writer is backpressured by TCP — skip this ping (the next
                 // one in ~11s will get through) rather than block or break.
-                // With an RTT slot the ping carries its send time so the
-                // reader can measure the echo RTT; without one, keep the
-                // historical empty payload.
+                // With an RTT slot the ping carries a monotonic timestamp
+                // (the slot's own epoch — opaque millis, only meaningful to
+                // this process) so the reader can measure the echo RTT;
+                // without one, keep the historical empty payload.
                 let payload = match &rtt_slot {
-                    Some(_) => {
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        now_ms.to_be_bytes().to_vec()
-                    }
+                    Some(slot) => slot.stamp().to_be_bytes().to_vec(),
                     None => vec![],
                 };
                 match ping_sender.try_send(Message::Ping(payload)) {
@@ -344,12 +339,7 @@ where
                                     &rtt_slot,
                                     <[u8; 8]>::try_from(payload.as_slice()),
                                 ) {
-                                    let sent_ms = u64::from_be_bytes(stamp);
-                                    let now_ms = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_millis() as u64)
-                                        .unwrap_or(0);
-                                    slot.record(now_ms.saturating_sub(sent_ms), now_ms);
+                                    slot.record_echo(u64::from_be_bytes(stamp));
                                 }
                             }
                             if tx_to_app.send(msg).await.is_err() {
