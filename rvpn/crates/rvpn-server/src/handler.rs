@@ -40,7 +40,9 @@ use tokio_tungstenite::{accept_async, tungstenite::protocol::Message};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::config::{ServerConfig, TunNetworkConfig};
-use crate::egress::{client_destination_permitted, in_tun_pool, is_blocked_egress, is_blocked_special_address};
+use crate::egress::{
+    client_destination_permitted, in_tun_pool, is_blocked_egress, is_blocked_special_address,
+};
 use crate::TunWriter;
 use rvpn_core::crypto::ratchet::RatchetMessage;
 use rvpn_core::crypto::{DoubleRatchet, X3DHPublicBundle, X3DHResponder};
@@ -1835,6 +1837,11 @@ where
         // 2. In TUN mode: allocate IP and send VirtualIp after X3DH
         //    Do this BEFORE splitting the WebSocket so we can send directly
         let mut allocated_ip_for_tun: Option<std::net::IpAddr> = None;
+        // Random per-session tag for the INFO-level lifecycle lines
+        // (up/down + reason). Random each session: unlinkable across
+        // sessions, and it is not a client identifier under the log-privacy
+        // suite (peer/tunnel IPs and identity stay at debug).
+        let mut tun_session_tag: Option<String> = None;
         if self.tun_config.enabled {
             debug!(
                 "TUN_MODE: tun_config.enabled=true for client {}",
@@ -1865,8 +1872,7 @@ where
                             .next()
                             .and_then(|ip| ip.parse().ok());
 
-                        let internal_dns_servers =
-                            self.tun_config.internal_dns_servers.clone();
+                        let internal_dns_servers = self.tun_config.internal_dns_servers.clone();
 
                         let virtual_ip = rvpn_core::protocol::VirtualIp {
                             ipv4: if let std::net::IpAddr::V4(v4) = allocated_ip {
@@ -1993,6 +1999,14 @@ where
                             "Successfully registered client {} with TUN server",
                             allocated_ip
                         );
+                        // Tag from a fresh SessionId's first 4 bytes (the
+                        // server's own RNG idiom — no new dependency).
+                        let tag = rvpn_core::protocol::SessionId::generate().0[..4]
+                            .iter()
+                            .map(|b| format!("{:02x}", b))
+                            .collect::<String>();
+                        info!("TUN session up [{}]", tag);
+                        tun_session_tag = Some(tag);
                     }
                     Err(e) => {
                         error!("Failed to register a client with the TUN server: {}", e);
@@ -2077,6 +2091,9 @@ where
             // The session's assigned tunnel IP: the uplink source check in
             // dispatch_decrypted_frame compares every packet against it.
             let tun_assigned_ip = allocated_ip_for_tun;
+            // Session tag for the mismatch debug lines (attributes a drop
+            // to a session's up/down lifecycle lines).
+            let tun_session_tag = tun_session_tag.clone();
             let session_start = Instant::now();
             let frame_counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let frame_counter_clone = frame_counter.clone();
@@ -2093,7 +2110,10 @@ where
                             peer_addr,
                             idle_timeout.as_secs()
                         );
-                        break;
+                        break format!(
+                            "idle timeout (no client traffic for {}s)",
+                            idle_timeout.as_secs()
+                        );
                     }
                     let msg = tokio::time::timeout(remaining, ws_read.next()).await;
                     match msg {
@@ -2142,6 +2162,7 @@ where
                                             &self.upstream,
                                             frame_num,
                                             elapsed,
+                                            tun_session_tag.as_deref().unwrap_or("-"),
                                         )
                                         .await
                                         {
@@ -2172,8 +2193,11 @@ where
                             // layer auto-pongs our pings even though nobody
                             // is reading the flow on the client side.
                         }
-                        Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
-                            break;
+                        Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
+                            break "connection closed by peer".to_string();
+                        }
+                        Ok(Some(Err(_))) => {
+                            break "websocket read error".to_string();
                         }
                         Ok(Some(Ok(_))) => {
                             // Text and any other control frames: ignore,
@@ -2182,7 +2206,10 @@ where
                         Err(_) => {
                             // Timeout already checked at the top of the loop;
                             // this arm handles timeout while waiting for a frame.
-                            break;
+                            break format!(
+                                "idle timeout (no client traffic for {}s)",
+                                idle_timeout.as_secs()
+                            );
                         }
                     }
                 }
@@ -2191,7 +2218,10 @@ where
 
         // Ping task — sends WebSocket-level pings to keep connection alive
         // and detect asymmetric path failures (client can still send but
-        // cannot receive).
+        // cannot receive). Returns the down-reason for the lifecycle line.
+        // Note the idle-skip break (75s) usually fires BEFORE the receiver's
+        // 90s timeout, so it — not the receiver — reports most idle teardowns;
+        // its reason names the shared root cause (client silent).
         let ping_task = async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             loop {
@@ -2199,14 +2229,15 @@ where
                 // If the client has been idle for most of the timeout, skip the
                 // ping and let the receiver time out cleanly instead of sending
                 // on a potentially dead socket.
-                if last_activity_for_ping.lock().unwrap().elapsed() > Duration::from_secs(75) {
+                let idle = last_activity_for_ping.lock().unwrap().elapsed();
+                if idle > Duration::from_secs(75) {
                     debug!("Skipping ping for {}: client idle too long", peer_addr);
-                    break;
+                    break format!("idle timeout (no client traffic for {}s+)", idle.as_secs());
                 }
                 let mut guard = ws_write_for_ping.lock().await;
                 if let Err(e) = guard.send(Message::Ping(vec![])).await {
                     trace!("Ping send failed for {}: {}", peer_addr, e);
-                    break;
+                    break "ping send failed".to_string();
                 }
                 trace!("Sent WebSocket ping to {}", peer_addr);
             }
@@ -2242,33 +2273,45 @@ where
             }
         };
 
-        // Run all tasks concurrently
-        tokio::select! {
+        // Run all tasks concurrently. The first task to end tears the
+        // session down; which task (and, for the receiver, why) becomes the
+        // reason on the INFO lifecycle line below.
+        let down_reason: String = tokio::select! {
             _ = ws_sender => {
                 debug!("WebSocket sender task ended for {}", peer_addr);
+                "websocket sender ended".to_string()
             }
-            _ = ws_receiver => {
+            reason = ws_receiver => {
                 debug!("WebSocket receiver task ended for {}", peer_addr);
+                reason
             }
             _ = tun_write_task => {
                 debug!("TUN write task ended for {}", peer_addr);
+                "TUN writer failed".to_string()
             }
             _ = tun_response_task => {
                 debug!("TUN response task ended for {}", peer_addr);
+                "TUN response loop ended".to_string()
             }
-            _ = ping_task => {
+            reason = ping_task => {
                 debug!("Ping task ended for {}", peer_addr);
+                reason
             }
             _ = revocation => {
                 debug!(
                     "Session dropped: client key revoked (admission) for {}",
                     peer_addr
                 );
+                "client key revoked".to_string()
             }
             _ = takeover => {
                 info!("Session replaced by a newer connection on the same identity");
                 debug!("Session replaced (peer {})", peer_addr);
+                "replaced by a newer connection".to_string()
             }
+        };
+        if let Some(tag) = &tun_session_tag {
+            info!("TUN session down [{}]: {}", tag, down_reason);
         }
 
         // Clean up flows: abort every flow's relay/writer tasks (a relay
@@ -3093,6 +3136,21 @@ where
                 frame_number
             );
         }
+    }
+
+    /// Extract the IPv4 source address from a raw packet (None when the
+    /// packet is too short or not IPv4). Mirrors the extraction in
+    /// [`Self::tun_source_permitted`]; used for mismatch attribution.
+    fn tun_packet_source(payload: &[u8]) -> Option<std::net::IpAddr> {
+        if payload.len() < 20 || payload[0] >> 4 != 4 {
+            return None;
+        }
+        Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            payload[12],
+            payload[13],
+            payload[14],
+            payload[15],
+        )))
     }
 
     /// C24 review fix: a TUN session may only send packets whose source is
@@ -4107,6 +4165,7 @@ where
         upstream: &DnsUpstream,
         frame_number: u64,
         elapsed: Duration,
+        tun_session_tag: &str,
     ) -> Result<()> {
         if flow_id == 0 {
             // Control message
@@ -4199,6 +4258,16 @@ where
 
                 if !Self::tun_source_permitted(payload, tun_assigned_ip) {
                     Self::log_spoofed_tun_source(frame_number);
+                    // Attribution for -v runs: the packet's actual source and
+                    // the session's assigned IP, keyed by the session tag
+                    // from the INFO lifecycle lines. Both IPs are client
+                    // identifiers, so this stays at debug (log-privacy).
+                    debug!(
+                        "TUN source mismatch [{}]: packet source {:?}, session assigned {:?}",
+                        tun_session_tag,
+                        Self::tun_packet_source(payload),
+                        tun_assigned_ip
+                    );
                     return Err(anyhow::anyhow!(
                         "TUN mode: packet source does not match the session's assigned tunnel IP"
                     ));
@@ -4824,7 +4893,10 @@ pub fn server_dns_setup(config: &mut ServerConfig) -> (DnsUpstream, String, bool
 
 /// The L1 warning condition as a pure predicate (tests): the tun list
 /// is set but no entry survived into the final push.
-fn tun_push_came_from_nowhere(tun_raw: &[std::net::IpAddr], advertised: &[std::net::IpAddr]) -> bool {
+fn tun_push_came_from_nowhere(
+    tun_raw: &[std::net::IpAddr],
+    advertised: &[std::net::IpAddr],
+) -> bool {
     !tun_raw.is_empty() && !advertised.iter().any(|ip| tun_raw.contains(ip))
 }
 
@@ -5613,12 +5685,21 @@ mod egress_policy_tests {
     fn tun_push_fallback_warning_condition() {
         let v4 = |a: u8, b: u8, c: u8, d: u8| IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d));
         // Loopback-only tun list, legacy supplies the push: warns.
-        assert!(tun_push_came_from_nowhere(&[v4(127, 0, 0, 1)], &[v4(8, 8, 8, 8)]));
+        assert!(tun_push_came_from_nowhere(
+            &[v4(127, 0, 0, 1)],
+            &[v4(8, 8, 8, 8)]
+        ));
         // Private tun entry inside an opened range reaches the push via
         // the merge: no warning (the setup #74 exists for).
-        assert!(!tun_push_came_from_nowhere(&[v4(10, 0, 0, 53)], &[v4(10, 0, 0, 53)]));
+        assert!(!tun_push_came_from_nowhere(
+            &[v4(10, 0, 0, 53)],
+            &[v4(10, 0, 0, 53)]
+        ));
         // Usable tun entry pushed directly: no warning.
-        assert!(!tun_push_came_from_nowhere(&[v4(9, 9, 9, 9)], &[v4(9, 9, 9, 9)]));
+        assert!(!tun_push_came_from_nowhere(
+            &[v4(9, 9, 9, 9)],
+            &[v4(9, 9, 9, 9)]
+        ));
         // No tun list: never warns.
         assert!(!tun_push_came_from_nowhere(&[], &[v4(8, 8, 8, 8)]));
     }
@@ -5726,8 +5807,8 @@ mod egress_policy_tests {
         });
 
         let push: Vec<IpAddr> = vec![
-            "10.0.0.5".parse().unwrap(),   // private in an opened range: listed
-            "10.0.0.9".parse().unwrap(),   // relay host inside the range: never
+            "10.0.0.5".parse().unwrap(),    // private in an opened range: listed
+            "10.0.0.9".parse().unwrap(),    // relay host inside the range: never
             "192.168.1.1".parse().unwrap(), // private outside the range: no
             "8.8.8.8".parse().unwrap(),     // public: needs no exemption
         ];
@@ -5737,7 +5818,10 @@ mod egress_policy_tests {
         );
 
         crate::egress::set_client_policy_for_test(crate::egress::ClientEgressPolicy::default());
-        assert!(internal_dns_advertisement(&push).is_empty(), "nothing open: empty");
+        assert!(
+            internal_dns_advertisement(&push).is_empty(),
+            "nothing open: empty"
+        );
     }
 
     #[test]
@@ -5757,10 +5841,10 @@ mod egress_policy_tests {
         });
 
         let (ipv4, _) = permitted_dns_addresses(vec![
-            addr("10.0.0.5:0"),  // private, inside the opened range: kept
-            addr("10.0.0.9:0"),  // relay host address inside the range: removed
+            addr("10.0.0.5:0"),    // private, inside the opened range: kept
+            addr("10.0.0.9:0"),    // relay host address inside the range: removed
             addr("192.168.1.1:0"), // private, outside the range: removed
-            addr("8.8.8.8:0"),   // public: kept
+            addr("8.8.8.8:0"),     // public: kept
         ]);
         assert_eq!(
             ipv4,
@@ -5900,6 +5984,7 @@ mod tun_source_tests {
             &DnsUpstream::from_config(&[], &[]).0,
             1,
             Duration::ZERO,
+            "test",
         )
         .await
     }
