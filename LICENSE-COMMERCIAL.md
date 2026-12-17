@@ -42,37 +42,12 @@ A commercial license from PDG Global Limited provides:
 - Priority email support
 - Security patches and critical fixes
 - Technical consultation
-- Custom feature development (additional fees apply)
+- Custom feature development
 
 ### Warranty and Indemnification
 - Limited warranty on software functionality
 - Indemnification against IP infringement claims
 - Legal protection for your use of rVPN
-
-## License Terms and Pricing
-
-Commercial licenses are available under several models:
-
-### Per-Deployment License
-- One-time fee per production deployment
-- Includes first year of support and updates
-- Annual support renewal available
-
-### SaaS/Service Provider License
-- Annual subscription based on usage metrics
-- Unlimited deployments within your organization
-- White-label options available
-
-### OEM/Embedded License
-- For hardware or software products shipping with rVPN
-- Per-unit or flat-rate pricing
-- Custom terms for high-volume deployments
-
-### Enterprise License
-- Unlimited use across your organization
-- Includes custom development hours
-- Dedicated support channel
-- Executive sponsorship
 
 ## Contact for Commercial Licensing
 
