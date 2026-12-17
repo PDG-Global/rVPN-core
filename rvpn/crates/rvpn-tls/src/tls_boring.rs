@@ -34,7 +34,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 #[cfg(not(target_os = "android"))]
 use tokio_boring::SslStream;
-use tracing::debug;
+use tracing::{debug, error};
 
 use crate::resumption::ResumptionStore;
 use crate::tls_fingerprint::TlsFingerprint;
@@ -210,8 +210,11 @@ fn build_chrome_connector_ext(
     // Certificate verification.
     // On iOS: the Network Extension sandbox blocks /etc/ssl/ entirely, so we use a
     // custom callback that delegates to the iOS Security framework instead.
-    // On other platforms: platform roots via install_platform_roots() (see
-    // there for the Windows policy).
+    // On Windows: the Windows chain engine verifies the chain + hostname (see
+    // set_windows_chain_verify; debug builds keep the built-in verifier when
+    // SSL_CERT_FILE/SSL_CERT_DIR is set for localhost smoke tests).
+    // On other platforms: BoringSSL's built-in verifier over the platform
+    // roots via install_platform_roots().
     #[cfg(target_os = "ios")]
     {
         let sni = sni_hostname.unwrap_or(host);
@@ -220,12 +223,26 @@ fn build_chrome_connector_ext(
 
     #[cfg(not(target_os = "ios"))]
     {
-        builder.set_verify(boring::ssl::SslVerifyMode::PEER);
         match trust_store_override {
-            Some(store) => builder
-                .set_verify_cert_store(store)
-                .context("Failed to install TLS trust store")?,
-            None => install_platform_roots(&mut builder)?,
+            Some(store) => {
+                builder.set_verify(boring::ssl::SslVerifyMode::PEER);
+                builder
+                    .set_verify_cert_store(store)
+                    .context("Failed to install TLS trust store")?;
+            }
+            None => {
+                install_platform_roots(&mut builder)?;
+                #[cfg(windows)]
+                {
+                    if dev_verify_override() {
+                        builder.set_verify(boring::ssl::SslVerifyMode::PEER);
+                    } else {
+                        set_windows_chain_verify(&mut builder, sni_hostname.unwrap_or(host));
+                    }
+                }
+                #[cfg(not(windows))]
+                builder.set_verify(boring::ssl::SslVerifyMode::PEER);
+            }
         }
     }
 
@@ -289,6 +306,108 @@ fn install_platform_roots(builder: &mut boring::ssl::SslConnectorBuilder) -> Res
         builder.set_default_verify_paths()?;
     }
     Ok(())
+}
+
+/// Windows: verify the server certificate with the Windows chain engine
+/// (`CertGetCertificateChain` + the SSL chain policy) instead of BoringSSL's
+/// built-in verifier — see [`crate::chain_engine`] for the trust and
+/// best-effort revocation policy. The expected hostname is the SNI hostname;
+/// the callback runs on every FULL handshake (resumed handshakes have no
+/// certificate flight and are not re-verified).
+///
+/// Fail closed: any refusal aborts the handshake with a specific TLS alert;
+/// only the explicit revocation-undetermined case accepts (with a warning),
+/// because CRL/OCSP being unreachable must not block connecting offline.
+/// The known_hosts identity pin in rvpn-client stays the primary guard and
+/// is unaffected by this check's outcome.
+///
+/// The intermediates from the handshake are passed through so the chain
+/// builds without AIA network fetches (see [`crate::chain_engine`]). Known
+/// follow-up: the chain build — including revocation URL retrievals bounded
+/// to 5 seconds — runs synchronously inside this callback, i.e. inside the
+/// TLS handshake on a tokio worker thread. That is acceptable for now but
+/// should move off the worker (or onto a dedicated thread) if it ever shows
+/// up as handshake latency.
+#[cfg(all(windows, not(target_os = "android")))]
+fn set_windows_chain_verify(builder: &mut boring::ssl::SslConnectorBuilder, hostname: &str) {
+    use boring::ssl::{SslAlert, SslVerifyError};
+
+    let expected = hostname.to_owned();
+    builder.set_custom_verify_callback(
+        boring::ssl::SslVerifyMode::PEER,
+        move |ssl| -> Result<(), SslVerifyError> {
+            let Some(cert) = ssl.peer_certificate() else {
+                // A full client handshake must always present a certificate.
+                error!("TLS handshake without a server certificate; refusing");
+                return Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE));
+            };
+            let der = match cert.to_der() {
+                Ok(der) => der,
+                Err(e) => {
+                    error!("Failed to encode the peer certificate ({}); refusing", e);
+                    return Err(SslVerifyError::Invalid(SslAlert::INTERNAL_ERROR));
+                }
+            };
+            // The chain engine needs the intermediates the server sent in
+            // the handshake: without them it would have to fetch them over
+            // the network (AIA), which our own kill switch blocks during
+            // reconnect — see crate::chain_engine. The leaf is first in the
+            // peer chain and is passed separately above.
+            let mut intermediates: Vec<Vec<u8>> = Vec::new();
+            if let Some(chain) = ssl.peer_cert_chain() {
+                for intermediate in chain.iter().skip(1) {
+                    match intermediate.to_der() {
+                        Ok(der) => intermediates.push(der),
+                        Err(e) => {
+                            error!(
+                                "Failed to encode a handshake intermediate ({}); refusing",
+                                e
+                            );
+                            return Err(SslVerifyError::Invalid(SslAlert::INTERNAL_ERROR));
+                        }
+                    }
+                }
+            }
+            let intermediates: Vec<&[u8]> = intermediates.iter().map(Vec::as_slice).collect();
+            match crate::chain_engine::verify_server_chain(&der, &intermediates, &expected) {
+                Ok(verdict) => {
+                    crate::chain_engine::log_verdict(verdict, &expected);
+                    Ok(())
+                }
+                Err(e) => {
+                    let alert = match e.downcast_ref::<crate::chain_engine::ChainRefusal>() {
+                        Some(refusal) => crate::chain_engine::refusal_alert(*refusal),
+                        None => {
+                            // Win32 API failure, not a verdict — fail closed.
+                            SslAlert::INTERNAL_ERROR
+                        }
+                    };
+                    error!(
+                        "Windows chain engine refused the server certificate for {}: {:#}",
+                        expected, e
+                    );
+                    Err(SslVerifyError::Invalid(alert))
+                }
+            }
+        },
+    );
+}
+
+/// Debug builds only: when SSL_CERT_FILE/SSL_CERT_DIR is set, verification
+/// stays with BoringSSL's built-in verifier (which honors those variables
+/// through `install_platform_roots`' `set_default_verify_paths`), so
+/// localhost self-signed smoke tests keep working. Release builds never read
+/// the environment — the chain engine is always used there.
+#[cfg(all(windows, not(target_os = "android")))]
+fn dev_verify_override() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var_os("SSL_CERT_FILE").is_some() || std::env::var_os("SSL_CERT_DIR").is_some()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
 }
 
 /// Connect to a server with Chrome-like TLS fingerprint
@@ -471,8 +590,17 @@ async fn connect_standard(
 
     #[cfg(not(target_os = "ios"))]
     {
-        builder.set_verify(boring::ssl::SslVerifyMode::PEER);
         install_platform_roots(&mut builder)?;
+        #[cfg(windows)]
+        {
+            if dev_verify_override() {
+                builder.set_verify(boring::ssl::SslVerifyMode::PEER);
+            } else {
+                set_windows_chain_verify(&mut builder, sni);
+            }
+        }
+        #[cfg(not(windows))]
+        builder.set_verify(boring::ssl::SslVerifyMode::PEER);
     }
 
     let connector = builder.build();
