@@ -107,6 +107,83 @@ jobs:
               exit 1
             }
           }
+      - name: package the Windows zip (binaries + pinned wintun.dll + scripts)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Self-contained: --examples/--tests builds elsewhere in this
+          # job do not produce the bin targets, so build them here.
+          cargo build -p rvpn-client -p rvpn-service --release
+          $pkg = "dist\rvpn-windows"
+          New-Item -ItemType Directory -Path $pkg -Force | Out-Null
+          Copy-Item target\release\rvpn.exe, target\release\rvpn-service.exe $pkg
+          # The wintun build pinned by the client (crates/rvpn-client/src/windows/wintun.rs):
+          # archive SHA-256 and DLL SHA-256 are updated together with that constant.
+          $archiveSha = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+          $dllSha = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile "$env:TEMP\wintun.zip"
+          if ((Get-FileHash "$env:TEMP\wintun.zip" -Algorithm SHA256).Hash.ToLower() -ne $archiveSha) {
+            Write-Error "wintun archive hash mismatch"
+            exit 1
+          }
+          Expand-Archive "$env:TEMP\wintun.zip" "$env:TEMP\wintun" -Force
+          Copy-Item "$env:TEMP\wintun\wintun\bin\amd64\wintun.dll" $pkg
+          if ((Get-FileHash "$pkg\wintun.dll" -Algorithm SHA256).Hash.ToLower() -ne $dllSha) {
+            Write-Error "wintun.dll hash mismatch"
+            exit 1
+          }
+          Copy-Item packaging\windows\* $pkg
+          $commit = git rev-parse HEAD
+          $short = git rev-parse --short HEAD
+          $release = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "(untagged build)" }
+          $clientVersion = (& "target\release\rvpn.exe" --version | Select-Object -First 1)
+          $built = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          @(
+            "rVPN Windows build",
+            "Release: $release",
+            "Client: $clientVersion",
+            "Commit: $commit",
+            "Built: $built"
+          ) | Out-File "$pkg\VERSION.txt" -Encoding ascii
+          $zipName = if ($env:GITHUB_REF_TYPE -eq 'tag') { "rvpn-windows-$($env:GITHUB_REF_NAME)-x86_64.zip" } else { "rvpn-windows-$short-x86_64.zip" }
+          Compress-Archive "$pkg\*" "dist\$zipName" -Force
+          (Get-FileHash "dist\$zipName" -Algorithm SHA256).Hash.ToLower() | Out-File "dist\$zipName.sha256" -Encoding ascii
+          Write-Host "packaged dist\$zipName"
+      - name: upload the Windows zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rvpn-windows
+          path: |
+            rvpn/dist/rvpn-windows-*.zip
+            rvpn/dist/rvpn-windows-*.zip.sha256
+          if-no-files-found: error
+      - name: install/uninstall smoke test (service registers, runs, upgrades, and is removed)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Run through the .cmd wrappers (Windows PowerShell 5.1), which
+          # is what users run.
+          cmd /c "dist\rvpn-windows\install.cmd"
+          if ($LASTEXITCODE -ne 0) { Write-Error "install.cmd failed (exit $LASTEXITCODE)"; exit 1 }
+          $svc = Get-Service -Name 'rvpn-service'
+          if ($svc.Status -ne 'Running') { Write-Error "service not RUNNING after install"; exit 1 }
+          # The stored ImagePath must be QUOTED (unquoted paths with
+          # spaces are a privilege-escalation hole), and the service must
+          # depend on the Base Filtering Engine.
+          $imagePath = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\rvpn-service' -Name ImagePath).ImagePath
+          if (-not $imagePath.StartsWith('"')) { Write-Error "ImagePath not quoted: $imagePath"; exit 1 }
+          $depends = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\rvpn-service' -Name DependOnService).DependOnService
+          if ($depends -notcontains 'BFE') { Write-Error "DependOnService lacks BFE: $depends"; exit 1 }
+          # Upgrade case: install again over the running service; it must
+          # stop, replace and return to RUNNING.
+          cmd /c "dist\rvpn-windows\install.cmd"
+          if ($LASTEXITCODE -ne 0) { Write-Error "install.cmd upgrade failed (exit $LASTEXITCODE)"; exit 1 }
+          $svc = Get-Service -Name 'rvpn-service'
+          if ($svc.Status -ne 'Running') { Write-Error "service not RUNNING after upgrade install"; exit 1 }
+          cmd /c "dist\rvpn-windows\uninstall.cmd"
+          if ($LASTEXITCODE -ne 0) { Write-Error "uninstall.cmd failed (exit $LASTEXITCODE)"; exit 1 }
+          if (Get-Service -Name 'rvpn-service' -ErrorAction SilentlyContinue) { Write-Error "service still present after uninstall"; exit 1 }
+          Write-Host "install -> RUNNING -> upgrade install -> RUNNING -> uninstall -> gone: OK"
 
   android-ndk:
     runs-on: ubuntu-latest

@@ -394,9 +394,19 @@ pub fn restore_from_state_file(state_path: &Path) {
 /// and read from the SAME handle, so there is no TOCTOU window between
 /// validation and use. Ok(None) when no state file exists.
 fn read_trusted_state_file(path: &Path) -> Result<Option<String>> {
-    // Every path component must be a real directory or file: a junction
-    // planted in the parent chain would redirect the open somewhere else.
-    sec::check_no_reparse_points(path)?;
+    // The parent chain is checked BEFORE the open: every parent component
+    // must be a real, inspectable directory with no reparse points, so a
+    // planted junction cannot redirect the open. This runs even when the
+    // state file itself is absent (first run): a missing or uninspectable
+    // parent still refuses, and only ERROR_FILE_NOT_FOUND on the state
+    // file itself under a clean parent chain means "nothing to restore".
+    // The state file's own reparse/owner validation happens through the
+    // opened handle below, so a present file still passes the full checks
+    // before it is read.
+    match path.parent() {
+        Some(parent) => sec::check_no_reparse_points(parent)?,
+        None => sec::check_no_reparse_points(path)?,
+    }
     let wide = sec::wide_path(path);
     let handle = match unsafe {
         CreateFileW(
@@ -2628,6 +2638,83 @@ mod tests {
     fn nrpt_recording_remove(_servers: &[IpAddr]) -> Result<()> {
         NRPT_REMOVED.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// First run: no state file under a clean, existing parent directory is
+    /// "nothing to restore" (Ok(None)), not a security refusal.
+    #[test]
+    fn missing_state_file_is_nothing_to_restore() {
+        let dir =
+            std::env::temp_dir().join(format!("rvpn-restore-missing-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("route_state.json");
+        let result = read_trusted_state_file(&state_path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(result, Ok(None)));
+    }
+
+    /// A missing or uninspectable parent still refuses, even though the
+    /// state file itself is absent: only ERROR_FILE_NOT_FOUND on the file
+    /// under a clean parent chain means "nothing to restore".
+    #[test]
+    fn missing_parent_still_refuses() {
+        let dir =
+            std::env::temp_dir().join(format!("rvpn-restore-noparent-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_path = dir.join("route_state.json");
+        assert!(read_trusted_state_file(&state_path).is_err());
+    }
+
+    /// A state file that exists must still pass the reparse-point and
+    /// owner checks before it is opened. CI runners are elevated, so a
+    /// freshly created file is owned by BUILTIN\Administrators (a
+    /// TRUSTED owner); the test therefore sets the owner to the current
+    /// user's own SID first, asserts that the owner really is
+    /// untrusted, and only then asserts the refusal.
+    #[test]
+    fn present_state_file_still_validated() {
+        let dir = std::env::temp_dir().join(format!(
+            "rvpn-restore-untrusted-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("route_state.json");
+        std::fs::write(
+            &state_path,
+            r#"{
+            "adapter_luid": 1234,
+            "adapter_guid": null,
+            "server_route": null,
+            "routes": [],
+            "dns_servers": [],
+            "interface_metrics": []
+        }"#,
+        )
+        .unwrap();
+        // Owner := the current user (an individual account SID is never
+        // in the trusted set, unlike the Administrators group).
+        let whoami = std::process::Command::new("whoami")
+            .output()
+            .expect("whoami must run");
+        assert!(whoami.status.success());
+        let whoami = String::from_utf8(whoami.stdout).unwrap();
+        let setowner = std::process::Command::new("icacls")
+            .arg(&state_path)
+            .args(["/setowner", whoami.trim()])
+            .output()
+            .expect("icacls must run");
+        assert!(setowner.status.success());
+        // The premise of this test: the file's owner is now untrusted.
+        assert!(
+            !sec::owner_is_trusted(&state_path, &sec::trusted_system_sids().unwrap()).unwrap(),
+            "file owner should be the untrusted current user"
+        );
+        let result = read_trusted_state_file(&state_path);
+        restore_from_state_file(&state_path);
+        let still_there = state_path.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.is_err());
+        assert!(still_there);
     }
 
     /// Crash recovery of a pre-upgrade state file: files written before the
