@@ -27,20 +27,20 @@ INSTALL
 
        "C:\Program Files\rvpn\rvpn.exe" --config client.toml
 
-   rvpn-service only needs installing once; the client finds it on
-   every later run. Re-running install.cmd over an existing install
-   upgrades it (it stops the service, replaces the files and starts
-   the service again).
-
-   Check the service any time with:
+   For the full tunnel, client.toml must contain [tun] with
+   enabled = true; without it rVPN runs as a local SOCKS5 proxy
+   instead. TUN mode needs rvpn-service running: the client installs
+   no leak protection itself and refuses to connect without it. That
+   is intentional. Check the service any time with:
 
        sc.exe query rvpn-service
 
    The state should be RUNNING.
 
-TUN mode needs rvpn-service running: the client installs no leak
-protection itself and refuses to connect without it. That is
-intentional.
+   rvpn-service only needs installing once; the client finds it on
+   every later run. Re-running install.cmd over an existing install
+   upgrades it (it stops the service, replaces the files and starts
+   the service again).
 
 STUCK OFFLINE?
 --------------
