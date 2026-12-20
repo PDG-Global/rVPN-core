@@ -145,7 +145,10 @@ jobs:
             "Commit: $commit",
             "Built: $built"
           ) | Out-File "$pkg\VERSION.txt" -Encoding ascii
-          $zipName = if ($env:GITHUB_REF_TYPE -eq 'tag') { "rvpn-windows-$($env:GITHUB_REF_NAME)-x86_64.zip" } else { "rvpn-windows-$short-x86_64.zip" }
+          # Tags are windows-vX.Y.Z-...; strip the leading "windows-" so the
+          # zip reads rvpn-windows-vX.Y.Z-... (not a doubled "windows-windows-").
+          $tagVersion = $env:GITHUB_REF_NAME -replace '^windows-', ''
+          $zipName = if ($env:GITHUB_REF_TYPE -eq 'tag') { "rvpn-windows-$tagVersion-x86_64.zip" } else { "rvpn-windows-$short-x86_64.zip" }
           Compress-Archive "$pkg\*" "dist\$zipName" -Force
           (Get-FileHash "dist\$zipName" -Algorithm SHA256).Hash.ToLower() | Out-File "dist\$zipName.sha256" -Encoding ascii
           Write-Host "packaged dist\$zipName"
