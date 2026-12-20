@@ -185,6 +185,42 @@ This starts a SOCKS5 proxy on `127.0.0.1:1080`. Configure your browser or system
 sudo cargo run --release --package rvpn-client -- --config client.toml --tun
 ```
 
+### Building from source on Windows
+
+Download the release zip instead if you can — it ships both binaries plus
+`install.cmd`, which copies everything into `C:\Program Files\rvpn` and
+registers and starts the service for you.
+
+From the `rvpn/` directory, build the client and the service (the service
+is not in `default-members`, so build it explicitly):
+
+```
+cargo build --release -p rvpn-client -p rvpn-service
+```
+
+Then put `target\release\rvpn.exe`, `target\release\rvpn-service.exe`, a
+`wintun.dll`, and the contents of `packaging\windows\` into one folder and
+run `install.cmd` as administrator from there. It copies the files into
+`C:\Program Files\rvpn`, registers `rvpn-service` (auto-start, depends on
+the Base Filtering Engine), and starts it. The wintun.dll must be the version
+pinned in `crates/rvpn-client/src/windows/wintun.rs` — the client checks the
+DLL's SHA-256 against that pin and refuses to load anything else.
+
+To do it by hand instead, first create `C:\Program Files\rvpn` and copy
+`rvpn.exe`, `rvpn-service.exe` and `wintun.dll` into it. Then register and
+start the service from an elevated PowerShell:
+
+```
+New-Service -Name 'rvpn-service' -BinaryPathName '"C:\Program Files\rvpn\rvpn-service.exe"' -StartupType Automatic -DependsOn BFE
+Start-Service rvpn-service
+```
+
+The service path must stay quoted: an unquoted path with a space is a
+privilege-escalation hole, and `sc.exe create binPath= ...` strips quotes.
+Check the stored path with `sc.exe qc rvpn-service` — `BINARY_PATH_NAME`
+must show the surrounding quotes. `sc.exe query rvpn-service` should then
+report `RUNNING` before you start the client.
+
 ### Windows: rvpn-service owns the kill switch (and is required)
 
 On Windows the kill switch (leak-protection WFP filters) is owned by the
