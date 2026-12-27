@@ -29,6 +29,9 @@ All notable changes to rVPN are documented in this file.
 
 ### Fixed
 
+- **Mobile: process buffered WebSocket frames without waiting for more data.**
+  When one transport read delivers multiple frames, each complete frame can
+  now reach the tunnel immediately.
 - **macOS: first connect no longer drops ~0.5 s after coming up.** The
   blocking firewall rules used to load after the relay connection
   opened, and the packet filter's stateful pass rule had no entry for
