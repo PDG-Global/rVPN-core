@@ -30,7 +30,7 @@ All notable changes to rVPN are documented in this file.
 ### Fixed
 
 - **Mobile: reject oversized WebSocket frames from the header.** A frame whose
-  announced length exceeds the receive buffer is now refused before any memory
+  announced length exceeds the output buffer is now refused before any memory
   is reserved for it, instead of after its payload arrives.
 - **Mobile: process buffered WebSocket frames without waiting for more data.**
   When one transport read delivers multiple frames, each complete frame can
