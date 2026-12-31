@@ -234,19 +234,21 @@ impl<S: AsyncRead + Unpin> MinimalWsReader<S> {
                 _ => unreachable!("masked by 0x7F"),
             };
 
-            let frame_end = hdr_len + payload_len;
-            if self.read_buf.len() < frame_end {
-                self.read_buf.reserve(frame_end - self.read_buf.len());
-                self.read_more().await?;
-                continue;
-            }
-
+            // Reject an oversized frame from its header alone, before
+            // reserving buffer space for it or waiting for its payload.
             if payload_len > out.len() {
                 anyhow::bail!(
                     "Frame payload ({} bytes) exceeds output buffer ({} bytes)",
                     payload_len,
                     out.len()
                 );
+            }
+
+            let frame_end = hdr_len + payload_len;
+            if self.read_buf.len() < frame_end {
+                self.read_buf.reserve(frame_end - self.read_buf.len());
+                self.read_more().await?;
+                continue;
             }
 
             match opcode {
@@ -547,6 +549,28 @@ mod tests {
         })
         .await
         .expect("both frames should arrive without another transport read");
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_frame_from_header() {
+        let (mut peer, stream) = tokio::io::duplex(64);
+        let (reader, _) = tokio::io::split(stream);
+        let mut ws = MinimalWsReader {
+            reader,
+            read_buf: Vec::with_capacity(READ_BUF_SIZE),
+        };
+        // 64-bit length header announcing 1 GiB, with no payload following.
+        let mut hdr = vec![0x82, 127];
+        hdr.extend_from_slice(&(1u64 << 30).to_be_bytes());
+        peer.write_all(&hdr).await.unwrap();
+
+        let mut out = [0u8; 8];
+        let res = tokio::time::timeout(std::time::Duration::from_secs(1), ws.next_frame(&mut out))
+            .await
+            .expect("oversized frame must be rejected without waiting for its payload");
+        let err = res.expect_err("oversized frame must be an error");
+        assert!(err.to_string().contains("exceeds output buffer"), "{err}");
+        assert!(ws.read_buf.capacity() < 1 << 20, "no buffer reserved for the payload");
     }
 
     fn hex(bytes: &[u8]) -> String {
