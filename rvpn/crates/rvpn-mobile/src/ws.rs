@@ -186,27 +186,22 @@ pub struct MinimalWsReader<S> {
 }
 
 impl<S: AsyncRead + Unpin> MinimalWsReader<S> {
+    async fn read_more(&mut self) -> Result<()> {
+        // read_buf appends to the Vec and preserves any partial frame.
+        if self.reader.read_buf(&mut self.read_buf).await? == 0 {
+            anyhow::bail!("Connection closed (EOF)");
+        }
+        Ok(())
+    }
+
     /// Read the next WebSocket frame into the caller-provided buffer.
     ///
     /// Returns the frame type and the number of payload bytes written to `out`.
     /// For Ping frames, call `send_pong` on the writer with `&out[..len]`.
     pub async fn next_frame(&mut self, out: &mut [u8]) -> Result<(FrameType, usize)> {
         loop {
-            // Append new bytes from the TLS stream into the read buffer.
-            // `read_buf` (bytes::BufMut) extends the Vec's length as it writes,
-            // which is what we need. The previous code used `AsyncReadExt::read`
-            // on `&mut self.read_buf`, which when the Vec was non-empty handed
-            // the source an empty `[len..len]` slice, so it always returned
-            // n == 0 and was misinterpreted as EOF. That made the tunnel never
-            // establish a connection.
-            let before = self.read_buf.len();
-            self.reader.read_buf(&mut self.read_buf).await?;
-            if self.read_buf.len() == before {
-                // No new bytes: true EOF.
-                anyhow::bail!("Connection closed (EOF)");
-            }
-
             if self.read_buf.len() < 2 {
+                self.read_more().await?;
                 continue;
             }
 
@@ -219,6 +214,7 @@ impl<S: AsyncRead + Unpin> MinimalWsReader<S> {
                 len @ 0..=125 => (len as usize, 2),
                 126 => {
                     if self.read_buf.len() < 4 {
+                        self.read_more().await?;
                         continue;
                     }
                     let len = u16::from_be_bytes([self.read_buf[2], self.read_buf[3]]) as usize;
@@ -226,6 +222,7 @@ impl<S: AsyncRead + Unpin> MinimalWsReader<S> {
                 }
                 127 => {
                     if self.read_buf.len() < 10 {
+                        self.read_more().await?;
                         continue;
                     }
                     let len = u64::from_be_bytes([
@@ -240,6 +237,7 @@ impl<S: AsyncRead + Unpin> MinimalWsReader<S> {
             let frame_end = hdr_len + payload_len;
             if self.read_buf.len() < frame_end {
                 self.read_buf.reserve(frame_end - self.read_buf.len());
+                self.read_more().await?;
                 continue;
             }
 
@@ -522,6 +520,33 @@ mod tests {
         apply_mask_inplace(&mut chunked[..7], &key, 0);
         apply_mask_inplace(&mut chunked[7..], &key, 7);
         assert_eq!(whole, chunked);
+    }
+
+    #[tokio::test]
+    async fn reads_two_frames_from_one_read() {
+        let (mut peer, stream) = tokio::io::duplex(64);
+        let (reader, _) = tokio::io::split(stream);
+        let mut ws = MinimalWsReader {
+            reader,
+            read_buf: Vec::with_capacity(READ_BUF_SIZE),
+        };
+        peer.write_all(b"\x82\x03one\x82\x03two").await.unwrap();
+
+        let mut out = [0u8; 8];
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            assert_eq!(
+                ws.next_frame(&mut out).await.unwrap(),
+                (FrameType::Binary, 3)
+            );
+            assert_eq!(&out[..3], b"one");
+            assert_eq!(
+                ws.next_frame(&mut out).await.unwrap(),
+                (FrameType::Binary, 3)
+            );
+            assert_eq!(&out[..3], b"two");
+        })
+        .await
+        .expect("both frames should arrive without another transport read");
     }
 
     fn hex(bytes: &[u8]) -> String {
