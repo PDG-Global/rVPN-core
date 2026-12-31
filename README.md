@@ -185,6 +185,28 @@ This starts a SOCKS5 proxy on `127.0.0.1:1080`. Configure your browser or system
 sudo cargo run --release --package rvpn-client -- --config client.toml --tun
 ```
 
+### Configuration paths
+
+When `--config` is omitted, the client and server look for `client.toml` or
+`server.toml` in the working directory. Relative paths given on the command
+line (for example `--identity` or `--output`) are relative to the working
+directory.
+
+A relative file path that you write in a TOML or JSON configuration file is
+resolved beside that configuration file, not against the working directory.
+Paths you do not write keep their built-in defaults and are still resolved
+against the working directory: on the client `identity.key` and
+`known_hosts.json`; on the server `certs/cert.pem`, `certs/key.pem`,
+`server_identity.key` and `acme-cache`. Absolute paths are never changed. A
+symlinked configuration file resolves relative to the symlink's directory.
+
+If an existing configuration writes a relative path for state that lives in
+the working directory rather than beside the configuration file (identity
+keys, `known_hosts.json`, the data directory, TLS certificates, the ACME cache
+or the admission files), the client or server refuses to start and names both
+locations, instead of starting with empty state. Move the file beside the
+configuration file or write its absolute path.
+
 ### Building from source on Windows
 
 Download the release zip instead if you can — it ships both binaries plus

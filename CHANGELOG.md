@@ -92,6 +92,32 @@ All notable changes to rVPN are documented in this file.
   which was 1.1.1.1 alone for a config file omitting the key, and
   1.1.1.1 + 8.8.8.8 with no config file.
 
+### Changed
+
+- **Relative paths written in a configuration file resolve beside that
+  file.** A relative file path that the client or server configuration
+  (TOML or JSON) sets explicitly is now resolved against the configuration
+  file's directory instead of the working directory, so
+  `rvpn -c /etc/rvpn/client.toml` finds `./identity.key` in `/etc/rvpn`
+  wherever it is started from. This covers the client's `identity_key_file`,
+  `prekey_bundle`, `data_dir`, `[server_identity] known_hosts_file`, the
+  `[split_tunnel]` `*_file` lists and each `[[server]] prekey_bundle`, and
+  the server's `tls_cert_file`, `tls_key_file`, `identity_key_file`,
+  `prekey_bundle_file`, `decoy_root`, `[acme] cache_dir` and `[admission]`
+  `allow_file`, `pending_file` and `audit_file`. Paths the file does not set
+  keep their built-in defaults and still resolve against the working
+  directory, so an existing install's `known_hosts.json` pin store,
+  identity keys and certificates do not move. Absolute paths and relative
+  command-line paths (`--identity`, `--output`) are unchanged. Upgrade
+  note: if a configuration writes a relative path for existing state
+  (identity keys, the known-hosts pin store, the data directory, TLS
+  certificates, the ACME cache or the admission files) that is kept in the
+  working directory rather than beside the configuration, the client or
+  server now refuses to start and names both locations, instead of
+  starting with empty state (for the pin store, that would mean silently
+  re-pinning the server). Move the file beside the configuration or write
+  its absolute path. (public #16)
+
 ## [1.4.0] — 2026-12-03
 
 ### Added

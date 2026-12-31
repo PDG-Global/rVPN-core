@@ -18,7 +18,9 @@
 
 //! Server configuration
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context as _;
 
 use serde::{Deserialize, Serialize};
 
@@ -162,7 +164,8 @@ pub struct AcmeConfig {
     pub contacts: Vec<String>,
 
     /// Directory to persist the ACME account key and issued certificates.
-    /// Defaults to `"acme-cache"` next to the server binary.
+    /// Defaults to `"acme-cache"` in the working directory. A relative path
+    /// written in the configuration file resolves beside that file.
     #[serde(default = "default_acme_cache_dir")]
     pub cache_dir: PathBuf,
 
@@ -190,12 +193,30 @@ fn default_acme_cache_dir() -> PathBuf {
 }
 
 impl ServerConfig {
-    /// Load configuration from file
-    pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
+    /// Load configuration from file.
+    ///
+    /// Relative file paths that the file itself sets are resolved beside the
+    /// configuration file. Paths left to their serde defaults (for example
+    /// `certs/cert.pem` or `server_identity.key`) are not rewritten and keep
+    /// resolving against the working directory.
+    ///
+    /// Loading fails if a written relative path to existing state
+    /// (certificates, identity key, ACME cache, admission files) is missing
+    /// beside the configuration file but present in the working directory,
+    /// where earlier releases looked for it.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        Self::load_from(path, std::env::current_dir().ok().as_deref())
+    }
+
+    /// [`Self::load`] with the working directory passed in (`None` if it
+    /// cannot be read, which skips the moved-file check).
+    fn load_from(path: &Path, cwd: Option<&Path>) -> anyhow::Result<Self> {
+        let path = std::path::absolute(path)?;
+        let content = std::fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read server configuration: {}", path.display()))?;
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
-        match ext {
+        let (mut config, document): (Self, serde_json::Value) = match ext {
             "toml" => {
                 // Pick the format by inspection, not trial-and-error, so a
                 // typo'd key reports the real offending key instead of the
@@ -204,15 +225,110 @@ impl ServerConfig {
                 // top-level key is refused here rather than silently
                 // dropped onto defaults.
                 let value: toml::Value = toml::from_str(&content)?;
-                if value.get("server").is_some() {
-                    Ok(toml::from_str::<ConfigWrapper>(&content)?.server)
+                if let Some(server) = value.get("server") {
+                    (
+                        toml::from_str::<ConfigWrapper>(&content)?.server,
+                        serde_json::to_value(server)?,
+                    )
                 } else {
-                    Ok(toml::from_str(&content)?)
+                    (toml::from_str(&content)?, serde_json::to_value(&value)?)
                 }
             }
-            "json" => Ok(serde_json::from_str(&content)?),
+            "json" => (
+                serde_json::from_str(&content)?,
+                serde_json::from_str(&content)?,
+            ),
             _ => anyhow::bail!("Unsupported config format: {}", ext),
+        };
+        config.resolve_written_paths(
+            &document,
+            path.parent()
+                .context("Configuration has no parent directory")?,
+            cwd,
+        )?;
+        Ok(config)
+    }
+
+    /// Anchor the relative paths written in `document` (the server table) to
+    /// `base`.
+    fn resolve_written_paths(
+        &mut self,
+        document: &serde_json::Value,
+        base: &Path,
+        cwd: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        // These fields have serde defaults, so only rewrite them when the
+        // key is present in the file. Moving a defaulted path would make an
+        // existing deployment lose its certificates or identity key on
+        // upgrade. All of them name existing state, so a written one is
+        // also checked for having been left behind in the working directory.
+        let defaulted: [(&[&str], &mut PathBuf); 7] = [
+            (&["tls_cert_file"], &mut self.tls_cert_file),
+            (&["tls_key_file"], &mut self.tls_key_file),
+            (&["identity_key_file"], &mut self.identity_key_file),
+            (&["acme", "cache_dir"], &mut self.acme.cache_dir),
+            (&["admission", "allow_file"], &mut self.admission.allow_file),
+            (
+                &["admission", "pending_file"],
+                &mut self.admission.pending_file,
+            ),
+            (&["admission", "audit_file"], &mut self.admission.audit_file),
+        ];
+        for (keys, path) in defaulted {
+            if is_written(document, keys) {
+                refuse_state_left_in_cwd(&keys.join("."), path, base, cwd)?;
+                resolve_in_place(path, base);
+            }
         }
+        // These default to unset, so a value can only have come from the file.
+        for path in [self.decoy_root.as_mut(), self.prekey_bundle_file.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            resolve_in_place(path, base);
+        }
+        Ok(())
+    }
+}
+
+/// Whether the parsed configuration document sets the nested key `keys`.
+fn is_written(document: &serde_json::Value, keys: &[&str]) -> bool {
+    keys.iter()
+        .try_fold(document, |value, key| value.get(key))
+        .is_some()
+}
+
+/// Refuse a written relative path to existing state that now resolves to a
+/// missing file beside the configuration while the same relative path still
+/// exists in the working directory (where earlier releases resolved it).
+fn refuse_state_left_in_cwd(
+    key: &str,
+    path: &Path,
+    base: &Path,
+    cwd: Option<&Path>,
+) -> anyhow::Result<()> {
+    let Some(cwd) = cwd else { return Ok(()) };
+    if path.is_absolute() {
+        return Ok(());
+    }
+    let beside = base.join(path);
+    let old = cwd.join(path);
+    if beside != old && !beside.exists() && old.exists() {
+        anyhow::bail!(
+            "`{key}` is the relative path {path:?}, which now resolves beside the \
+             configuration file to {beside:?}. That does not exist, but {old:?} in \
+             the working directory does. Move it to {beside:?} or write its absolute \
+             path in the configuration."
+        );
+    }
+    Ok(())
+}
+
+/// Join a relative path (including `./` and `../`) onto `base` without
+/// requiring the destination to exist. Absolute paths are left unchanged.
+fn resolve_in_place(path: &mut PathBuf, base: &Path) {
+    if path.is_relative() {
+        *path = base.join(&*path);
     }
 }
 
@@ -792,5 +908,208 @@ mod tests {
             load_str("nestedtypo", "[server]\n\n[server.tun]\nenabledd = true\n").unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("enabledd"), "error should name the key: {msg}");
+    }
+
+    #[test]
+    fn config_paths_resolve_beside_the_file_in_toml_and_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("server config 配置");
+        std::fs::create_dir(&directory).unwrap();
+        let identity = rvpn_core::crypto::IdentityKey::generate();
+        identity.save(&directory.join("identity.key")).unwrap();
+        let raw = r#"
+bind_address = "127.0.0.1:19443"
+tls_cert_file = "./certs/cert.pem"
+tls_key_file = "./certs/key.pem"
+identity_key_file = "./identity.key"
+prekey_bundle_file = "./bundle.json"
+decoy_root = "./website"
+[acme]
+cache_dir = "./cache/acme"
+"#;
+        let root: ServerConfig = toml::from_str(raw).unwrap();
+        let wrapped_toml = format!("[server]\n{}", raw.replace("[acme]", "[server.acme]"));
+        let root_json = serde_json::to_string(&root).unwrap();
+        for (name, contents) in [
+            ("root.toml", raw.to_string()),
+            ("wrapped.toml", wrapped_toml),
+            ("root.json", root_json),
+        ] {
+            let path = directory.join(name);
+            std::fs::write(&path, contents).unwrap();
+            let config = ServerConfig::load(&path).unwrap();
+            assert_eq!(config.bind_address, "127.0.0.1:19443");
+            assert_eq!(config.tls_cert_file, directory.join("certs/cert.pem"));
+            assert_eq!(config.tls_key_file, directory.join("certs/key.pem"));
+            assert_eq!(
+                config.prekey_bundle_file,
+                Some(directory.join("bundle.json"))
+            );
+            assert_eq!(config.decoy_root, Some(directory.join("website")));
+            assert_eq!(config.acme.cache_dir, directory.join("cache/acme"));
+            let loaded = rvpn_core::crypto::IdentityKey::load(&config.identity_key_file).unwrap();
+            assert_eq!(loaded.verifying_key, identity.verifying_key);
+        }
+    }
+
+    #[test]
+    fn absolute_paths_are_preserved_and_missing_destinations_need_not_exist() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = ServerConfig {
+            tls_cert_file: temp.path().join("cert.pem"),
+            tls_key_file: temp.path().join("key.pem"),
+            identity_key_file: temp.path().join("identity.key"),
+            prekey_bundle_file: Some(temp.path().join("bundle.json")),
+            decoy_root: Some(temp.path().join("site")),
+            acme: AcmeConfig {
+                cache_dir: temp.path().join("cache"),
+                ..AcmeConfig::default()
+            },
+            ..ServerConfig::default()
+        };
+        let path = temp.path().join("server.json");
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let loaded = ServerConfig::load(&path).unwrap();
+        assert_eq!(loaded.tls_cert_file, config.tls_cert_file);
+        assert_eq!(loaded.tls_key_file, config.tls_key_file);
+        assert_eq!(loaded.identity_key_file, config.identity_key_file);
+        assert_eq!(loaded.prekey_bundle_file, config.prekey_bundle_file);
+        assert_eq!(loaded.decoy_root, config.decoy_root);
+        assert_eq!(loaded.acme.cache_dir, config.acme.cache_dir);
+    }
+
+    #[test]
+    fn defaulted_paths_are_not_moved_beside_config() {
+        // Keys the file never sets keep their serde defaults verbatim, so an
+        // existing deployment that relies on the working directory keeps
+        // finding its certificates, identity key and ACME cache.
+        let temp = tempfile::tempdir().unwrap();
+        for (name, contents) in [
+            ("root.toml", "bind_address = \"127.0.0.1:19443\"\n"),
+            (
+                "wrapped.toml",
+                "[server]\nbind_address = \"127.0.0.1:19443\"\n",
+            ),
+            ("root.json", r#"{"bind_address": "127.0.0.1:19443"}"#),
+        ] {
+            let path = temp.path().join(name);
+            std::fs::write(&path, contents).unwrap();
+            let config = ServerConfig::load(&path).unwrap();
+            let defaults = ServerConfig::default();
+            assert_eq!(config.tls_cert_file, defaults.tls_cert_file, "{name}");
+            assert_eq!(config.tls_key_file, defaults.tls_key_file, "{name}");
+            assert_eq!(
+                config.identity_key_file, defaults.identity_key_file,
+                "{name}"
+            );
+            assert_eq!(config.acme.cache_dir, defaults.acme.cache_dir, "{name}");
+            assert!(config.tls_cert_file.is_relative(), "{name}");
+            assert_eq!(
+                config.admission.allow_file, defaults.admission.allow_file,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn state_left_in_working_directory_refuses_to_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let conf = temp.path().join("conf");
+        let work = temp.path().join("work");
+        std::fs::create_dir(&conf).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        let path = conf.join("server.toml");
+        std::fs::write(
+            &path,
+            "[server]\nidentity_key_file = \"keys/server_identity.key\"\n\
+             [server.admission]\nallow_file = \"clients.json\"\n",
+        )
+        .unwrap();
+
+        // Neither location exists: loads as before.
+        let config = ServerConfig::load_from(&path, Some(&work)).unwrap();
+        assert_eq!(
+            config.identity_key_file,
+            conf.join("keys/server_identity.key")
+        );
+
+        // Only the old working-directory identity key exists: refuse.
+        std::fs::create_dir(work.join("keys")).unwrap();
+        std::fs::write(work.join("keys/server_identity.key"), "old").unwrap();
+        let msg = format!(
+            "{:#}",
+            ServerConfig::load_from(&path, Some(&work)).unwrap_err()
+        );
+        assert!(msg.contains("identity_key_file"), "{msg}");
+        assert!(
+            msg.contains(&format!("{:?}", conf.join("keys/server_identity.key"))),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(&format!("{:?}", work.join("keys/server_identity.key"))),
+            "{msg}"
+        );
+
+        // The key has been moved beside the config: loads.
+        std::fs::create_dir(conf.join("keys")).unwrap();
+        std::fs::write(conf.join("keys/server_identity.key"), "new").unwrap();
+        assert!(ServerConfig::load_from(&path, Some(&work)).is_ok());
+
+        // Nested keys are checked too: an admission allow-list left behind.
+        std::fs::write(work.join("clients.json"), "{}").unwrap();
+        let msg = format!(
+            "{:#}",
+            ServerConfig::load_from(&path, Some(&work)).unwrap_err()
+        );
+        assert!(msg.contains("admission.allow_file"), "{msg}");
+    }
+
+    #[test]
+    fn written_admission_paths_resolve_beside_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("etc");
+        std::fs::create_dir(&directory).unwrap();
+        let admission = "allow_file = \"./clients.json\"\n\
+                         pending_file = \"state/pending.json\"\n\
+                         audit_file = \"/var/log/rvpn-audit.log\"\n";
+        for (name, contents) in [
+            ("root.toml", format!("[admission]\n{admission}")),
+            (
+                "wrapped.toml",
+                format!("[server]\n[server.admission]\n{admission}"),
+            ),
+            (
+                "root.json",
+                r#"{"admission": {"allow_file": "./clients.json",
+                    "pending_file": "state/pending.json",
+                    "audit_file": "/var/log/rvpn-audit.log"}}"#
+                    .to_string(),
+            ),
+        ] {
+            let path = directory.join(name);
+            std::fs::write(&path, contents).unwrap();
+            let config = ServerConfig::load(&path).unwrap();
+            assert_eq!(
+                config.admission.allow_file,
+                directory.join("clients.json"),
+                "{name}"
+            );
+            assert_eq!(
+                config.admission.pending_file,
+                directory.join("state/pending.json"),
+                "{name}"
+            );
+            assert_eq!(
+                config.admission.audit_file,
+                PathBuf::from("/var/log/rvpn-audit.log"),
+                "{name}"
+            );
+            // Unwritten siblings keep their defaults.
+            assert_eq!(
+                config.identity_key_file,
+                ServerConfig::default().identity_key_file,
+                "{name}"
+            );
+        }
     }
 }
