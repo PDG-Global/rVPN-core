@@ -184,52 +184,136 @@ pub struct ServerEntry {
 pub use rvpn_split_tunnel::RoutingRule;
 
 impl ClientConfig {
-    /// Load configuration and anchor its relative file paths to its directory.
+    /// Load configuration from file.
+    ///
+    /// Relative file paths that the file itself sets are resolved beside the
+    /// configuration file. Paths left to their serde defaults (for example
+    /// `identity_key_file` and `server_identity.known_hosts_file`) are not
+    /// rewritten and keep resolving against the working directory.
+    ///
+    /// Loading fails if a written relative path to existing state (identity
+    /// key, data directory, known-hosts pin store) is missing beside the
+    /// configuration file but present in the working directory, where
+    /// earlier releases looked for it.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let path = resolve_path(path, &std::env::current_dir()?);
+        Self::load_from(path, std::env::current_dir().ok().as_deref())
+    }
+
+    /// [`Self::load`] with the working directory passed in (`None` if it
+    /// cannot be read, which skips the moved-file check).
+    fn load_from(path: &Path, cwd: Option<&Path>) -> anyhow::Result<Self> {
+        let path = std::path::absolute(path)?;
         let content = std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read client configuration: {}", path.display()))?;
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
-        let mut config: Self = match ext {
-            "toml" => toml::from_str(&content)?,
-            "json" => serde_json::from_str(&content)?,
+        let (mut config, document): (Self, serde_json::Value) = match ext {
+            "toml" => (
+                toml::from_str(&content)?,
+                serde_json::to_value(toml::from_str::<toml::Value>(&content)?)?,
+            ),
+            "json" => (
+                serde_json::from_str(&content)?,
+                serde_json::from_str(&content)?,
+            ),
             _ => anyhow::bail!("Unsupported config format: {}", ext),
         };
         let base = path
             .parent()
             .context("Configuration path has no parent directory")?;
+        config.resolve_written_paths(&document, base, cwd)?;
+        Ok(config)
+    }
+
+    /// Anchor the relative paths written in `document` to `base`.
+    fn resolve_written_paths(
+        &mut self,
+        document: &serde_json::Value,
+        base: &Path,
+        cwd: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        // These fields have non-empty serde defaults, so only rewrite them
+        // when the key is present in the file. Moving a defaulted path would
+        // relocate existing state on upgrade (a missing known-hosts file
+        // silently re-pins the server on the next connection). All three
+        // name existing state, so a written one is also checked for having
+        // been left behind in the working directory.
+        let defaulted: [(&[&str], &mut PathBuf); 3] = [
+            (&["identity_key_file"], &mut self.identity_key_file),
+            (&["data_dir"], &mut self.data_dir),
+            (
+                &["server_identity", "known_hosts_file"],
+                &mut self.server_identity.known_hosts_file,
+            ),
+        ];
+        for (keys, file) in defaulted {
+            if is_written(document, keys) {
+                refuse_state_left_in_cwd(&keys.join("."), file, base, cwd)?;
+                resolve_in_place(file, base);
+            }
+        }
+        // These default to unset (or are required), so a value can only
+        // have come from the file.
+        let split = &mut self.split_tunnel;
         for file in [
-            Some(&mut config.identity_key_file),
-            config.prekey_bundle.as_mut(),
-            Some(&mut config.data_dir),
-            Some(&mut config.server_identity.known_hosts_file),
-            config.split_tunnel.bypass_networks_file.as_mut(),
-            config.split_tunnel.bypass_domains_file.as_mut(),
-            config.split_tunnel.tunnel_networks_file.as_mut(),
-            config.split_tunnel.tunnel_domains_file.as_mut(),
-            config.split_tunnel.ad_block_file.as_mut(),
-            config.split_tunnel.country_ips_file.as_mut(),
+            self.prekey_bundle.as_mut(),
+            split.bypass_networks_file.as_mut(),
+            split.bypass_domains_file.as_mut(),
+            split.tunnel_networks_file.as_mut(),
+            split.tunnel_domains_file.as_mut(),
+            split.ad_block_file.as_mut(),
+            split.country_ips_file.as_mut(),
         ]
         .into_iter()
         .flatten()
+        .chain(self.extra_servers.iter_mut().map(|s| &mut s.prekey_bundle))
         {
-            *file = resolve_path(file, base);
+            resolve_in_place(file, base);
         }
-        for server in &mut config.extra_servers {
-            server.prekey_bundle = resolve_path(&server.prekey_bundle, base);
-        }
-        Ok(config)
+        Ok(())
     }
 }
 
-/// Resolve native relative paths (including ./ and ../) without requiring the
-/// destination to exist. Absolute paths keep their original meaning.
-fn resolve_path(path: &Path, base: &Path) -> PathBuf {
+/// Whether the parsed configuration document sets the nested key `keys`.
+fn is_written(document: &serde_json::Value, keys: &[&str]) -> bool {
+    keys.iter()
+        .try_fold(document, |value, key| value.get(key))
+        .is_some()
+}
+
+/// Refuse a written relative path to existing state that now resolves to a
+/// missing file beside the configuration while the same relative path still
+/// exists in the working directory (where earlier releases resolved it).
+/// Loading anyway would start from empty state, which for the known-hosts
+/// file means silently re-pinning the server.
+fn refuse_state_left_in_cwd(
+    key: &str,
+    path: &Path,
+    base: &Path,
+    cwd: Option<&Path>,
+) -> anyhow::Result<()> {
+    let Some(cwd) = cwd else { return Ok(()) };
     if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
+        return Ok(());
+    }
+    let beside = base.join(path);
+    let old = cwd.join(path);
+    if beside != old && !beside.exists() && old.exists() {
+        anyhow::bail!(
+            "`{key}` is the relative path {path:?}, which now resolves beside the \
+             configuration file to {beside:?}. That does not exist, but {old:?} in \
+             the working directory does. Move it to {beside:?} or write its absolute \
+             path in the configuration."
+        );
+    }
+    Ok(())
+}
+
+/// Join a relative path (including `./` and `../`) onto `base` without
+/// requiring the destination to exist. Absolute paths are left unchanged.
+fn resolve_in_place(path: &mut PathBuf, base: &Path) {
+    if path.is_relative() {
+        *path = base.join(&*path);
     }
 }
 
@@ -898,16 +982,153 @@ country_ips_file = "./rules/country-ips.json"
     #[test]
     fn absolute_config_paths_are_preserved() {
         let temp = tempfile::tempdir().unwrap();
-        let mut config = ClientConfig::default();
-        config.identity_key_file = temp.path().join("absolute.key");
-        config.prekey_bundle = Some(temp.path().join("absolute.json"));
-        config.data_dir = temp.path().join("state");
+        let config = ClientConfig {
+            identity_key_file: temp.path().join("absolute.key"),
+            prekey_bundle: Some(temp.path().join("absolute.json")),
+            data_dir: temp.path().join("state"),
+            ..ClientConfig::default()
+        };
         let path = temp.path().join("client.json");
         std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
         let loaded = ClientConfig::load(&path).unwrap();
         assert_eq!(loaded.identity_key_file, config.identity_key_file);
         assert_eq!(loaded.prekey_bundle, config.prekey_bundle);
         assert_eq!(loaded.data_dir, config.data_dir);
+    }
+
+    #[test]
+    fn defaulted_paths_are_not_moved_beside_config() {
+        // A config that never mentions these keys must keep the serde
+        // defaults verbatim (resolved against the working directory), so an
+        // upgrade does not relocate an existing known-hosts pin store.
+        let temp = tempfile::tempdir().unwrap();
+        for (name, contents) in [
+            (
+                "client.toml",
+                "server_address = \"wss://vpn.example.com\"\n",
+            ),
+            (
+                "client.json",
+                r#"{"server_address": "wss://vpn.example.com"}"#,
+            ),
+        ] {
+            let path = temp.path().join(name);
+            std::fs::write(&path, contents).unwrap();
+            let config = ClientConfig::load(&path).unwrap();
+            assert_eq!(
+                config.server_identity.known_hosts_file,
+                PathBuf::from("known_hosts.json"),
+                "{name}"
+            );
+            assert_eq!(
+                config.identity_key_file,
+                PathBuf::from("identity.key"),
+                "{name}"
+            );
+            assert_eq!(config.data_dir, default_data_dir(), "{name}");
+        }
+    }
+
+    #[test]
+    fn known_hosts_left_in_working_directory_refuses_to_load() {
+        // An install that wrote a relative known_hosts_file and ran from
+        // another directory kept its pins in the working directory. After
+        // the upgrade the path resolves beside the config; loading an empty
+        // store there would silently re-pin, so loading must fail instead.
+        let temp = tempfile::tempdir().unwrap();
+        let conf = temp.path().join("conf");
+        let work = temp.path().join("work");
+        std::fs::create_dir(&conf).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        let path = conf.join("client.toml");
+        std::fs::write(
+            &path,
+            "[server_identity]\nknown_hosts_file = \"known_hosts.json\"\n",
+        )
+        .unwrap();
+
+        // Neither location exists: loads as before (fresh install).
+        let config = ClientConfig::load_from(&path, Some(&work)).unwrap();
+        assert_eq!(
+            config.server_identity.known_hosts_file,
+            conf.join("known_hosts.json")
+        );
+
+        // Only the old working-directory location exists: refuse.
+        std::fs::write(work.join("known_hosts.json"), "{}").unwrap();
+        let err = ClientConfig::load_from(&path, Some(&work)).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("known_hosts_file"), "{msg}");
+        assert!(
+            msg.contains(&format!("{:?}", conf.join("known_hosts.json"))),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(&format!("{:?}", work.join("known_hosts.json"))),
+            "{msg}"
+        );
+
+        // Running from the config directory is the same location: fine.
+        assert!(ClientConfig::load_from(&path, Some(&conf)).is_ok());
+
+        // The file has been moved beside the config: loads.
+        std::fs::write(conf.join("known_hosts.json"), "{}").unwrap();
+        let config = ClientConfig::load_from(&path, Some(&work)).unwrap();
+        assert_eq!(
+            config.server_identity.known_hosts_file,
+            conf.join("known_hosts.json")
+        );
+    }
+
+    #[test]
+    fn defaulted_known_hosts_is_not_checked_against_working_directory() {
+        // The guard only applies to written keys: an unwritten default keeps
+        // resolving against the working directory, where the file is.
+        let temp = tempfile::tempdir().unwrap();
+        let conf = temp.path().join("conf");
+        let work = temp.path().join("work");
+        std::fs::create_dir(&conf).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(work.join("known_hosts.json"), "{}").unwrap();
+        let path = conf.join("client.toml");
+        std::fs::write(&path, "server_address = \"wss://vpn.example.com\"\n").unwrap();
+        let config = ClientConfig::load_from(&path, Some(&work)).unwrap();
+        assert_eq!(
+            config.server_identity.known_hosts_file,
+            PathBuf::from("known_hosts.json")
+        );
+    }
+
+    #[test]
+    fn written_relative_known_hosts_resolves_beside_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("conf");
+        std::fs::create_dir(&directory).unwrap();
+        for (name, contents) in [
+            (
+                "client.toml",
+                "[server_identity]\nknown_hosts_file = \"pins/known_hosts.json\"\n",
+            ),
+            (
+                "client.json",
+                r#"{"server_identity": {"known_hosts_file": "pins/known_hosts.json"}}"#,
+            ),
+        ] {
+            let path = directory.join(name);
+            std::fs::write(&path, contents).unwrap();
+            let config = ClientConfig::load(&path).unwrap();
+            assert_eq!(
+                config.server_identity.known_hosts_file,
+                directory.join("pins/known_hosts.json"),
+                "{name}"
+            );
+            // Only the key that was written moves.
+            assert_eq!(
+                config.identity_key_file,
+                PathBuf::from("identity.key"),
+                "{name}"
+            );
+        }
     }
 
     #[test]
