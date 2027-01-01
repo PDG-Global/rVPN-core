@@ -1723,32 +1723,41 @@ pub unsafe extern "C" fn rvpn_get_bypass_ips_for_countries(
     let mut loaded_from_file = false;
 
     if !country_ips_file.is_null() {
-        if let Ok(path_str) = CStr::from_ptr(country_ips_file).to_str() {
-            if !path_str.is_empty() {
-                match std::fs::read_to_string(path_str) {
-                    Ok(content) => {
-                        match serde_json::from_str::<std::collections::HashMap<String, Vec<String>>>(
-                            &content,
-                        ) {
-                            Ok(map) => {
-                                for cc in &country_codes {
-                                    if let Some(cidrs) = map.get(cc.as_str()) {
-                                        all_cidrs.extend(cidrs.iter().cloned());
-                                    }
-                                }
-                                loaded_from_file = true;
-                                info!(
-                                    "[IOS_TUN_FFI] Loaded {} IPs from {}",
-                                    all_cidrs.len(),
-                                    path_str
-                                );
-                            }
-                            Err(e) => error!("[IOS_TUN_FFI] Failed to parse {}: {}", path_str, e),
-                        }
-                    }
-                    Err(e) => error!("[IOS_TUN_FFI] Failed to read {}: {}", path_str, e),
+        let path_str = match CStr::from_ptr(country_ips_file).to_str() {
+            Ok(path) => path,
+            Err(e) => {
+                error!("[IOS_TUN_FFI] Invalid country IP file path: {}", e);
+                return std::ptr::null_mut();
+            }
+        };
+        if !path_str.is_empty() {
+            let content = match std::fs::read_to_string(path_str) {
+                Ok(content) => content,
+                Err(e) => {
+                    error!("[IOS_TUN_FFI] Failed to read {}: {}", path_str, e);
+                    return std::ptr::null_mut();
+                }
+            };
+            let map = match serde_json::from_str::<std::collections::HashMap<String, Vec<String>>>(
+                &content,
+            ) {
+                Ok(map) => map,
+                Err(e) => {
+                    error!("[IOS_TUN_FFI] Failed to parse {}: {}", path_str, e);
+                    return std::ptr::null_mut();
+                }
+            };
+            for cc in &country_codes {
+                if let Some(cidrs) = map.get(cc.as_str()) {
+                    all_cidrs.extend(cidrs.iter().cloned());
                 }
             }
+            loaded_from_file = true;
+            info!(
+                "[IOS_TUN_FFI] Loaded {} IPs from {}",
+                all_cidrs.len(),
+                path_str
+            );
         }
     }
 
@@ -1837,32 +1846,41 @@ pub unsafe extern "C" fn rvpn_get_bypass_domains_for_countries(
     let mut loaded_from_file = false;
 
     if !country_domains_file.is_null() {
-        if let Ok(path_str) = CStr::from_ptr(country_domains_file).to_str() {
-            if !path_str.is_empty() {
-                match std::fs::read_to_string(path_str) {
-                    Ok(content) => {
-                        match serde_json::from_str::<std::collections::HashMap<String, Vec<String>>>(
-                            &content,
-                        ) {
-                            Ok(map) => {
-                                for cc in &country_codes {
-                                    if let Some(domains) = map.get(cc.as_str()) {
-                                        all_domains.extend(domains.iter().cloned());
-                                    }
-                                }
-                                loaded_from_file = true;
-                                info!(
-                                    "[IOS_TUN_FFI] Loaded {} domains from {}",
-                                    all_domains.len(),
-                                    path_str
-                                );
-                            }
-                            Err(e) => error!("[IOS_TUN_FFI] Failed to parse {}: {}", path_str, e),
-                        }
-                    }
-                    Err(e) => error!("[IOS_TUN_FFI] Failed to read {}: {}", path_str, e),
+        let path_str = match CStr::from_ptr(country_domains_file).to_str() {
+            Ok(path) => path,
+            Err(e) => {
+                error!("[IOS_TUN_FFI] Invalid country domain file path: {}", e);
+                return std::ptr::null_mut();
+            }
+        };
+        if !path_str.is_empty() {
+            let content = match std::fs::read_to_string(path_str) {
+                Ok(content) => content,
+                Err(e) => {
+                    error!("[IOS_TUN_FFI] Failed to read {}: {}", path_str, e);
+                    return std::ptr::null_mut();
+                }
+            };
+            let map = match serde_json::from_str::<std::collections::HashMap<String, Vec<String>>>(
+                &content,
+            ) {
+                Ok(map) => map,
+                Err(e) => {
+                    error!("[IOS_TUN_FFI] Failed to parse {}: {}", path_str, e);
+                    return std::ptr::null_mut();
+                }
+            };
+            for cc in &country_codes {
+                if let Some(domains) = map.get(cc.as_str()) {
+                    all_domains.extend(domains.iter().cloned());
                 }
             }
+            loaded_from_file = true;
+            info!(
+                "[IOS_TUN_FFI] Loaded {} domains from {}",
+                all_domains.len(),
+                path_str
+            );
         }
     }
 
