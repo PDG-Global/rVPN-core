@@ -57,7 +57,7 @@ use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use tokio::sync::mpsc;
-use tracing::debug;
+use tracing::info;
 
 /// Per-resolver timeout; a whole lookup stays under ~2.5s.
 const PER_RESOLVER_TIMEOUT: Duration = Duration::from_millis(2_000);
@@ -420,17 +420,21 @@ impl TunnelDnsClient {
         qtype: RecordType,
         uplink: &Uplink,
     ) -> Result<Vec<(IpAddr, u32)>> {
-        let deadline = Instant::now() + TOTAL_LOOKUP_BUDGET;
+        let lookup_start = Instant::now();
+        let deadline = lookup_start + TOTAL_LOOKUP_BUDGET;
         // Dead-server memory = ordering hint only (round-8 parity):
         // unmarked first (stable), marked last (stable), never skipped,
         // marks never expire, any success clears the mark.
         let order = self.walk_order();
         let total = order.len();
         let mut failures = 0usize;
+        let mut stats = FailureStats::default();
+        let mut exhausted_budget = false;
         for (pos, i) in order.into_iter().enumerate() {
             let resolver = &self.resolvers[i];
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining < Duration::from_millis(50) {
+                exhausted_budget = true;
                 break;
             }
             // Split the remaining budget across the remaining resolvers
@@ -441,6 +445,7 @@ impl TunnelDnsClient {
             // list behaves exactly as before.
             let share = remaining / (total - pos) as u32;
             let per = remaining.min(PER_RESOLVER_TIMEOUT).min(share);
+            let attempt_start = Instant::now();
             match self.query_one(*resolver, name, qtype, per, uplink).await {
                 Ok(ips) => {
                     self.mark(i, false);
@@ -448,6 +453,12 @@ impl TunnelDnsClient {
                 }
                 Err(e) => {
                     failures += 1;
+                    let elapsed_ms = attempt_start.elapsed().as_millis();
+                    let kind = e
+                        .downcast_ref::<QueryFailure>()
+                        .map(QueryFailure::kind)
+                        .unwrap_or(FailureKind::Other);
+                    stats.record(kind);
                     match e.downcast_ref::<QueryFailure>() {
                         // A server-sent status answered, or a LOCAL
                         // condition (port-draw exhaustion, uplink down,
@@ -468,10 +479,36 @@ impl TunnelDnsClient {
                         // closed, parse failure): local, no mark.
                         None => {}
                     }
-                    debug!("custom DNS resolver {resolver} failed for {name}: {e}");
+                    // info level: device field logs capture info, and #183
+                    // could not classify fast failures from debug-only lines.
+                    info!(
+                        "custom DNS resolver {} failed (qtype={:?}): kind={} elapsed_ms={} error={:#}",
+                        resolver,
+                        qtype,
+                        kind.as_str(),
+                        elapsed_ms,
+                        e
+                    );
                 }
             }
         }
+        info!(
+            "custom DNS lookup failed (qtype={:?}): attempts={}/{} failures={} elapsed_ms={} budget_exhausted={} timeouts={} servfail={} refused={} truncated={} injection={} not_ready={} no_free_port={} other={}",
+            qtype,
+            stats.total(),
+            total,
+            failures,
+            lookup_start.elapsed().as_millis(),
+            exhausted_budget,
+            stats.timeout,
+            stats.servfail,
+            stats.refused,
+            stats.truncated,
+            stats.injection,
+            stats.not_ready,
+            stats.no_free_port,
+            stats.other,
+        );
         Err(anyhow!(
             "all {} custom resolvers failed for {}",
             failures,
@@ -684,6 +721,71 @@ fn reply_pre_matches(msg: &Message, txid: u16, fqdn: &Name, qtype: RecordType) -
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureKind {
+    Timeout,
+    Refused,
+    ServFail,
+    Truncated,
+    Injection,
+    NotReady,
+    NoFreePort,
+    Other,
+}
+
+impl FailureKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            FailureKind::Timeout => "timeout",
+            FailureKind::Refused => "refused",
+            FailureKind::ServFail => "servfail",
+            FailureKind::Truncated => "truncated",
+            FailureKind::Injection => "injection",
+            FailureKind::NotReady => "not_ready",
+            FailureKind::NoFreePort => "no_free_port",
+            FailureKind::Other => "other",
+        }
+    }
+}
+
+#[derive(Default)]
+struct FailureStats {
+    timeout: usize,
+    servfail: usize,
+    refused: usize,
+    truncated: usize,
+    injection: usize,
+    not_ready: usize,
+    no_free_port: usize,
+    other: usize,
+}
+
+impl FailureStats {
+    fn record(&mut self, kind: FailureKind) {
+        match kind {
+            FailureKind::Timeout => self.timeout += 1,
+            FailureKind::ServFail => self.servfail += 1,
+            FailureKind::Refused => self.refused += 1,
+            FailureKind::Truncated => self.truncated += 1,
+            FailureKind::Injection => self.injection += 1,
+            FailureKind::NotReady => self.not_ready += 1,
+            FailureKind::NoFreePort => self.no_free_port += 1,
+            FailureKind::Other => self.other += 1,
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.timeout
+            + self.servfail
+            + self.refused
+            + self.truncated
+            + self.injection
+            + self.not_ready
+            + self.no_free_port
+            + self.other
+    }
+}
+
 /// Server-sent failure kinds; anything else marks the resolver dead.
 #[derive(Debug)]
 pub enum QueryFailure {
@@ -715,6 +817,20 @@ impl std::fmt::Display for QueryFailure {
     }
 }
 impl std::error::Error for QueryFailure {}
+
+impl QueryFailure {
+    fn kind(&self) -> FailureKind {
+        match self {
+            QueryFailure::Timeout => FailureKind::Timeout,
+            QueryFailure::Refused => FailureKind::Refused,
+            QueryFailure::ServFail => FailureKind::ServFail,
+            QueryFailure::Truncated => FailureKind::Truncated,
+            QueryFailure::Injection => FailureKind::Injection,
+            QueryFailure::NotReady => FailureKind::NotReady,
+            QueryFailure::NoFreePort => FailureKind::NoFreePort,
+        }
+    }
+}
 
 /// Only records whose owner is the queried name or on its CNAME chain
 /// count (stray answers are not answers).
@@ -1766,5 +1882,132 @@ mod tests {
         );
         h1.abort();
         h2.abort();
+    }
+
+    #[test]
+    fn failure_kind_maps_all_query_failure_variants() {
+        assert_eq!(QueryFailure::Timeout.kind(), FailureKind::Timeout);
+        assert_eq!(QueryFailure::Refused.kind(), FailureKind::Refused);
+        assert_eq!(QueryFailure::ServFail.kind(), FailureKind::ServFail);
+        assert_eq!(QueryFailure::Truncated.kind(), FailureKind::Truncated);
+        assert_eq!(QueryFailure::Injection.kind(), FailureKind::Injection);
+        assert_eq!(QueryFailure::NotReady.kind(), FailureKind::NotReady);
+        assert_eq!(QueryFailure::NoFreePort.kind(), FailureKind::NoFreePort);
+        assert_eq!(FailureKind::Timeout.as_str(), "timeout");
+        assert_eq!(FailureKind::Injection.as_str(), "injection");
+        assert_eq!(FailureKind::NotReady.as_str(), "not_ready");
+        assert_eq!(FailureKind::NoFreePort.as_str(), "no_free_port");
+        assert_eq!(FailureKind::ServFail.as_str(), "servfail");
+        assert_eq!(FailureKind::Refused.as_str(), "refused");
+        assert_eq!(FailureKind::Truncated.as_str(), "truncated");
+        assert_eq!(FailureKind::Other.as_str(), "other");
+    }
+
+    #[test]
+    fn failure_stats_total_counts_each_class() {
+        let mut st = FailureStats::default();
+        for kind in [
+            FailureKind::Timeout,
+            FailureKind::ServFail,
+            FailureKind::Refused,
+            FailureKind::Truncated,
+            FailureKind::Injection,
+            FailureKind::NotReady,
+            FailureKind::NoFreePort,
+            FailureKind::Other,
+        ] {
+            st.record(kind);
+        }
+        st.record(FailureKind::Injection);
+        assert_eq!(st.injection, 2);
+        assert_eq!(st.other, 1);
+        assert_eq!(st.total(), 9);
+        assert_ne!(
+            st.total(),
+            2,
+            "stats must aggregate across distinct classes"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fast_injection_failure_emits_info_class_and_summary_logs() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<StdMutex<Vec<u8>>>);
+        struct BufWriter(Arc<StdMutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for SharedBuf {
+            type Writer = BufWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                BufWriter(self.0.clone())
+            }
+        }
+
+        let buf = SharedBuf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_target(false)
+            .with_writer(move || writer.make_writer())
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+
+        let fail: Uplink = Arc::new(|_packet: Vec<u8>| {
+            Box::pin(async move { Err(anyhow!("simulated uplink congestion")) })
+        });
+        let resolvers = [
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(8, 8, 8, 8),
+        ];
+        let c = client_with_uplink(&resolvers, fail);
+        let t0 = Instant::now();
+        let err = c.lookup("example.com.", RecordType::A).await.unwrap_err();
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        assert!(format!("{err}").contains("all 2 custom resolvers failed"));
+
+        drop(_guard);
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("kind=injection"), "info log has class tag: {out}");
+        assert!(out.contains("simulated uplink congestion"), "full cause chain logged: {out}");
+        assert!(
+            out.contains("custom DNS lookup failed (qtype=A):"),
+            "summary logged without domain name: {out}"
+        );
+        assert!(
+            !out.contains("example.com"),
+            "info logs must not add plaintext domain names: {out}"
+        );
+        assert!(out.contains("injection=2"), "summary counts injection=2: {out}");
+        assert!(out.contains("attempts=2/2"), "summary shows both resolvers tried: {out}");
+        assert!(!c.demux.is_marked_for_test(0), "injection must not mark resolver 0");
+    }
+
+    #[test]
+    fn context_wrapped_injection_downcasts_and_preserves_chain() {
+        let inj_err = anyhow::Error::new(QueryFailure::Injection)
+            .context("send_packet_to_server: channel full".to_string());
+        let kind = inj_err
+            .downcast_ref::<QueryFailure>()
+            .map(QueryFailure::kind)
+            .unwrap_or(FailureKind::Other);
+        assert_eq!(kind, FailureKind::Injection);
+        assert_ne!(
+            kind,
+            FailureKind::Other,
+            "context layer must not hide QueryFailure"
+        );
+        assert!(format!("{inj_err:#}").contains("channel full"));
     }
 }
