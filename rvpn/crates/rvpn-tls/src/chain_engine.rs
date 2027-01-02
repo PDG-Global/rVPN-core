@@ -1,5 +1,20 @@
-// Copyright (C) 2024-2025 PDG Global Limited (Hong Kong)
+// Copyright (C) 2024-2026 PDG Global Limited (Hong Kong)
 // SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rVPN.
+//
+// rVPN is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rVPN is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rVPN.  If not, see <https://www.gnu.org/licenses/>.
 //
 //! Windows server-certificate verification through the Windows chain engine
 //! (`CertGetCertificateChain` + `CertVerifyCertificateChainPolicy`), replacing
@@ -40,13 +55,27 @@
 //!   REFUSES the handshake.
 //! * Unreachable CRL/OCSP — offline, no revocation provider, or an
 //!   undetermined status (`CERT_TRUST_REVOCATION_STATUS_UNKNOWN` /
-//!   `CERT_TRUST_IS_OFFLINE_REVOCATION` / `CRYPT_E_REVOCATION_OFFLINE` /
-//!   `CRYPT_E_NO_REVOCATION_CHECK`) — must NOT block connecting: the chain
-//!   is accepted and the caller logs a warning. A VPN client that fails when
-//!   offline would be useless precisely when revocation data cannot be
-//!   fetched. Revocation retrievals are bounded by a 5-second URL timeout
-//!   and the accumulative-timeout flag so slow CRL/OCSP endpoints cannot
-//!   stall the handshake.
+//!   `CERT_TRUST_IS_OFFLINE_REVOCATION`) — must NOT block connecting: the
+//!   chain is accepted and the caller logs a warning. A VPN client that
+//!   fails when offline would be useless precisely when revocation data
+//!   cannot be fetched. Revocation retrievals are bounded by a 5-second URL
+//!   timeout and the accumulative-timeout flag so slow CRL/OCSP endpoints
+//!   cannot stall the handshake, the root is excluded from the check (roots
+//!   carry no CRL), and the SSL policy runs with
+//!   `CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS` so a revocation-
+//!   undetermined chain can never mask the hostname check. The policy
+//!   reports only the first error; the order of its checks is not
+//!   documented, and on the tested build the name check runs before
+//!   revocation, but on a build with the opposite order an unreachable CRL
+//!   would hide the name error behind the revocation error — the flag
+//!   guarantees the name check whatever the order.
+//!   The masking regression test builds its own chain engine with an
+//!   exclusive root (no store writes): the chain trusts the test root, so
+//!   the revocation error and the name error are both observable. (With the
+//!   default engine neither is observable for a synthetic chain: chain
+//!   trust is evaluated first, and CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG
+//!   does not suppress the untrusted-root error for the SSL policy —
+//!   observed policy_error 0x800B0109 with the flag set.)
 //!
 //! Resumed TLS handshakes carry no certificate flight, so the verify
 //! callback (and therefore this module) does not run for them; the full
@@ -61,15 +90,16 @@ use std::fmt;
 use anyhow::{Context, Result};
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{
-    CERT_E_CN_NO_MATCH, CERT_E_EXPIRED, CERT_E_UNTRUSTEDROOT, CRYPT_E_NO_REVOCATION_CHECK,
-    CRYPT_E_REVOCATION_OFFLINE, CRYPT_E_REVOKED,
+    CERT_E_CN_NO_MATCH, CERT_E_EXPIRED, CERT_E_UNTRUSTEDROOT, CRYPT_E_REVOKED,
 };
+#[cfg(test)]
+use windows::Win32::Foundation::{CRYPT_E_NO_REVOCATION_CHECK, CRYPT_E_REVOCATION_OFFLINE};
 use windows::Win32::Security::Cryptography::{
-    CERT_CHAIN_PARA, CERT_CHAIN_POLICY_FLAGS, CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_SSL,
-    CERT_CHAIN_POLICY_STATUS, CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT,
-    CERT_CHAIN_REVOCATION_CHECK_CHAIN, CERT_TRUST_IS_NOT_TIME_VALID,
-    CERT_TRUST_IS_OFFLINE_REVOCATION, CERT_TRUST_IS_REVOKED, CERT_TRUST_IS_UNTRUSTED_ROOT,
-    CERT_TRUST_REVOCATION_STATUS_UNKNOWN,
+    CERT_CHAIN_PARA, CERT_CHAIN_POLICY_FLAGS, CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS,
+    CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_SSL, CERT_CHAIN_POLICY_STATUS,
+    CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT, CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+    CERT_TRUST_IS_NOT_TIME_VALID, CERT_TRUST_IS_OFFLINE_REVOCATION, CERT_TRUST_IS_REVOKED,
+    CERT_TRUST_IS_UNTRUSTED_ROOT, CERT_TRUST_REVOCATION_STATUS_UNKNOWN, HCERTCHAINENGINE,
 };
 
 /// Raw outcome codes of a chain evaluation, kept as plain `u32`s so the
@@ -187,8 +217,8 @@ pub fn verify_server_chain_with_ops(
 /// 2. Hard chain trust errors refuse (expired and untrusted-root get their
 ///    dedicated refusal kinds; anything else fails closed as `Other`).
 ///    The revocation-undetermined bits are not errors and are masked out.
-/// 3. SSL policy errors refuse with the matching refusal kind — except the
-///    revocation-offline codes, which are not failures.
+/// 3. SSL policy errors refuse with the matching refusal kind (the
+///    revocation-offline codes cannot appear here — see the policy flags).
 /// 4. What remains is accepted: `TrustedRevocationUnknown` when revocation
 ///    could not be determined, otherwise `Trusted`.
 fn decide(status: ChainStatus) -> Result<ChainVerdict, ChainRefusal> {
@@ -213,11 +243,13 @@ fn decide(status: ChainStatus) -> Result<ChainVerdict, ChainRefusal> {
         return Err(ChainRefusal::Other);
     }
 
-    // 3. SSL policy errors (hostname match, validity, …). The
-    //    revocation-offline codes are not failures here — handled in step 4.
-    let revocation_offline_policy = status.policy_error == CRYPT_E_REVOCATION_OFFLINE.0 as u32
-        || status.policy_error == CRYPT_E_NO_REVOCATION_CHECK.0 as u32;
-    if status.policy_error != 0 && !revocation_offline_policy {
+    // 3. SSL policy errors (hostname match, validity, …) refuse. The
+    //    revocation-offline codes cannot legitimately appear here: the
+    //    policy runs with CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS, so
+    //    revocation-undetermined arrives only through the trust bits
+    //    (step 4) and can never mask the hostname check. If such a code ever
+    //    does surface in the policy error, it fails closed as `Other`.
+    if status.policy_error != 0 {
         return Err(match status.policy_error {
             e if e == CERT_E_EXPIRED.0 as u32 => ChainRefusal::Expired,
             e if e == CERT_E_CN_NO_MATCH.0 as u32 => ChainRefusal::NameMismatch,
@@ -229,8 +261,7 @@ fn decide(status: ChainStatus) -> Result<ChainVerdict, ChainRefusal> {
     // 4. Accepted; flag when revocation could not be determined.
     let revocation_unknown = status.trust_bits
         & (CERT_TRUST_REVOCATION_STATUS_UNKNOWN | CERT_TRUST_IS_OFFLINE_REVOCATION)
-        != 0
-        || revocation_offline_policy;
+        != 0;
     Ok(if revocation_unknown {
         ChainVerdict::TrustedRevocationUnknown
     } else {
@@ -257,16 +288,28 @@ fn evaluate_chain_win32(
     intermediates_der: &[&[u8]],
     hostname: &str,
 ) -> Result<ChainStatus> {
-    evaluate_chain_win32_flags(leaf_der, intermediates_der, hostname, 0)
+    evaluate_chain_win32_flags(
+        leaf_der,
+        intermediates_der,
+        hostname,
+        0,
+        CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS,
+        None,
+    )
 }
 
-/// [`evaluate_chain_win32`] with extra chain flags, for the AIA-disabled
-/// regression test (`CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL`).
+/// [`evaluate_chain_win32`] with extra chain flags
+/// (`CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL` in the regression tests), explicit
+/// SSL-policy `dwFlags` (the masking regression test runs the policy both
+/// without and with IGNORE_ALL_REV_UNKNOWN_FLAGS), and an optional private
+/// chain engine (the masking test's exclusive-root engine).
 fn evaluate_chain_win32_flags(
     leaf_der: &[u8],
     intermediates_der: &[&[u8]],
     hostname: &str,
     extra_chain_flags: u32,
+    policy_flags: CERT_CHAIN_POLICY_FLAGS,
+    chain_engine: Option<HCERTCHAINENGINE>,
 ) -> Result<ChainStatus> {
     use std::ffi::c_void;
 
@@ -331,12 +374,15 @@ fn evaluate_chain_win32_flags(
     let mut chain: *mut CERT_CHAIN_CONTEXT = std::ptr::null_mut();
     unsafe {
         CertGetCertificateChain(
-            None,
+            chain_engine,
             cert.0,
             None,
             additional_store.as_ref().map(|s| s.0),
             &chain_para,
-            CERT_CHAIN_REVOCATION_CHECK_CHAIN
+            // Exclude the root from the revocation check: roots carry no
+            // CRL, so checking it would set REVOCATION_STATUS_UNKNOWN on
+            // every connection and log a spurious warning each time.
+            CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
                 | CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT
                 | extra_chain_flags,
             None,
@@ -363,7 +409,13 @@ fn evaluate_chain_win32_flags(
     };
     let policy_para = CERT_CHAIN_POLICY_PARA {
         cbSize: std::mem::size_of::<CERT_CHAIN_POLICY_PARA>() as u32,
-        dwFlags: CERT_CHAIN_POLICY_FLAGS(0),
+        // Revocation-undetermined must never mask the hostname check: the
+        // SSL policy reports only the FIRST error and the order of its
+        // checks is not documented. The production call passes
+        // IGNORE_ALL_REV_UNKNOWN, which guarantees the name check whatever
+        // the order; revocation-undetermined then arrives only through the
+        // chain trust bits.
+        dwFlags: policy_flags,
         pvExtraPolicyPara: &mut https_para as *mut HTTPSPolicyCallbackData as *mut c_void,
     };
     let mut policy_status = CERT_CHAIN_POLICY_STATUS {
@@ -544,17 +596,23 @@ mod tests {
         assert_eq!(refusal, ChainRefusal::Expired);
     }
 
-    /// CRL/OCSP unreachable: the chain is otherwise valid and revocation is
-    /// undetermined, so the handshake is ACCEPTED with the revocation-unknown
-    /// flag (offline must not block connecting).
+    /// Revocation-offline codes in the POLICY error refuse (fail closed as
+    /// `Other`): the policy runs with
+    /// `CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS` precisely so these
+    /// codes can no longer arrive masked ahead of the hostname check —
+    /// revocation-undetermined is accepted only via the trust bits.
     #[test]
-    fn revocation_undetermined_offline_accepts() {
-        let v = verdict_of(ChainStatus {
-            trust_bits: CERT_TRUST_REVOCATION_STATUS_UNKNOWN | CERT_TRUST_IS_OFFLINE_REVOCATION,
+    fn revocation_offline_policy_error_is_refused() {
+        let refusal = refusal_of(ChainStatus {
+            trust_bits: 0,
             policy_error: CRYPT_E_REVOCATION_OFFLINE.0 as u32,
-        })
-        .expect("revocation-undetermined chain must be accepted");
-        assert_eq!(v, ChainVerdict::TrustedRevocationUnknown);
+        });
+        assert_eq!(refusal, ChainRefusal::Other);
+        let refusal = refusal_of(ChainStatus {
+            trust_bits: 0,
+            policy_error: CRYPT_E_NO_REVOCATION_CHECK.0 as u32,
+        });
+        assert_eq!(refusal, ChainRefusal::Other);
     }
 
     /// Definitively revoked certificate: REFUSED, and definitive revocation
@@ -712,6 +770,8 @@ mod tests {
             &[inter_der, root_der],
             "vpn.example.com",
             CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
+            CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS,
+            None,
         )
         .expect("chain evaluation must not fail at the API level");
         assert_eq!(
@@ -739,12 +799,231 @@ mod tests {
             &[],
             "vpn.example.com",
             CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
+            CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS,
+            None,
         )
         .expect("control chain evaluation must not fail at the API level");
         assert_ne!(
             control.trust_bits & CERT_TRUST_IS_PARTIAL_CHAIN,
             0,
             "without the handshake intermediates the chain must be partial"
+        );
+    }
+
+    /// Frees a private chain engine on every exit path (tests only).
+    struct ChainEngineGuard(HCERTCHAINENGINE);
+
+    impl Drop for ChainEngineGuard {
+        fn drop(&mut self) {
+            unsafe {
+                windows::Win32::Security::Cryptography::CertFreeCertificateChainEngine(Some(self.0))
+            }
+        }
+    }
+
+    /// Revocation-undetermined must never mask the checks that come after
+    /// it. The SSL policy reports only the FIRST error, so without
+    /// CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS the revocation error
+    /// is what decide() sees for a chain whose CRL is unreachable — and the
+    /// pre-fix decide() ACCEPTED that error as "revocation unknown",
+    /// without ever learning what the name check (or any later check)
+    /// would have said. With the production flags the revocation error
+    /// never reaches the policy status: it arrives only through the trust
+    /// bits.
+    ///
+    /// The chain is trusted WITHOUT any store write by building it with a
+    /// private chain engine whose exclusive root is an in-memory store
+    /// holding only the rcgen root (CERT_CHAIN_ENGINE_CONFIG.hExclusiveRoot,
+    /// Windows 7+). The leaf carries a CRL URL that cache-only retrieval
+    /// cannot fetch, so revocation is undetermined in every run:
+    ///
+    /// * Run A (correct name, flags 0) proves the test sits in the region
+    ///   the fix is about: the policy reports the revocation error.
+    /// * Run B (wrong name, production flags) proves the name check runs
+    ///   despite the unreachable CRL: the policy reports the name mismatch
+    ///   and decide() refuses it.
+    /// * Run C (correct name, production flags) proves offline revocation
+    ///   is still accepted, with the revocation-unknown verdict.
+    ///
+    /// Ordering note: on this Windows build the policy evaluates the name
+    /// check BEFORE revocation (run A with a WRONG name reports the name
+    /// error, not the revocation error — observed policy_error 0x800B010F
+    /// with flags 0), so run A uses the correct name; the flag additionally
+    /// guards builds where the order is reversed. The default chain engine
+    /// cannot reach this region at all with a synthetic chain: chain trust
+    /// is evaluated first, and CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG does
+    /// not suppress the untrusted-root error for the SSL policy (observed
+    /// policy_error 0x800B0109 with the flag set).
+    #[test]
+    fn name_check_runs_when_revocation_is_offline() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, CrlDistributionPoint, DistinguishedName, DnType,
+            IsCa, KeyPair,
+        };
+        use windows::Win32::Security::Cryptography::{
+            CertAddCertificateContextToStore, CertCreateCertificateChainEngine,
+            CertCreateCertificateContext, CertOpenStore, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
+            CERT_CHAIN_ENGINE_CONFIG, CERT_OPEN_STORE_FLAGS, CERT_STORE_ADD_USE_EXISTING,
+            CERT_STORE_PROV_MEMORY, CERT_TRUST_IS_OFFLINE_REVOCATION,
+            CERT_TRUST_IS_UNTRUSTED_ROOT, CERT_TRUST_REVOCATION_STATUS_UNKNOWN, X509_ASN_ENCODING,
+        };
+
+        fn named(name: &str) -> DistinguishedName {
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, name);
+            dn
+        }
+
+        let root_key = KeyPair::generate().expect("root keygen");
+        let mut root_params =
+            CertificateParams::new(vec!["rvpn-test-cn-root".to_string()]).expect("root params");
+        root_params.distinguished_name = named("rvpn-test-cn-root");
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root = root_params.self_signed(&root_key).expect("root cert");
+
+        let leaf_key = KeyPair::generate().expect("leaf keygen");
+        let mut leaf_params =
+            CertificateParams::new(vec!["other.example.com".to_string()]).expect("leaf params");
+        leaf_params.distinguished_name = named("other.example.com");
+        leaf_params.crl_distribution_points = vec![CrlDistributionPoint {
+            uris: vec!["http://127.0.0.1:1/ca.crl".to_string()],
+        }];
+        let leaf = leaf_params
+            .signed_by(&leaf_key, &root, &root_key)
+            .expect("leaf cert");
+
+        let leaf_der: &[u8] = leaf.der().as_ref();
+        let root_der: &[u8] = root.der().as_ref();
+
+        // Private chain engine that trusts ONLY the rcgen root, kept in an
+        // in-memory store: the chain below is trusted with no write to any
+        // machine or user store (and no elevation prompt). The engine must
+        // be freed before the store it points at, hence the field order.
+        struct ExclusiveRoot {
+            engine: ChainEngineGuard,
+            _store: CertStoreGuard,
+        }
+        let exclusive_root = {
+            let root_ctx = unsafe { CertCreateCertificateContext(X509_ASN_ENCODING, root_der) };
+            assert!(!root_ctx.is_null());
+            let root_ctx = CertContextGuard(root_ctx);
+            let store = CertStoreGuard(
+                unsafe {
+                    CertOpenStore(
+                        CERT_STORE_PROV_MEMORY,
+                        X509_ASN_ENCODING,
+                        None,
+                        CERT_OPEN_STORE_FLAGS(0),
+                        None,
+                    )
+                }
+                .expect("CertOpenStore(CERT_STORE_PROV_MEMORY) failed"),
+            );
+            unsafe {
+                CertAddCertificateContextToStore(
+                    Some(store.0),
+                    root_ctx.0,
+                    CERT_STORE_ADD_USE_EXISTING,
+                    None,
+                )
+            }
+            .expect("failed to stage the exclusive root");
+            let config = CERT_CHAIN_ENGINE_CONFIG {
+                cbSize: std::mem::size_of::<CERT_CHAIN_ENGINE_CONFIG>() as u32,
+                hExclusiveRoot: store.0,
+                dwUrlRetrievalTimeout: 5_000,
+                ..Default::default()
+            };
+            let mut engine = HCERTCHAINENGINE::default();
+            unsafe { CertCreateCertificateChainEngine(&config, &mut engine) }
+                .expect("CertCreateCertificateChainEngine failed");
+            ExclusiveRoot {
+                engine: ChainEngineGuard(engine),
+                _store: store,
+            }
+        };
+
+        // The root rides along as the handshake "intermediate" so the chain
+        // completes with URL retrieval disabled, which leaves the leaf's CRL
+        // unfetchable — revocation is undetermined in every run.
+        let revocation_undetermined = |status: &ChainStatus| {
+            assert_eq!(
+                status.trust_bits & CERT_TRUST_IS_UNTRUSTED_ROOT,
+                0,
+                "the exclusive root must anchor the chain as trusted"
+            );
+            assert_ne!(
+                status.trust_bits
+                    & (CERT_TRUST_REVOCATION_STATUS_UNKNOWN | CERT_TRUST_IS_OFFLINE_REVOCATION),
+                0,
+                "precondition: revocation must be undetermined in this run"
+            );
+        };
+
+        // Run A (correct name, no policy flags): the policy reports the
+        // revocation error — proof the test sits in the region the fix is
+        // about. The pre-fix decide() accepted exactly this status.
+        let masked = evaluate_chain_win32_flags(
+            leaf_der,
+            &[root_der],
+            "other.example.com",
+            CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
+            CERT_CHAIN_POLICY_FLAGS(0),
+            Some(exclusive_root.engine.0),
+        )
+        .expect("chain evaluation must not fail at the API level");
+        revocation_undetermined(&masked);
+        assert_eq!(
+            masked.policy_error,
+            CRYPT_E_REVOCATION_OFFLINE.0 as u32,
+            "without the ignore flag the policy must report the revocation error"
+        );
+
+        // Run B (wrong name, production flags): the revocation error no
+        // longer masks the name check — the policy reports the mismatch
+        // and decide() refuses it.
+        let status = evaluate_chain_win32_flags(
+            leaf_der,
+            &[root_der],
+            "vpn.example.com",
+            CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
+            CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS,
+            Some(exclusive_root.engine.0),
+        )
+        .expect("chain evaluation must not fail at the API level");
+        revocation_undetermined(&status);
+        assert_eq!(
+            status.policy_error,
+            CERT_E_CN_NO_MATCH.0 as u32,
+            "the name check must run even when the CRL is unreachable"
+        );
+        assert_eq!(
+            decide(status),
+            Err(ChainRefusal::NameMismatch),
+            "a wrong hostname must be refused even when revocation is offline"
+        );
+
+        // Run C (correct name, production flags): offline revocation is
+        // still accepted, with the revocation-unknown verdict arriving
+        // through the trust bits.
+        let accepted = evaluate_chain_win32_flags(
+            leaf_der,
+            &[root_der],
+            "other.example.com",
+            CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
+            CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS,
+            Some(exclusive_root.engine.0),
+        )
+        .expect("chain evaluation must not fail at the API level");
+        revocation_undetermined(&accepted);
+        assert_eq!(
+            accepted.policy_error, 0,
+            "with the ignore flag the revocation error must not reach the policy status"
+        );
+        assert_eq!(
+            decide(accepted),
+            Ok(ChainVerdict::TrustedRevocationUnknown),
+            "offline revocation must stay accepted with the revocation-unknown verdict"
         );
     }
 
