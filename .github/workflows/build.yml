@@ -25,7 +25,10 @@ name: build
 #           provably unset (the release TLS path must stand on the Windows
 #           root store alone, PR #43) and fails if debug-only watch strings
 #           survive into the release binary (Thomas's manual zip check for
-#           the v0.1.0-beta.1 Windows beta, made permanent).
+#           the v0.1.0-beta.1 Windows beta, made permanent). The Windows
+#           binaries build with +crt-static (rvpn/.cargo/config.toml) so the
+#           shipped zip runs on a fresh Windows install, and a dumpbin gate
+#           fails the build if either exe imports VCRUNTIME140/MSVCP140.
 #
 # Toolchain and cache actions match rvault CI.
 
@@ -152,6 +155,28 @@ jobs:
           Compress-Archive "$pkg\*" "dist\$zipName" -Force
           (Get-FileHash "dist\$zipName" -Algorithm SHA256).Hash.ToLower() | Out-File "dist\$zipName.sha256" -Encoding ascii
           Write-Host "packaged dist\$zipName"
+      - name: shipped binaries must not import the dynamic CRT
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Fresh Windows has no VCRUNTIME140.dll: a dynamically linked CRT
+          # means the service cannot start and the client exits instantly.
+          # .cargo/config.toml builds with +crt-static; this gate fails if
+          # the import table ever regains VCRUNTIME140/MSVCP140 (CI runners
+          # carry the runtime, so tests alone cannot catch it).
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          foreach ($exe in @("dist\rvpn-windows\rvpn.exe", "dist\rvpn-windows\rvpn-service.exe")) {
+            $deps = & $dumpbin.FullName /DEPENDENTS $exe
+            foreach ($bad in @("VCRUNTIME140", "MSVCP140")) {
+              if ($deps -match $bad) {
+                Write-Error "$exe imports $bad; the shipped zip must stay self-contained (+crt-static)"
+                exit 1
+              }
+            }
+          }
+          Write-Host "no dynamic CRT imports in rvpn.exe / rvpn-service.exe: OK"
       - name: upload the Windows zip
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
