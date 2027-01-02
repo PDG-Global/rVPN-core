@@ -19,8 +19,9 @@ name: build
 #           cargo-ndk checks the crate for aarch64-linux-android.
 #   windows-release — the Windows gate: the cfg(windows) WFP/leak-block
 #           code never compiles on the macOS job, so this builds and tests
-#           rvpn-client (the beta's dynamic WFP filters) and rvpn-service
-#           (the persistent WFP filters, #51) --release on windows-latest
+#           rvpn-client (the beta's dynamic WFP filters), rvpn-service
+#           (the persistent WFP filters, #51) and rvpn-tls (the Win32
+#           chain-engine suite, #45) --release on windows-latest
 #           with SSL_CERT_FILE
 #           provably unset (the release TLS path must stand on the Windows
 #           root store alone, PR #43) and fails if debug-only watch strings
@@ -96,6 +97,8 @@ jobs:
         run: cargo test -p rvpn-client --lib --release
       - name: rvpn-service release tests (the service-side persistent WFP filters, #51)
         run: cargo test -p rvpn-service --release
+      - name: rvpn-tls release tests (the Win32 chain-engine suite, #45)
+        run: cargo test -p rvpn-tls --release
       - name: rvpn-service release build with examples (wfp-smoke dev tool)
         run: cargo build -p rvpn-service --release --examples
       - name: release binary carries no debug-only watch strings
