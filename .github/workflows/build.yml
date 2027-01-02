@@ -167,8 +167,14 @@ jobs:
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -property installationPath
           $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { Write-Error "dumpbin.exe not found under $vsPath"; exit 1 }
           foreach ($exe in @("dist\rvpn-windows\rvpn.exe", "dist\rvpn-windows\rvpn-service.exe")) {
-            $deps = & $dumpbin.FullName /DEPENDENTS $exe
+            # PowerShell does not stop on a native command's non-zero exit:
+            # check $LASTEXITCODE and require the import-table header, so a
+            # dumpbin failure can never read as a pass.
+            $deps = & $dumpbin.FullName /DEPENDENTS $exe 2>&1
+            if ($LASTEXITCODE -ne 0) { Write-Error "dumpbin failed on ${exe}: $deps"; exit 1 }
+            if (-not ($deps -match "Image has the following dependencies")) { Write-Error "no import table in dumpbin output for $exe"; exit 1 }
             foreach ($bad in @("VCRUNTIME140", "MSVCP140")) {
               if ($deps -match $bad) {
                 Write-Error "$exe imports $bad; the shipped zip must stay self-contained (+crt-static)"
