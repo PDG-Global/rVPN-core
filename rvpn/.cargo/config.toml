@@ -1,0 +1,8 @@
+# Static-link the MSVC CRT into the Windows binaries so the shipped zip is
+# self-contained: a fresh Windows install has no VCRUNTIME140.dll, and both
+# rvpn.exe and rvpn-service.exe failed to start without it (found in the
+# beta.2/beta.3 live tests on clean machines; CI runners carry the runtime,
+# which hid it). The release workflow gates on the import table staying free
+# of VCRUNTIME140/MSVCP140.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
